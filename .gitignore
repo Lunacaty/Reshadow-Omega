@@ -1,0 +1,54 @@
+# ── Reshadow-Omega 模型系统（独立仓库）─────────────────────────────────
+#
+# 本仓库只承载「神经符号搜索 / 训练 / 生态演化」这套模型系统：
+#   tools/reshadow_omega/   Python 侧（网络、训练、代理演化、云端控制）
+#   docs/                   设计与审计文档
+#
+# 游戏内核与卡牌数据有**自己的仓库**（game/ 下的 git），不在此重复纳入。
+# 因此这里默认全部忽略，再逐条放行需要的路径 —— 根目录下堆着 2.6G / 2.1G
+# 的归档包与十几个逆向工程目录，用黑名单写必然会漏，白名单才是可审计的。
+
+/*
+
+# 放行：模型系统源码与文档
+!.gitignore
+!/tools/
+/tools/*
+!/tools/reshadow_omega/
+!/docs/
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 模型权重与训练产物：体积大、可重新生成，不入库
+# （sv2_01_omega.pt / .rnet 等由 train_omega.py 产出，靠文档记录超参与门禁）
+*.pt
+*.rnet
+*.otraj
+*.ckpt
+omega_meta_ckpt_v*.json
+
+# 训练中间件与临时目录
+.omega-work/
+.omega-bin*/
+*.log
+*.tmp
+.tmp_*
+_dump/
+
+# 凭据：绝不允许进仓库
+.env
+.env.*
+*.key
+*.token
+colab_token*
+
+# 编辑器与系统杂物
+.vs/
+.idea/
+.DS_Store
+Thumbs.db
