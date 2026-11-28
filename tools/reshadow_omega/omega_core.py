@@ -27,6 +27,41 @@ DEFAULT_N_HEADS = 6
 DEFAULT_N_LAYERS = 4
 
 
+class OrderedRuleEncoder(nn.Module):
+    """Encode the canonical executable rule sequence, including indentation and operand order."""
+
+    def __init__(self, cards, width, field="orderedRules"):
+        super().__init__()
+        import hashlib
+        import re
+
+        rows = []
+        for card in cards:
+            if field not in card:
+                raise ValueError(f"Semantic checkpoints need the {field} field in the AST bank")
+            text = card[field] or ""
+            words = list(text) if field == "ruleDescription" else re.findall(r"[^\S\n]+|\n|\w+|[^\w\s]", text)
+            rows.append([1 + int.from_bytes(hashlib.blake2s(word.encode(), digest_size=4).digest(), "little") % 4095
+                         for word in words])
+        ids = torch.zeros((len(rows), max(1, max(map(len, rows)))), dtype=torch.long)
+        for i, row in enumerate(rows):
+            ids[i, :len(row)] = torch.tensor(row, dtype=torch.long)
+        self.register_buffer("ids", ids, persistent=False)
+        self.embedding = nn.Embedding(4096, 48, padding_idx=0)
+        self.local = nn.Conv1d(48, 48, 5, padding=2)
+        self.project = nn.Linear(96, width, bias=False)
+
+    def forward(self):
+        valid = self.ids.ne(0).unsqueeze(1)
+        h = self.embedding(self.ids).transpose(1, 2)
+        local = F.gelu(self.local(h)).masked_fill(~valid, 0.0)
+        positions = torch.arange(1, self.ids.shape[1] + 1, device=h.device).view(1, 1, -1)
+        lengths = valid.sum(dim=-1).clamp_min(1)
+        mean = local.sum(dim=-1) / lengths
+        ordered = (local * (positions / lengths.unsqueeze(-1))).sum(dim=-1) / lengths
+        return self.project(torch.cat([mean, ordered], dim=-1))
+
+
 class SymbolicAstEncoder(nn.Module):
     """
     支柱 I：可执行符号 AST 序列树编码器 + Card-ID Dropout (p=0.30)
@@ -80,17 +115,28 @@ class SymbolicAstEncoder(nn.Module):
         self.id_residual = nn.Parameter(torch.zeros(self.num_cards, d_model))
         nn.init.normal_(self.id_residual, mean=0.0, std=0.02)
         self.full_norm = nn.LayerNorm(d_model)
+        mode = ast_bank.get("semanticMode", "legacy")
+        self.only_identity = mode == "id"
+        self.text = mode == "text"
+        self.ordered = OrderedRuleEncoder(cards, d_model, "ruleDescription" if self.text else "orderedRules") \
+            if mode in ("text", "ordered") else None
+        if self.only_identity or self.text:
+            self.register_buffer("semantic_mode_id", torch.tensor(1 if self.only_identity else 2))
 
     def compute_card_tables(
         self,
         training_mode: bool = False,
         zero_shot_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        h = self.tok_emb(self.tok_ids) + self.depth_emb(self.depths) + self.val_proj(self.num_vals)
-        h = self.ast_transformer(h, src_key_padding_mask=self.ast_pad)
-        valid = (~self.ast_pad).float().unsqueeze(-1)
-        pooled = (h * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
-        ast_only = self.ast_norm(pooled + self.meta_proj(self.card_meta))
+        semantic = self.meta_proj(self.card_meta)
+        if not (self.only_identity or self.text):
+            h = self.tok_emb(self.tok_ids) + self.depth_emb(self.depths) + self.val_proj(self.num_vals)
+            h = self.ast_transformer(h, src_key_padding_mask=self.ast_pad)
+            valid = (~self.ast_pad).float().unsqueeze(-1)
+            semantic = semantic + (h * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+        if self.ordered is not None:
+            semantic = semantic + self.ordered()
+        ast_only = self.ast_norm(semantic)
 
         res = self.id_residual
         if zero_shot_mask is not None:
@@ -213,6 +259,7 @@ class ReshadowOmegaModel(nn.Module):
             nn.SiLU(),
             nn.Linear(d_model // 2, 4),
         )
+        self.transition_head = nn.Sequential(nn.Linear(d_model, d_model // 2), nn.SiLU(), nn.Linear(d_model // 2, 4))
 
     def forward(
         self,
@@ -231,6 +278,7 @@ class ReshadowOmegaModel(nn.Module):
         zero_shot_mask: Optional[torch.Tensor] = None,
         precomputed_tables: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         wdl_deck_dropout: float = 0.0,
+        transition_action: Optional[torch.Tensor] = None,
     ):
         bsz, seq_len, _ = entity_feats.shape
         if precomputed_tables is not None:
@@ -345,6 +393,8 @@ class ReshadowOmegaModel(nn.Module):
         k_h = self.kind_emb(act_kinds.clamp(0, 15))
         a_h = self.act_feat_proj(act_feats)
         joint = F.silu(s_h + d_h + k_h + a_h + ctx_vec)
+        if transition_action is not None:
+            aux_preds = self.transition_head(joint[torch.arange(bsz, device=x.device), transition_action])
         pol_logits = self.pol_out(F.silu(self.pol_hid(joint))).squeeze(-1)
         neg_inf_p = -1e4 if pol_logits.dtype in (torch.float16, torch.bfloat16) else -1e9
         pol_logits = pol_logits.masked_fill(~legal_mask, neg_inf_p)
@@ -507,8 +557,10 @@ def load_compatible_state_dict(
             )
         )
     )
-    if exact_same_pool:
-        model.load_state_dict(state_dict)
+    weight_keys = set(model.state_dict())
+    unavailable = weight_keys - state_dict.keys()
+    if exact_same_pool and state_dict.keys() <= weight_keys and all(k.startswith("transition_head.") for k in unavailable):
+        model.load_state_dict(state_dict, strict=not unavailable)
         return False
 
     old_id_to_idx = {}
@@ -626,6 +678,15 @@ def load_compatible_state_dict(
     return True
 
 
+def use_checkpoint_semantics(bank, checkpoint):
+    if checkpoint and os.path.isfile(checkpoint):
+        weights = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        modes = {1: "id", 2: "text"}
+        marker = weights.get("ast_enc.semantic_mode_id")
+        bank["semanticMode"] = modes[int(marker)] if marker is not None else (
+            "ordered" if "ast_enc.ordered.embedding.weight" in weights else "legacy")
+
+
 def _start_parent_watchdog():
     """父进程（C# 宿主）一死就自杀，杜绝孤儿 python.exe 长期占住显存。
 
@@ -665,6 +726,7 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
     with open(ast_bank_path, "r", encoding="utf-8") as f:
         ast_bank = json.load(f)
 
+    use_checkpoint_semantics(ast_bank, ckpt_path)
     model = ReshadowOmegaModel(ast_bank).to(device)
     if ckpt_path and os.path.exists(ckpt_path):
         load_compatible_state_dict(model, ckpt_path, ast_bank, device)
@@ -803,6 +865,7 @@ if __name__ == "__main__":
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         with open(args.ast_bank, "r", encoding="utf-8") as f:
             bank = json.load(f)
+        use_checkpoint_semantics(bank, args.ckpt)
         m = ReshadowOmegaModel(bank).to(dev)
         adapted = load_compatible_state_dict(m, args.ckpt, bank, dev)
         zs_mask = None

@@ -41,7 +41,51 @@ def build_traj_dtype(num_cards: int) -> np.dtype:
     ])
 
 
-def evaluate_belief_recall(model: ReshadowOmegaModel, data: np.ndarray, device: torch.device, non_token_mask: torch.Tensor) -> dict:
+def load_trajectory_splits(paths, dtype):
+    import hashlib
+    import struct
+
+    groups = [[], []]
+    counts = [0, 0]
+    source_names = set()
+    for path in paths:
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            continue
+        source_name = os.path.basename(path)
+        if source_name in source_names:
+            raise ValueError(f"Duplicate trajectory source name: {source_name}")
+        source_names.add(source_name)
+        seen = set()
+        episodes = []
+        with open(path, "rb") as f:
+            if f.read(8) != b"OTRAJ002":
+                raise ValueError(f"{path}: explicit episode frames required (OTRAJ002)")
+            while header := f.read(12):
+                if len(header) != 12:
+                    raise ValueError(f"{path}: incomplete episode header")
+                episode, length = struct.unpack("<qi", header)
+                if episode in seen or not 1 <= length <= 100_000:
+                    raise ValueError(f"{path}: invalid or duplicate episode {episode}")
+                seen.add(episode)
+                data = f.read(length * dtype.itemsize)
+                if len(data) != length * dtype.itemsize:
+                    raise ValueError(f"{path}: incomplete episode {episode}")
+                digest = hashlib.blake2s(f"{source_name}:{episode}".encode(), digest_size=4).digest()
+                episodes.append((digest, episode, np.frombuffer(data, dtype=dtype)))
+        episodes.sort(key=lambda entry: entry[:2])
+        val_count = max(1, len(episodes) // 10) if len(episodes) >= 2 else 0
+        for index, (_, episode, rows) in enumerate(episodes):
+            group = int(index < val_count)
+            groups[group].append((source_name, episode, rows))
+            counts[group] += 1
+    if not all(counts):
+        raise ValueError(f"Train and validation both require independent episodes, got {counts}")
+    return (*[np.concatenate([rows for _, _, rows in sorted(group, key=lambda x: x[:2])])
+              for group in groups], *counts)
+
+
+def evaluate_belief_recall(model: ReshadowOmegaModel, data: np.ndarray, device: torch.device,
+                           non_token_mask: torch.Tensor, train_data: np.ndarray) -> dict:
     model.eval()
     turns = data["feats"][:, 0, 1] * 10.0
     mid_idx = np.where((turns >= 4.5) & (data["true_opp_hid_bag"].sum(axis=1) >= 5))[0]
@@ -70,26 +114,53 @@ def evaluate_belief_recall(model: ReshadowOmegaModel, data: np.ndarray, device: 
         l_msk = torch.from_numpy(sub["legal_mask"] != 0).to(device)
         true_bag = torch.from_numpy(sub["true_opp_hid_bag"].astype(np.float32)).to(device)
 
-        _, _, _, _, deck_post, _, _ = model(
+        _, _, _, _, deck_post, slot_logits, _ = model(
             c_idx, p_msk, e_fts, own_b, opp_b, clan, a_knd, a_src, a_dst, a_fts, l_msk, training_mode=False
         )
 
-        masked_post = deck_post * non_token_mask.unsqueeze(0)
-        topk_pred = masked_post.topk(k=10, dim=-1).indices
+        card_clan = model.card_clan_idx.unsqueeze(0)
+        legal = non_token_mask.bool().unsqueeze(0) & ((clan[:, None] == 0)
+                | (card_clan == 0) | (card_clan == clan[:, None])) & (opp_b < 3)
+        top_k = min(10, legal.shape[1])
+        topk_pred = deck_post.masked_fill(~legal, -1).topk(k=top_k, dim=-1).indices
         true_present = (true_bag > 0.5).float()
 
-        hits_model = torch.gather(true_present, 1, topk_pred).sum(dim=-1)
+        hits_model = (torch.gather(true_present, 1, topk_pred) * legal.gather(1, topk_pred)).sum(dim=-1)
         total_distinct = true_present.sum(dim=-1).clamp(min=1.0)
         model_recall = (hits_model / total_distinct).mean().item()
 
         num_constructible = non_token_mask.sum().item()
-        uniform_recall = 10.0 / max(1.0, num_constructible)
+        uniform_recall = top_k / max(1.0, num_constructible)
+        legal_count = legal.sum(dim=-1).clamp_min(1)
+        clan_uniform = ((top_k / legal_count).clamp_max(1) * (true_present * legal).sum(dim=-1) / total_distinct).mean().item()
+        frequency = np.stack([
+            (train_data["true_opp_hid_bag"][train_data["opp_clan"] == c] > 0).sum(axis=0)
+            for c in range(8)
+        ])
+        freq = torch.as_tensor(frequency, device=device)[clan.clamp(0, 7)]
+        freq_idx = freq.masked_fill(~legal, -1).topk(k=top_k, dim=-1).indices
+        freq_recall = ((true_present.gather(1, freq_idx) * legal.gather(1, freq_idx)).sum(dim=-1) / total_distinct).mean().item()
+        targets = torch.from_numpy(sub["true_slot_cards"].astype(np.int64)).to(device)
+        slot_rows, slot_cols = torch.where(targets >= 0)
+        slot_metrics = {}
+        if len(slot_rows) and slot_logits is not None:
+            probs = slot_logits[slot_rows, slot_cols].float().softmax(dim=-1)
+            truth = targets[slot_rows, slot_cols]
+            true_prob = probs[torch.arange(len(truth), device=device), truth]
+            slot_metrics = {
+                "slots": len(truth),
+                "slotNll": round(-true_prob.clamp_min(1e-9).log().mean().item(), 4),
+                "slotBrier": round((probs.square().sum(dim=-1) - 2 * true_prob + 1).mean().item(), 4),
+            }
         ratio = model_recall / max(1e-6, uniform_recall)
         return {
             "samples": int(len(mid_idx)),
             "modelTop10Recall": round(model_recall, 4),
             "uniformTop10Recall": round(uniform_recall, 4),
             "liftOverUniform": round(ratio, 2),
+            "clanUniformTop10Recall": round(clan_uniform, 4),
+            "trainFrequencyTop10Recall": round(freq_recall, 4),
+            **slot_metrics,
         }
 
 
@@ -101,6 +172,7 @@ def train_pipeline(args):
     with open(args.ast_bank, "r", encoding="utf-8") as f:
         ast_bank = json.load(f)
 
+    ast_bank["semanticMode"] = args.semantics
     model = ReshadowOmegaModel(ast_bank).to(device)
     if args.init_ckpt and os.path.exists(args.init_ckpt):
         load_compatible_state_dict(model, args.init_ckpt, ast_bank, device)
@@ -142,70 +214,32 @@ def train_pipeline(args):
         legal_clan = (c_row == 0) | (c_row == o_col) | (o_col <= 0)
         return legal_clan.float() * bel_card_mask.unsqueeze(0)
 
-    dt = build_traj_dtype(num_cards)
-    train_chunks, val_chunks = [], []
-    total_samples = 0
-    for p in args.traj_files:
-        if os.path.exists(p) and os.path.getsize(p) >= dt.itemsize:
-            raw = np.fromfile(p, dtype=dt)
-            if len(raw) == 0:
-                continue
-            total_samples += len(raw)
-            # 按每个轨迹分片内部前 90% 训练 / 后 10% 留出切分，并将切分点严格对齐至独立对局起点（兼容战术演练单步分片与无换牌/连号对局）
-            is_drill_file = "drill" in os.path.basename(p).lower()
-            def is_match_start(arr: np.ndarray, idx: int) -> bool:
-                if idx <= 0 or is_drill_file:
-                    return True
-                if arr["phase_flag"][idx] == 1 and arr["phase_flag"][idx - 1] != 1:
-                    return True
-                if idx >= 2 and arr["phase_flag"][idx] == 1 and arr["phase_flag"][idx - 1] == 1 and arr["phase_flag"][idx - 2] == 1:
-                    return True
-                cur_turn = float(arr["feats"][idx, 0, 1])
-                prev_turn = float(arr["feats"][idx - 1, 0, 1])
-                # 回合数特征 = min(20, PlayerTurnNumber(viewer)) / 10，值域 0~2.0。
-                #
-                # 不能用「回落幅度」判新局：同一局内双方交替记录时，我方回合数天然可能高于对手
-                # （1 个整回合 = 0.1 单位），再叠加额外回合的 +0.1，局内回落本就可观；而**短局重置**
-                # 的回落可能只有 0.4（上局第 5 回合 0.5 → 新局第 1 回合 0.1）。任何单一幅度阈值
-                # 都会在「漏判短局重置」与「误判局内抖动」之间二选一。
-                #
-                # 真正的判据是：新对局的第一条样本一定处于**第 1 回合**（cur ~= 0.1），而局内交替
-                # 绝不会回到 1 回合。因此只要「当前回到第 1 回合」且「上一条明显更高」就判新局。
-                if cur_turn <= 0.15 and prev_turn >= 0.25:
-                    return True
-                return False
+    train_data, val_data, train_episodes, val_episodes = load_trajectory_splits(
+        args.traj_files, build_traj_dtype(num_cards))
+    cf_train, cf_val = None, None
+    if args.counterfactual_weight > 0:
+        if not args.counterfactual_file:
+            raise ValueError("A counterfactual file is required when that loss is enabled")
+        cf_train, cf_val, _, _ = load_trajectory_splits([args.counterfactual_file], build_traj_dtype(num_cards))
+        for shard in (cf_train, cf_val):
+            if np.any((shard["phase_flag"] & 15) != 3):
+                raise ValueError("Ordinary trajectory rows supplied as counterfactual labels")
+    if np.any((train_data["phase_flag"] & 15) == 3) or np.any((val_data["phase_flag"] & 15) == 3):
+        raise ValueError("Counterfactual rows cannot supervise ordinary policy, value or belief")
+    total_samples = len(train_data) + len(val_data)
 
-            sp = max(1, int(len(raw) * 0.90))
-            # 局界搜索必须覆盖整个分片，不能只看 ±96 步窗口。
-            # PlayAndRecordMatch 的单局决策上限已放宽到 900 步（双方合计落盘），
-            # 窗口小于半局长度时，sp 一旦落在长局中间就会原地切开 ——
-            # 同一局的前半进训练集、后半进验证集，而这两半共享完全相同的
-            # 对手牌库快照与终局 wdl 标签，等于把验证集污染成训练集的副本。
-            #
-            # 但向后扫描不能一路扫到文件末尾：若最后一个局界恰好是 len(raw)，
-            # sp == len(raw) 会使 val_chunks 为空，进而退化成「验证集 = 训练集前缀」
-            # （见下方 val_data 的兜底），那比同局跨集泄漏更糟 —— 等于自评。
-            # 因此向后扫描留出尾部，只有确实找不到才退回向前扫描。
-            sp = max(1, int(len(raw) * 0.90))
-            search_forward_hi = len(raw) - 1
-            found = False
-            for cand_sp in range(sp, max(sp, search_forward_hi)):
-                if is_match_start(raw, cand_sp):
-                    sp = cand_sp
-                    found = True
-                    break
-            if not found:
-                for cand_sp in range(sp - 1, 0, -1):
-                    if is_match_start(raw, cand_sp):
-                        sp = cand_sp
-                        break
-            train_chunks.append(raw[:sp])
-            if sp < len(raw):
-                val_chunks.append(raw[sp:])
-    if not train_chunks:
-        raise RuntimeError("未找到有效轨迹样本文件。")
-    train_data = np.concatenate(train_chunks, axis=0)
-    val_data = np.concatenate(val_chunks, axis=0) if val_chunks else train_data[:min(512, len(train_data))]
+    def transition_loss(rows, training):
+        def tensor(field, dtype):
+            return torch.from_numpy(rows[field].astype(dtype)).to(device)
+
+        logits = model(
+            tensor("card_idx", np.int64), tensor("pad_mask", bool), tensor("feats", np.float32),
+            tensor("own_bag", np.float32), tensor("opp_bag", np.float32), tensor("opp_clan", np.int64),
+            tensor("act_kind", np.int64), tensor("act_src", np.int64), tensor("act_dst", np.int64),
+            tensor("act_feats", np.float32), tensor("legal_mask", bool),
+            training_mode=training, zero_shot_mask=zero_shot_mask,
+            transition_action=tensor("target_pol", np.float32).argmax(dim=-1))[-1]
+        return F.smooth_l1_loss(logits.float(), tensor("aux_targets", np.float32))
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     total_steps = max(1, args.epochs * ((len(train_data) + args.batch_size - 1) // args.batch_size))
@@ -315,6 +349,8 @@ def train_pipeline(args):
         model.train()
         ep_perm = np.random.permutation(len(train_data))
         pol_loss_sum, wdl_loss_sum, bel_loss_sum, aux_loss_sum, rnad_loss_sum, n_batches = 0.0, 0.0, 0.0, 0.0, 0.0, 0
+        cf_loss_sum = 0.0
+        cf_rng = np.random.default_rng(args.seed + epoch)
 
         for start in range(0, len(train_data), args.batch_size):
             batch = train_data[ep_perm[start:start + args.batch_size]]
@@ -409,6 +445,11 @@ def train_pipeline(args):
                     loss_rnad = (pi * (log_pi - log_anc)).sum(dim=-1).mean()
 
                 total_loss = loss_pol + 0.85 * loss_wdl + 0.30 * loss_aux + 0.80 * loss_bel + args.rnad_kl * loss_rnad
+                if cf_train is not None:
+                    subset = cf_train[cf_rng.integers(len(cf_train), size=min(64, len(cf_train)))]
+                    cf_loss = transition_loss(subset, training=True)
+                    cf_loss_sum += cf_loss.item()
+                    total_loss = total_loss + args.counterfactual_weight * cf_loss
 
             optimizer.zero_grad(set_to_none=True)
             if scaler.is_enabled():
@@ -437,6 +478,13 @@ def train_pipeline(args):
 
         denom = max(1, n_batches)
         val_m = eval_validation_losses(model, val_data)
+        if cf_val is not None:
+            with torch.no_grad():
+                losses = [(len(chunk), transition_loss(chunk, training=False).item())
+                          for start in range(0, len(cf_val), args.batch_size)
+                          if len(chunk := cf_val[start:start + args.batch_size])]
+            val_m["valCounterfactualLoss"] = round(sum(n * loss for n, loss in losses) / len(cf_val), 4)
+            val_m["trainCounterfactualLoss"] = round(cf_loss_sum / denom, 4)
         ep_entry = {
             "epoch": epoch,
             "policyLoss": round(pol_loss_sum / denom, 4),
@@ -475,7 +523,16 @@ def train_pipeline(args):
             # 掩码，衍生卡与外职业卡的 deck_posterior 恒为 0，既不会进入 slot_probs，
             # 其梯度也因掩码乘法恒为 0。训练期与推理期口径完全一致，不存在突改权重的跳变。
 
-    belief_metrics = evaluate_belief_recall(model, val_data, device, non_token_mask)
+    belief_metrics = evaluate_belief_recall(model, val_data, device, non_token_mask, train_data)
+    cards = ast_bank["cards"]
+    seen = np.zeros(num_cards, dtype=bool)
+    for shard in (train_data, cf_train):
+        if shard is None:
+            continue
+        encoded = shard["card_idx"]
+        known_indices = np.unique(np.where(encoded <= -2, -2 - encoded, encoded))
+        seen[known_indices[known_indices >= 0]] = True
+        seen |= shard["own_bag"].any(axis=0) | shard["opp_bag"].any(axis=0) | shard["true_opp_hid_bag"].any(axis=0)
     out_dir = os.path.dirname(os.path.abspath(args.out_ckpt))
     os.makedirs(out_dir, exist_ok=True)
     torch.save(model.state_dict(), args.out_ckpt)
@@ -497,6 +554,15 @@ def train_pipeline(args):
         "totalSamples": int(total_samples),
         "trainSamples": int(len(train_data)),
         "valSamples": int(len(val_data)),
+        "trainEpisodes": train_episodes,
+        "valEpisodes": val_episodes,
+        "semantics": args.semantics,
+        "counterfactualWeight": args.counterfactual_weight,
+        "counterfactualTrainRows": 0 if cf_train is None else len(cf_train),
+        "labelSources": dict(zip(
+            ("unspecified", "teacher", "dagger", "tacticalDrill", "policyPrior", "search", "sampledLethal", "publicTransition"),
+            np.bincount(train_data["phase_flag"] >> 4, minlength=8).tolist())),
+        "recordedExposureCardIds": [int(cards[i]["cardId"]) for i in np.flatnonzero(seen)],
         "epochs": args.epochs,
         "elapsedSec": round(time.time() - t0, 2),
         "finalMetrics": best_epoch_metrics if best_epoch_metrics is not None else (history[-1] if history else {}),
@@ -512,6 +578,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--ast-bank", required=True)
     p.add_argument("--traj-files", nargs="+", required=True)
+    p.add_argument("--semantics", choices=["legacy", "ordered", "text", "id"], default="ordered")
+    p.add_argument("--counterfactual-file")
+    p.add_argument("--counterfactual-weight", type=float, default=0.0)
     p.add_argument("--init-ckpt", default=None)
     p.add_argument("--rnad-anchor", default=None)
     p.add_argument("--rnad-kl", type=float, default=0.05)

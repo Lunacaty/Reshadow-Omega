@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+import os
 import time
 from typing import Dict, List, Tuple
 
@@ -159,7 +160,10 @@ def project_batch_vectors_to_legal_decks(
 
 def run_surrogate_cmamae(args):
     t0 = time.time()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    requested = os.environ.get("OMEGA_SURROGATE_DEVICE", "auto")
+    if requested not in ("auto", "cpu", "cuda"):
+        raise ValueError("OMEGA_SURROGATE_DEVICE must be auto, cpu or cuda")
+    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if requested == "auto" else requested)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
@@ -201,20 +205,20 @@ def run_surrogate_cmamae(args):
         beh_a_np[i, 0] = r["paceA"]
         beh_a_np[i, 1] = r["burstA"]
 
-    # 分层无偏训练/验证划分：不再人为剔除 0.5 势均力敌对局，且按采样对数分层留出 ~15%，防止高样本对局被验证集抽空
-    all_keys = list(pair_groups.keys())
-    high_pair_keys = [k for k in all_keys if pairs_np[pair_groups[k][0]] >= 3]
-    low_pair_keys = [k for k in all_keys if pairs_np[pair_groups[k][0]] < 3]
-    np.random.shuffle(high_pair_keys)
-    np.random.shuffle(low_pair_keys)
-    val_high_cnt = max(min(20, len(high_pair_keys) // 6), 2) if len(high_pair_keys) >= 10 else 0
-    val_low_cnt = max(min(12, len(low_pair_keys) // 7), 2) if (len(all_keys) >= 12 and val_high_cnt < 8) else 0
-    val_key_set = set(high_pair_keys[:val_high_cnt] + low_pair_keys[:val_low_cnt])
-
-    val_idx = np.array([idx for k in val_key_set for idx in pair_groups[k]], dtype=np.int64)
-    trn_idx = np.array([idx for k in all_keys if k not in val_key_set for idx in pair_groups[k]], dtype=np.int64)
+    all_keys = list(pair_groups)
+    deck_keys = sorted({d for pair in all_keys for d in pair})
+    # Neither orientation of a held-out matchup may train the model. More importantly,
+    # every validation matchup has a deck that never occurs on either training side.
+    holdout_count = max(1, len(deck_keys) // 6) if len(deck_keys) >= 6 else 0
+    holdout_decks = {deck_keys[i] for i in np.random.permutation(len(deck_keys))[:holdout_count]}
+    val_keys = [key for key in all_keys if any(d in holdout_decks for d in key)]
+    train_keys = [key for key in all_keys if all(d not in holdout_decks for d in key)]
+    if not train_keys:
+        train_keys, val_keys, holdout_decks = all_keys, [], set()
+    val_idx = np.array([pair_groups[key][0] for key in val_keys], dtype=np.int64)
+    trn_idx = np.array([i for key in train_keys for i in pair_groups[key]], dtype=np.int64)
     if len(trn_idx) == 0:
-        trn_idx = np.arange(n_rec, dtype=np.int64)
+        raise ValueError("No measured matchups to train the surrogate")
 
     ensemble_size = 5
     ensemble: List[AntisymmetricMatchupSurrogate] = []
@@ -224,7 +228,7 @@ def run_surrogate_cmamae(args):
     # 经验贝叶斯 Beta(0.5, 0.5) 平滑收缩：消除小对局数 (如 2 对全胜/全负) 导致的 BCE 对数无穷大过拟合，大样本时自动收敛回原胜率
     smoothed_scores_np = ((scores_np * pairs_np + 0.5) / (pairs_np + 1.0)).astype(np.float32)
     scores_t = torch.from_numpy(smoothed_scores_np).to(device)
-    weights_t = (torch.from_numpy(weights_np).to(device) / max(1.0, float(weights_np.mean())))
+    weights_t = (torch.from_numpy(weights_np).to(device) / max(1.0, float(weights_np[trn_idx].mean())))
     beh_a_t = torch.from_numpy(beh_a_np).to(device)
 
     for m_idx in range(ensemble_size):
@@ -484,6 +488,8 @@ def run_surrogate_cmamae(args):
         "gpuName": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "recordsUsed": n_rec,
         "valPairsCount": int(len(val_idx)),
+        "heldOutDecks": len(holdout_decks),
+        "validationSplit": "unseen-deck",
         "virtualDecksEvaluated": total_virtual_evals,
         "kendallTau": round(kendall_tau, 4),
         "spearmanRho": round(spearman_rho, 4),

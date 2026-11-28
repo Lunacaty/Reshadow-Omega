@@ -31,8 +31,14 @@ echo '[3/5] 运行 Stage 1~3 自检（含 50 局克隆零串扰、12 题残局�
 ./game/.omega-colab/DeckSearch --stage3-test
 
 echo '[4/5] 运行 Stage 4~5 全阶段神经符号课程学习与零作弊硬门禁考核...'
-./game/.omega-colab/DeckSearch --train-omega
+train_log=$(mktemp)
+./game/.omega-colab/DeckSearch --train-omega | tee "$train_log"
+run_dir=$(sed -n 's/^Omega training run //p' "$train_log" | tail -n 1)
+test -f "$run_dir/candidate.json"
+cp "$train_log" "$run_dir/train.log"
+export OMEGA_ECOLOGY_WEIGHTS
+OMEGA_ECOLOGY_WEIGHTS=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["rnet"])' "$run_dir/candidate.json")
 
-echo '[5/5] 运行《传说揭幕》(sv2-basic + sv2-01) 7 职业 × 4 生态位 (M=28) 6 代 72/28 元博弈演化...'
+echo '[5/5] 用本次候选权重运行 28 流派探索性生态演化...'
 ./game/.omega-colab/DeckSearch --run-sv2-01-meta 6
-echo '全部完成！产物位于 game/tools/decksearch/models/ 与 game/tools/decksearch/sv2-01-ecology.result.json'
+echo "训练产物位于 $run_dir，生态报告位于 game/.omega-work/ecology-*"
