@@ -94,7 +94,13 @@ class SymbolicAstEncoder(nn.Module):
 
         res = self.id_residual
         if zero_shot_mask is not None:
-            res = res * (~zero_shot_mask).float().unsqueeze(-1)
+            # 掩码必须与参数同设备：调用方可能传 CPU tensor（如从 --zero-shot-indices 解析、
+            # 或在 CPU 环境下构造后模型才 .to(cuda)），直接相乘会抛
+            # "Expected all tensors to be on the same device"。
+            # train_omega.py 自己建在 device 上，但 daemon/adapt/外部调用方不一定，
+            # 这里统一对齐，避免把设备问题留到训练启动后才暴露。
+            zs = zero_shot_mask.to(device=res.device)
+            res = res * (~zs).float().unsqueeze(-1)
         if training_mode and self.id_dropout > 0:
             keep_mask = (torch.rand((self.num_cards, 1), device=ast_only.device) >= self.id_dropout).float()
             res = res * keep_mask
