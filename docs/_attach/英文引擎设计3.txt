@@ -1,0 +1,538 @@
+这份设计文档基于你提供的 **《36·英文卡面句子全量调查》（1450句全集）**、**《37·英文解析器现状与重做计划》** 以及 **《33·映射审计报告》** 编写。
+
+旧解析器崩溃的根本原因在于：**试图用「正则匹配（Regular Language）」去解析一门具有递归、作用域、代词指代和树状控制流的「受控自然语言（Controlled Natural Language, CNL）」。**
+
+卡牌文本不是自由英语，它是游戏策划用内部编辑器生成的代码级受控语言。对付受控语言，最优雅、最稳健的方案不是堆砌 84KB 的正则表达式，而是构建一个**微型编译器前端（Lexer → Parser Combinators → Semantic IR → Control-Flow Passes → AST Lowering → Pretty-Print Verifier）**。
+
+---
+
+# 38 · 英文卡面 → AST 编译器级解析架构设计文档
+
+> **设计原则**：
+> 1. **零兜底（Fail-Fast）**：任何未识别的词法 Token、未消费完的句尾残余、未绑定的代词 `it` 或变量 `X`，立即抛出携带精确字符偏移量（Span）的编译错误。
+> 2. **组合优于枚举（Composition over Enumeration）**：1450 个句子不是 1450 条规则，而是 **~25 个动词骨架 × 1 套通用目标短语语法（NP）× 1 套条件语法（Cond）** 的正交组合。
+> 3. **语义中间层（Semantic IR）**：先解析为贴近自然语言结构的 CST/IR，通过独立 Pass 解决 `it/them` 指代、`X/Y/Z` 后置定义、`instead` 覆写、以及**嵌套模式（Nested Modes）**，最后再降级（Lower）为引擎的 `AbilitySet`。
+
+---
+
+## 一、 核心痛点诊断与《文档37》五大问题解答
+
+在进入架构设计前，先直接回答你在《文档 37》第五部分提出的 5 个核心问题：
+
+### Q1：骨架提取怎么做？（人工定义 vs 自动归纳）
+**答：采用「词典驱动的混合法（Closed-World Entity Masking + 动词中心归纳）」。**
+只要先把全卡池已知的 **专有名词（卡名、衍生物名、纹章名、职业、种族、关键词）** 替换为类型占位符（如 `<CardName>`, `<Keyword>`, `<Trait>`），1450 个句子会瞬间坍缩：
+* 原句 1：`Summon a Dread Pirate's Flag.` → `Summon <Count:1> <CardName>.`
+* 原句 2：`Summon 2 copies of Steelclad Knight.` → `Summon <Count:2> copies of <CardName>.`
+* 原句 3：`Summon a Mimi, Right Paw Hellhound and Coco, Left Paw Hellhound.` → `Summon <Count:1> <CardName> and <CardName>.`
+通过脚本将专有名词 Mask 掉之后，按句首动词分组，全量 1450 句的**核心动词骨架只有 28 个**。
+
+### Q2：槽位如何界定边界？（Rodeo 卡把限定短语吞成卡名的问题）
+**答：彻底废除 `(?<name>[A-Z][^.]*?)` 这种通配正则！改用「闭环词典匹配（Closed-World Dictionary Lexing）」。**
+游戏里的卡名、Token 名、Crest 名是一个**有限闭集**（982 张卡 + 衍生卡，全部在你的 JSON 里）。
+* 在词法分析阶段（Lexer），构建一棵 **Aho-Corasick 自动机或前缀树（Trie）**，包含所有已知卡名。
+* 只有命中词典的字符串才会被标记为 `Token.CardName(id, name)`。
+* 像 Rodeo 的 `Summon 3 random differently named amulets that cost 3 or less from your deck`，因为没有任何词命中卡名 Trie，它会走**通用名词短语（TargetFilter NP）**语法分支：
+  * `3` (Count) + `random` (Mode=Random) + `differently named` (DistinctName) + `amulets` (CardType=Amulet) + `that cost 3 or less` (Cost <= 3) + `from your deck` (Zone=Deck)。
+  * **从根源上不可能把限定词吞成卡名。**
+
+### Q3：`and` 的歧义如何判定？（`+2/+2 and Ward` vs `destroy it and draw`）
+**答：利用语法层级（Syntactic Category）消歧，而不是在字符串层面切分 `and`。**
+在英语语法中，`and` 只会连接**同类型的语法节点**。我们在解析器中定义强类型的语法组合子：
+1. **效果修饰列表 `List<Grantable>`**（仅出现在动词 `Give` 的宾语槽位）：
+   * `Give <Target> [ +1/+0, Rush, and Ward ]`
+   * 这里的 `and` 连接的是 `Grantable`（属性修正 / 关键词 / 引号内能力），共享同一个主语和目标，降级时拆分为对同一 Target 的 1 个 `BuffAction` + 2 个 `KeywordAction`。
+2. **目标列表 `List<TargetSpec>`**（出现在动词的目标槽位）：
+   * `give [ it and this follower ] Rush` 或 `Deal 2 damage to [ 2 random enemy followers and the enemy leader ]`
+   * 这里的 `and` 连接的是两个 `TargetSpec`。
+3. **卡牌列表 `List<CardRef>`**（出现在 `Summon` / `Add` 的宾语槽位）：
+   * `Add [ a Gilded Blade and Gilded Necklace ] to your hand`
+4. **动词短语列表 `List<VerbPhrase>`**（顶层句子连接）：
+   * `Select an enemy follower on the field, [ remove all abilities from it ], and [ deal it 3 damage ].`
+   * 只有当 `and` 后面紧跟一个**合法动词原形**（`deal`, `draw`, `destroy`, `restore`, `give`, `evolve`, `summon`, `set`, `reduce` 等）时，它才是动作序列层级的并列！
+
+### Q4：官方 `skills[]` 与文本块对不上怎么办？
+
+> 🚫 **本问已作废（2026-10-31）——`skills[]` 字段已被证明毫无用处，已从数据集彻底删除，不要再围绕它做任何设计。**
+>
+> 作废理由（实测）：
+> 1. `skills[]` 是官方引擎的**子技能清单**（关键词也算一条），而卡面文本是按 `<hr>` 分的**能力块**——两者不是同一个切分维度。实测 `skills[]` 条数与文本块数**只有 326/904 张卡相等（约 36%）**，任何「第 i 条 ↔ 第 i 块」的位置对齐在六成以上的卡上不成立。
+> 2. 硬做对齐会把 `Fanfare` 的正文挂到 `Ward` 关键词条上，**静默产出错误效果**——比不做更糟。
+> 3. 效果原始文本（`eng_text` / `eng_texts`）**已经自然分区**（`<hr>` / `<ev>` / `<sev>` / `<ridx=N>`），编译器直接读它即可，不需要任何外部指令带做交叉验证。
+> 4. V3 代码对 `skills` 零引用。
+>
+> **处理**：`skills` 已从 `cards_eng_flat.json` / `sva_cards_text.json` 删除（`tools/strip_skills_field.py`）。
+> **卡级 `type`（1=Follower 2=Amulet 3=Spell 4=Crest）保留**——它与 `skills[].type` 不是一回事，是 `CardKind` 的直接来源。
+
+### Q5：反向验证（Layer 4）的等价性如何定义？
+**答：采用「规范化 AST 还原（Canonical Pretty-Printing）+ 同义句法归一化（Normalization）」对比。**
+编写一个确定性的 `AstToEnglishRenderer.Render(AbilitySet)`，将生成的 AST 还原为英文句子。比对前对「原句」和「还原句」做相同的确定性归一化（统一冠词 `a/an`、展开 `Replicate`、标准化标点与牛津逗号），要求归一化后的字符串 **100% 字节级相等**。
+
+---
+
+## 二、 编译器六层流水线架构
+
+```
+  [输入] eng_text (带 <b>/<hr>/<sev>) + 全卡池名录字典
+     │
+     ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ Stage 1: 结构分段器 (Block Segmenter)                                 │
+│  • 按 <hr> / <sev> 划分 Normal / Evolved / SuperEvolved 域            │
+│  • 识别编号块 (1. / 2. / 1: / 2:) 组装为树状 BlockNode（支持嵌套模式）  │
+└──────────────────────────────────────────────────────────────────────┘
+     │
+     ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ Stage 2: 闭环词法分析器 (Closed-World Lexer)                          │
+│  • Aho-Corasick 字典优先识别: CardName, CrestName, Trait, Keyword     │
+│  • 识别结构 Token: QuotedBlock("..."), Number, Stat(+X/-Y), Punct     │
+└──────────────────────────────────────────────────────────────────────┘
+     │
+     ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ Stage 3: 组合子语法解析器 (Pratt / Combinator Parser -> Semantic IR)  │
+│  • PrefixParser: 时机前缀 (Fanfare:, When...), 代价前缀 (Necromancy)  │
+│  • TargetParser: 统一解析所有复杂目标短语与限定从句 (that cost...)      │
+│  • ActionParser: 28 个核心动词骨架，递归解析引号块与子句                │
+└──────────────────────────────────────────────────────────────────────┘
+     │
+     ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ Stage 4: 控制流与上下文消解 Pass (Semantic Resolution Passes)          │
+│  • Pass 4.1: 模式树缝合 (Mode Tree Stitcher - 支持任意深度嵌套模式)     │
+│  • Pass 4.2: 变量符号表消解 (X, Y, Z 后置定义回填与状态计数器绑定)      │
+│  • Pass 4.3: 代词寄存器绑定 (it, them, the exact copy -> TargetRef)   │
+│  • Pass 4.4: Instead 透镜覆写 (Lens Rewriting: 替换数量/目标/全选模式)  │
+└──────────────────────────────────────────────────────────────────────┘
+     │
+     ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ Stage 5: AST 降级装配器 (AST Lowering -> AbilitySet)                  │
+│  • 将 Semantic IR 映射为 19 种引擎 ActionNode + TargetSpec + Predicate│
+│  • （原「与 skills[] 交叉核验」已作废，见 Q4）                        │
+└──────────────────────────────────────────────────────────────────────┘
+     │
+     ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ Stage 6: 双向还原验证器 (Round-Trip Verifier)                         │
+│  • AST -> Canonical English Text                                     │
+│  • Diff(NormalizedOriginal, RenderedText) != Empty => Throw Error!   │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 三、 Stage 1 & 2：结构分段与闭环词法分析（解决错位与卡名吞噬）
+
+### 3.1 预分段与块级树（Block Tree）
+不要直接用句号 `.` 切分字符串！因为：
+1. 卡名里有句号：`Istyndet vs. Mitilykket`（你的文档36最后一行 `Mitilykket.` 就是因为被句号错误切开导致的残骸！）。
+2. 编号里有句号：`1. Draw a card. 2. Restore 2 defense.`
+3. 引号块里有句号：`Do this 2 times: "Return your hand to deck. Draw X cards."`
+
+因此，Stage 1 先处理 HTML 标签（`<hr>`, `<sev>`）划分卡片进化阶段，然后在 Stage 2 词法分析时，**把双引号 `"..."` 内部的文本作为一个整体递归 Token 化**，并识别 `1.`、`2.` 编号标记。
+
+### 3.2 闭环词法分析器（Closed-World Lexer）设计
+
+在解析器启动时，扫描 `cards_eng_flat.json` 构建以下 **4 张静态只读字典**：
+1. `CardNameTrie`：全部 982 张卡及衍生 Token 的英文名（如 `"Dread Pirate's Flag"`, `"Istyndet vs. Mitilykket"`, `"Ominous Artifact α"`）。**注意：包含带句号、符号 `&`、逗号 `,` 的完整卡名**。
+2. `CrestNameTrie`：所有 `Gain Crest: <Name>` 出现过的纹章名（如 `"Aria, Lady of the Woods"`）。
+3. `TraitSet`：`Officer`, `Pixie`, `Puppetry`, `Artifact`, `Shikigami`, `Golem`, `Departed`, `Marine`, `Mysteria`, `Loot`, `Clue`, `Earth Sigil`, `Encroacher` 等。
+4. `CraftSet`：`Forestcraft`, `Swordcraft`, `Runecraft`, `Dragoncraft`, `Abysscraft`, `Havencraft`, `Portalcraft`, `Neutral`。
+
+**词法扫描优先级规则**：
+1. **优先匹配引号块**：遇到 `"`，提取配对的 `"` 之间的内容，递归调用 Lexer 生成 `Token.Quoted(List<Token>)`。
+2. **最长前缀匹配 `CardNameTrie` / `CrestNameTrie`**：
+   * 当扫描到 `"Summon a Mimi, Right Paw Hellhound and Coco, Left Paw Hellhound."` 时，Trie 直接最长匹配出 `CardName("Mimi, Right Paw Hellhound")` 和 `CardName("Coco, Left Paw Hellhound")`！
+   * 当扫描到 `"Istyndet vs. Mitilykket"` 时，Trie 整体吃掉中间的 `.`，绝不会断句！
+   * **上下文学名消歧**：像 `"Ward"`、`"Storm"`、`"Drain"`、`"Bane"` 既是关键词，有时又单独成句（在模式列表 `1. Storm. 2. Bane.` 中）。Lexer 标记为 `Token.Keyword(kw)`。
+
+---
+
+## 四、 Stage 3：组合子语法（Compositional Grammar）设计
+
+摒弃正则后，我们用 **递归下降 / 解析器组合子（Parser Combinators）** 将语法拆解为 4 个正交模块。
+
+### 4.1 模块一：统一目标短语语法（`TargetPhraseParser`）
+全卡池所有寻找目标的描述，无论出现在 `Select`、`Deal damage to`、`Give`、`Destroy` 还是 `Summon ... from your deck`，全部符合同一套英语名词短语（NP）生成式：
+
+$$\text{TargetNP} \rightarrow [\text{Quantifier}] \ [\text{SelectMod}] \ [\text{DistinctMod}] \ [\text{OtherMod}] \ [\text{Owner}] \ [\text{StateMod}^*] \ [\text{CostMod}] \ [\text{Trait/Craft}^*] \ \text{CoreNoun} \ [\text{ZonePhrase}] \ [\text{PostFilter}^*]$$
+
+各槽位与 `TargetSpec` 的精确映射表：
+
+| 槽位名称 | 匹配词例（来自 1450 句全集） | 映射到的 AST `TargetSpec` / `Predicate` 属性 |
+| :--- | :--- | :--- |
+| **Quantifier** | `a`, `an`, `all`, `both`, `2`, `X`, `the 2 leftmost` | `Mode = All / First`, `Count = Const(N) / Var(X)` |
+| **SelectMod** | `random`, `unselected` | `Mode = Random`, `Where &= Not(IsPrevious)` |
+| **DistinctMod** | `differently named` | `TargetSpec.DistinctByName = true` |
+| **OtherMod** | `another`, `other` | `Where &= Not(IsSelf)` |
+| **Owner** | `allied`, `enemy`, `your`, `your opponent's` | `Owner = Self / Opponent` |
+| **StateMod** | `unevolved`, `evolved`, `super-evolved`, `damaged` | `Where &= HasFlag(Evolved / Damaged...)` |
+| **CostMod** | `1-cost`, `3-base-cost`, `X-cost` | `Where &= StatCompare(Cost/BaseCost, Eq, N)` |
+| **Trait/Craft** | `Swordcraft`, `Artifact`, `Puppetry`, `non-Encroacher` | `Where &= HasTrait(...) / Not(HasTrait(...))` |
+| **CoreNoun** | `follower(s)`, `spell(s)`, `amulet(s)`, `card(s)`, `leader(s)`, `enemies`, `allies`, `copies of <CardName>`, `<CardName>` | `CardType = Follower/Spell/Amulet...` 或 `CardId = id` |
+| **ZonePhrase** | `on the field`, `in your hand`, `from your deck`, `destroyed this match` | `Zone = Board / Hand / Deck / Cemetery` |
+| **PostFilter** | `with Ward`, `with 3 defense or less`, `with the highest attack`, `that cost 3 or less`, `that didn't attack this turn`, `other than the attack target` | 尾部修饰链，循环追加到 `Where` 谓词树或 `Sort = Attack, SortDescending = true` |
+
+**看看这有多优雅**：
+当解析 Rodeo 的 `"3 random differently named amulets that cost 3 or less from your deck"` 时，`TargetPhraseParser` 按槽位顺序一路消费完所有 Token，直接产出一个完美结构化的 `TargetSpec`，一行多余的正则都不需要！
+
+### 4.2 模块二：能力前缀与触发器语法（`PrefixParser`）
+每段文本开头可能带有多个前缀修饰（可叠加，如 `Countdown (1) Aura At the end of your turn, if ..., Combo (3) - ...`）：
+
+```csharp
+// 前缀修饰符的统一抽象
+public abstract record AbilityPrefix;
+public record TimingPrefix(Timing Timing, Predicate? TriggerFilter = null) : AbilityPrefix;
+public record CostPrefix(Preprocess Cost) : AbilityPrefix;         // Engage(1), Necromancy(4), Earth Rite(1)
+public record GateConditionPrefix(Predicate Condition) : AbilityPrefix; // Combo(3) -, Rally(10) -, If ..., Skybound Art -
+public record EnhancePrefix(int Cost) : AbilityPrefix;             // Enhance (7):
+public record OncePerTurnPrefix() : AbilityPrefix;                 // Once on each of your turns,
+public record DuringTurnPrefix(ZoneScope TurnOwner) : AbilityPrefix; // During your turn,
+```
+
+`PrefixParser` 循环剥离句首前缀，直到遇到核心动词（或编号 `1.`），将剥离出的前缀挂载到当前 `SemanticAbility` 的上下文上。
+
+### 4.3 模块三：28 个核心动词骨架（`ActionSkeletonParser`）
+剥离前缀后，全量 1450 句的祈使句全部由以下核心动词引导，每个动词对应一个确定的解析函数：
+
+1. **`Select`**: `Select <TargetNP> [and <VP1>, <VP2>...]`
+2. **`Deal`**: `Deal <Value> damage [split between | to] <TargetNP> [and <Value> damage to <TargetNP>]`
+3. **`Restore` / `Fully restore`**: `Restore <Value> defense to <TargetNP>` / `Fully restore the defense of <TargetNP>`
+4. **`Draw`**: `Draw <TargetNP>` (如 `a card`, `2 Swordcraft followers`)
+5. **`Summon`**: `Summon [an exact copy of | <Count> copies of] <CardList | TargetNP>`
+6. **`Add`**: `Add [an exact copy of | <Count> copies of] <CardList | TargetNP> to your (hand|deck) [without revealing it/them]`
+7. **`Give`**: `Give <TargetNP> <GrantableList> [until the end of (the | your opponent's) turn]`
+8. **`Remove`**: `Remove (Ward | Last Words | all abilities) from <TargetNP>`
+9. **`Set` / `Halve` / `Swap`**: `Set the (attack|defense|cost) of <TargetNP> to <Value>` / `Swap <TargetNP>'s attack and defense`
+10. **`Reduce` / `Increase`**: `(Reduce|Increase) the cost of <TargetNP> by <Value>` / `Increase your Combo by <Value>`
+11. **`Destroy` / `Banish` / `Discard` / `Return`**: `(Destroy|Banish|Discard) <TargetNP>` / `Return <TargetNP> to (hand|deck)`
+12. **`Transform`**: `Transform <TargetNP> into <CardRef | TargetNP>`
+13. **`Evolve` / `Super-evolve`**: `(Evolve|Super-evolve) <TargetNP>`
+14. **`Gain` / `Consume`**: `Gain (<Value> earth sigils | <Value> shadows | <Value> max play point | Crest: <CrestName>)` / `Consume <Value> clue(s) [to <VP>]`
+15. **`Recover` / `Fully recover`**: `Recover <Value> (play points | evolution point | super-evolution points)`
+16. **`Spellboost`**: `Spellboost (<TargetNP> | your hand) [<Value> times]`
+17. **`Reanimate`**: `Reanimate (<Value>) [and Reanimate (<Value>)]`
+18. **`Advance` / `Delay`**: `(Advance|Delay) the count(s) of <TargetNP> by <Value>`
+19. **`Invoke`**: `Invoke this card`
+20. **`Replace`**: `Replace your deck with the Apocalypse Deck`
+21. **`Replicate`**: `Replicate the effects of this card's Fanfare ability`
+22. **`Do`**: `Do this <Value> time(s): <QuotedBlock>`
+23. **`Activate` / `Select a Mode`**: 模式与分支触发器（详见第五节控制流设计）。
+
+---
+
+## 五、 Stage 4：复杂控制流与嵌套模式设计（核心重头戏）
+
+你特别提到要支持复杂的控制流，例如**在模式（多选项择 1）中嵌套模式**、动态修改模式选择数量、按顺序/随机激活子能力、`Do this N times` 内部嵌套条件等。
+
+### 5.1 模式选择与嵌套模式（Nested Modes）的统一模型
+
+先看全量卡池中「多选/分支控制流」的 5 种表现形式：
+1. **标准主动选模式**：`Select a Mode to activate.` / `Select 2 Modes to activate.` 后跟 `1. ... 2. ... 3. ...`
+2. **随机抽选子能力**：`Activate 2 random abilities from the following.` / `Give this follower 3 random abilities from the following.` 后跟 `1. ... 2. ...`
+3. **顺序/不重复状态机激活**：`activate an ability in sequence from the following.` / `activate a random ability that hasn't been activated yet from the following.`
+4. **融合数量分支表（Switch-Case）**：`1: Ominous Artifact α 2: Ominous Artifact β 3 or more: Ominous Artifact γ`
+5. **嵌套模式（Mode in Mode / Mode in Control Flow）**：
+   * 形态 A：**在条件/代价中嵌套模式**，如 `Fanfare: Earth Rite (1) - Select a Mode to activate.`，或者在 `1.` 选项中带有 `Earth Rite (1) - Give this follower +2/+2.`
+   * 形态 B：**在模式选项 `1.` 内部再次出现 `Select a Mode to activate` 或子选项列表**。
+   * 形态 C：**元编程修改模式（Meta-Mode）**，如卡面：`Reduce your faith's value by 10 to give it "Increase the number of Modes you can select by 1."` 以及 `Enhance (8): Activate all of them instead.`
+
+#### 5.1.1 语法树如何表达任意深度的嵌套模式？
+在我们的语义中间层（Semantic IR）和最终 AST 中，**模式（`SelectModesNode` / `ChooseNode`）本身就是一个普通的 `ActionNode`**。既然 `SelectModesNode.Options` 的类型是 `IReadOnlyList<IReadOnlyList<ActionNode>>`（即每个分支都是一个 `ActionNode` 列表），那么任何一个分支内部都可以包含另一个 `SelectModesNode`、`IfNode` 或 `RepeatNode`！
+
+问题在于：**在扁平或半扁平的文本流中，解析器如何准确切分并配对嵌套的 `1. 2. 3.` 选项块？**
+
+#### 5.1.2 栈式模式收集器算法（Stack-Based Mode Collector）
+我们设计一个基于**作用域栈（Scope Stack）**的递归块消费算法，完美支持以下所有嵌套写法：
+
+* **情况 1：引号内嵌式（Quoted Nesting）**
+  例如：`1. Do this 2 times: "Select a Mode to activate. 1. Draw a card. 2. Deal 2 damage."`
+  因为 Stage 2 的 Lexer 已经把 `"..."` 识别为递归的 `Token.Quoted`，当外层解析完 `1.` 进入引号块时，内层拥有独立的 Token 流，自然递归构造出内层的 `SelectModesNode`！
+* **情况 2：序号重置式 / 子段落式嵌套（Sequential / Sub-block Nesting）**
+  假设一段文本流（或跨段落流）为：
+  ```text
+  Fanfare: Select a Mode to activate.
+  1. Select a Mode to activate.
+     1. Draw a card.
+     2. Restore 2 defense to your leader.
+  2. Deal 4 damage to all enemy followers.
+  ```
+  **解析算法（`ParseModeBlock`）**：
+  1. 当解析器遇到模式引导句（如 `Select a Mode to activate` 或 `... from the following`），它创建一个 `PendingModeDispatcher(pickCount, modeKind)` 压入栈，并调用 `ConsumeNumberedOptions(expectedStart: 1)`。
+  2. 在解析当前层的第 $k$ 个选项（例如外层的 `1.`）的动作序列时：
+     * 如果该选项内部**又遇到了模式引导句**（`Select a Mode...`），触发**递归调用** `ConsumeNumberedOptions(expectedStart: 1)`！
+     * 内层消费 `1.`, `2.`... 直到下一个编号不再递增（例如遇到外层的 `2.`，因为内层刚消费完 `2.`，下一个合法内层编号必须是 `3.`，遇到 `2.` 说明内层结束，回退 Token 流并弹出栈，将 `2.` 交还给外层！）。
+     * 如果子模式使用的是二级编号（如 `a. / b.` 或 `(1) / (2)`），则按编号类型（`Numbered` vs `Lettered` vs `ColonMapped`）直接区分层级。
+
+```csharp
+// 递归消费选项流的核心伪代码（支持嵌套模式）
+private List<List<SemanticAction>> ConsumeNumberedOptions(TokenStream stream)
+{
+    var options = new List<List<SemanticAction>>();
+    int expectedIndex = 1;
+
+    while (stream.TryPeekOptionHeader(out int actualIndex) && actualIndex == expectedIndex)
+    {
+        stream.ConsumeOptionHeader(); // 消费 "1." / "2."
+        var branchActions = new List<SemanticAction>();
+
+        // 消费当前分支内的所有句子，直到遇到下一个选项头或块结束
+        while (!stream.IsAtEnd && !stream.IsNextOptionHeader())
+        {
+            var action = ParseSentenceOrControlFlow(stream);
+            // 如果该句子本身是一个嵌套的 Mode 引导句（如 "Select a Mode to activate."）
+            // ParseSentenceOrControlFlow 内部会递归调用 ConsumeNumberedOptions！
+            branchActions.Add(action);
+        }
+
+        options.Add(branchActions);
+        expectedIndex++;
+    }
+
+    if (options.Count < 2)
+        throw new ParseException(stream.CurrentSpan, $"Mode 声明后至少需要 2 个选项，实际找到 {options.Count} 个。");
+
+    return options;
+}
+```
+
+### 5.2 `instead` 覆写语义：基于 AST 透镜（Lens Rewriting）的优雅实现
+
+在你的卡池中，有大量类似这样的句子：
+* `Do this 1 time: "Deal 2 damage to a random enemy follower." Combo (3) - Do it 2 times instead.`
+* `Deal 2 damage to a random enemy follower. Combo (3) - Deal damage to all enemy followers instead.`
+* `Select a Mode to activate. ... If there are at least 2 allied cards on the field, activate all of them instead.`
+* `Fanfare: Select an enemy follower on the field and destroy it. Super-Evolve: Select 2 instead.`
+
+旧解析器把 `instead` 当成独立动作，必然丢失上下文。
+**正确设计**：在 Semantic IR 中，将带有 `instead` 的句子解析为一个 **`InsteadPatch`（增量补丁节点）**，然后在 Pass 4.4 中通过 **树透镜（Tree Lens）** 与前一个动作合成一个 `IfNode`！
+
+```csharp
+public abstract record InsteadPatch;
+public record AmountPatch(ValueExpr NewAmount) : InsteadPatch;        // "Deal 4 damage instead" / "Restore 4 defense instead"
+public record CountPatch(ValueExpr NewCount) : InsteadPatch;          // "Select 2 instead" / "Summon 4 instead" / "Draw 2 instead"
+public record RepeatPatch(ValueExpr NewRepeat) : InsteadPatch;        // "Do it 3 times instead"
+public record TargetPatch(TargetSpec PartialTarget) : InsteadPatch;   // "Deal damage to all enemy followers instead"
+public record ActionReplacePatch(SemanticAction Replacement) : InsteadPatch; // "Banish all enemy followers with 3 defense or less instead"
+public record ActivateAllModesPatch() : InsteadPatch;                 // "Activate all of them instead"
+```
+
+**合成转换法则（Pass 4.4 `InsteadWeaver`）**：
+当序列中出现 `[ PrevAction, ConditionalPatch(cond, patch) ]` 时：
+1. 克隆 `PrevAction`，将 `patch` 应用到克隆体上生成 `PatchedAction`：
+   * 若 `patch` 是 `CountPatch(2)`，且 `PrevAction` 是 `Select(count: 1) -> Destroy(it)`，则将 `Select` 的 `Count` 改为 `2`！
+   * 若 `patch` 是 `ActivateAllModesPatch`，且 `PrevAction` 是 `SelectModes(options, count: 1)`，则生成 `SelectModes(options, count: options.Count)`（或者直接展开为顺序执行所有分支的 `SequenceNode`）！
+2. 用生成的 `IfNode(Condition: cond, Then: PatchedAction, Else: PrevAction)` **原地替换** `PrevAction`！
+
+这样一来，运行时引擎甚至不需要知道什么是 `instead`，它看到的只是一个标准的 `If-Then-Else` 节点！
+
+### 5.3 代词寄存器与作用域绑定（Anaphora Resolution Pass）
+
+卡面中充斥着代词：`it`, `them`, `the exact copy`, `the exact copies`, `the copy`, `the selected follower`, `the opposing follower`。
+我们在 Pass 4.3 维护一个局部作用域符号表 `ScopeRegister`：
+
+| 产生绑定的前序动作 | 写入的寄存器槽位 | 后续句中的代词 | 解析后的 `TargetSpec` 绑定方式 |
+| :--- | :--- | :--- | :--- |
+| `Select <TargetNP>` | `reg.Selected = TargetNP` | `it` / `them` / `the selected card` | 若仅被消费 1 次，直接将 `TargetNP(Mode=Choose)` 合并进消费动作；若被消费多次（如 `remove all abilities from it, and deal it 3 damage`），第 1 个动作拿 `TargetNP(Mode=Choose)`，后续动作拿 `Where = PredOp.IsPrevious` |
+| `Summon <Card/NP>` | `reg.LastCreated = SummonedRef` | `it` / `them` / `the exact copy` | `Where = PredOp.IsPrevious`（指向刚入场的实体） |
+| `Add <Card/NP> to hand` | `reg.LastAdded = AddedRef` | `it` / `them` / `the copy` | `Zone = Hand, Where = PredOp.IsPrevious`（如 `Add a Puppet to your hand and give it +3/+0`） |
+| `When/Whenever <NP> enters/evolves` | `reg.TriggerSubject = NP` | `it` | `Where = PredOp.IsTriggerTarget`（指向触发该事件的角色） |
+| `Clash:` / `Follower Strike:` | `reg.Opposing = OpposingFollower` | `the opposing follower` / `it` | `Where = PredOp.IsOpposing` |
+
+**强制校验**：如果在任何动作中遇到了 `it` 或 `them`，而当前 `ScopeRegister` 中对应的槽位为空，**直接抛出编译异常**，绝不静默跳过！
+
+### 5.4 变量符号表（`X`, `Y`, `Z` 后置定义消解 Pass）
+
+在《文档 36》的 `X（34 句）` 分类中，`X` 有两种截然不同的生命周期：
+1. **局部计算变量（后置定义）**：
+   * 例：`Deal X damage to all enemy followers. X is this follower's attack.`
+   * 例：`Summon 2 copies of Guileless Newsie and set their attack and defense to X/Y. X and Y are this follower's attack and defense.`
+   * **处理方式**：Stage 3 把 `X is <ValueExpr>` 解析为伪语句 `DefineVar("X", expr)`。Pass 4.2 扫描同一 `Ability` 内的所有 `DefineVar`，将动作树中的 `ValueExpr.Var("X")` 替换为 `expr`，随后移除 `DefineVar` 伪语句。
+2. **卡面状态计数器（前置初始化 + 事件累加）**：
+   * 例：`X starts at 0.` + `On Spellboost: Increase X by 1.` + `Fanfare: Deal X damage...`
+   * **处理方式**：当卡片级存在 `X starts at N` 时，将 `"X"` 注册到卡片级符号表 `CardSymbolTable`，所有引用 `X` 的地方映射为 `ValueExpr.CardCounter("X", initialValue: N)`。
+
+---
+
+## 六、 Stage 6：零兜底双向验证（Round-Trip Verification）
+
+为了达成你提出的 **「100% 消除静默污染，不报错即绝对正确」**，Stage 6 实现一个反向渲染器 `AstEnglishPrinter`：
+
+```csharp
+public static class RoundTripVerifier
+{
+    public static VerificationResult Verify(CardRawData card, AbilitySet ast)
+    {
+        // 1. 将 AST 重新渲染为规范化英文
+        string rendered = AstEnglishPrinter.Print(ast, card);
+
+        // 2. 对原句与渲染句做纯语法层面的同义归一化（不改变任何语义词）
+        string normOriginal = NormalizeSurfaceForm(card.EngText);
+        string normRendered = NormalizeSurfaceForm(rendered);
+
+        if (normOriginal != normRendered)
+        {
+            return VerificationResult.Failed(
+                cardId: card.CardId,
+                expected: normOriginal,
+                actual: normRendered,
+                diffSpan: FindFirstDiff(normOriginal, normRendered)
+            );
+        }
+        return VerificationResult.Ok();
+    }
+}
+```
+
+**什么是合法的 `NormalizeSurfaceForm`（表面形式归一化）？**
+* 剥离 HTML 富文本标签（`<b>`, `</b>`, `<color=...>`），将 `<hr>` 统一为 `\n---\n`。
+* 统一不定冠词：`an` → `a`，`1 time` ↔ `1 times`（仅用于比对）。
+* 统一标点间距与牛津逗号（`, and ` → ` and `）。
+* **严禁在 Normalize 中删除任何实词**！如果原句有 `Give this follower Rush and Bane`，而 AST 渲染出来多了一个 `UpdateDeck`（如你在《文档 37》问题 E 抓到的 Bug），归一化比对会立刻捕获 `Expected: "... Rush and Bane." Actual: "... Rush, Bane, and UpdateDeck."` 并阻断构建！
+
+---
+
+## 七、 核心代码结构蓝图（C# 实现示范）
+
+你可以用不到 1500 行干净的 C# 代码彻底替换掉原来 140KB 的 `EnglishGrammar.cs` + `EnglishMapper.cs`。以下是核心骨架代码：
+
+```csharp
+namespace KernelV2.English.Compiler;
+
+// ==========================================
+// 1. 强类型词法 Token（彻底消灭正则贪婪吞噬）
+// ==========================================
+public enum TokenKind
+{
+    Word, Number, StatMod,       // 普通词, 数字/X/Y, +1/+1 或 -0/-X
+    CardName, CrestName,         // 闭环字典命中的专有名词 (携带精确 ID)
+    Keyword, Trait, Craft,       // 闭环字典命中的游戏术语
+    OptionHeader,                // "1.", "2.", "1:", "3 or more:"
+    QuotedBlock,                 // 双引号 "..." 内部递归 Token 列表
+    Colon, Comma, Period, Dash,  // 标点符号
+    SectionBreak, SuperEvolveBreak, Eof
+}
+
+public readonly record struct Token(
+    TokenKind Kind,
+    string Text,
+    int Offset,
+    int EntityId = 0,
+    IReadOnlyList<Token>? InnerTokens = null // 用于 QuotedBlock
+);
+
+// ==========================================
+// 2. 语义中间表示 (Semantic IR) - 解耦自然语言与底层 AST
+// ==========================================
+public sealed class SemanticAbility
+{
+    public List<AbilityPrefix> Prefixes { get; } = new();
+    public List<SemanticStatement> Statements { get; } = new();
+}
+
+public abstract record SemanticStatement;
+
+// 动作节点（可递归包含子语句）
+public record VerbStatement(
+    Verb Verb,
+    TargetSpec? Target,
+    ValueExpr? Amount = null,
+    IReadOnlyList<GrantableEffect>? Grants = null,
+    DurationScope Duration = DurationScope.Permanent
+) : SemanticStatement;
+
+// 模式选择（天然支持任意深度的嵌套模式）
+public record ModeStatement(
+    ModeDispatchKind DispatchKind, // Choose / Random / InSequence / RandomUnactivated / FuseSwitch
+    ValueExpr PickCount,
+    IReadOnlyList<IReadOnlyList<SemanticStatement>> Branches // 每个分支又是 Statement 列表！
+) : SemanticStatement;
+
+// 循环块 (Do this N times: "...")
+public record RepeatStatement(
+    ValueExpr Count,
+    IReadOnlyList<SemanticStatement> Body
+) : SemanticStatement;
+
+// 条件块 (If ..., ...)
+public record ConditionalStatement(
+    Predicate Condition,
+    IReadOnlyList<SemanticStatement> ThenBody,
+    IReadOnlyList<SemanticStatement>? ElseBody = null
+) : SemanticStatement;
+
+// 延迟消解的伪节点（在 Stage 4 Pass 中被消除）
+public record DefineVarStatement(string VarName, ValueExpr Expr) : SemanticStatement;
+public record InsteadStatement(Predicate Condition, InsteadPatch Patch) : SemanticStatement;
+
+// Give 动词的宾语项（解决 "+1/+1, Rush, andLast Words: ..." 的并列问题）
+public abstract record GrantableEffect;
+public record StatGrant(ValueExpr Attack, ValueExpr Defense) : GrantableEffect;
+public record KeywordGrant(string Keyword, bool IsRestriction = false) : GrantableEffect;
+public record AbilityGrant(IReadOnlyList<SemanticAbility> GrantedAbilities) : GrantableEffect;
+```
+
+### 看看复杂句在这个架构下是如何被解析的：
+
+#### 案例 1：引号内嵌多句 + 变量后置定义 + 条件分支 + 超进化复刻
+> **原句**：`Fanfare: Do this 2 times: "Return your hand to deck. Draw X cards. X is the number of cards you returned. Then, if you have at least 4 cards with the same cost in your hand, deal 4 damage to all enemies." Super-Evolve: Replicate the effects of this card's Fanfare ability.`
+
+1. **Stage 2 (Lexer)**：将引号内的 4 句话打包为一个 `Token.QuotedBlock`。
+2. **Stage 3 (Parser)**：
+   * 外层识别 `TimingPrefix(Play)` + `RepeatStatement(Count: 2, Body: Parse(QuotedBlock))`。
+   * 递归解析 `QuotedBlock` 产出 4 条 `SemanticStatement`：
+     1. `VerbStatement(ReturnToDeck, Target: Hand/All)`
+     2. `VerbStatement(Draw, Count: Var("X"))`
+     3. `DefineVarStatement("X", ValueExpr.HistoryCount(ReturnedByThisAbility))`
+     4. `ConditionalStatement(Cond: SameCostInHand >= 4, Then: [VerbStatement(Damage, 4, Enemies/All)])`
+3. **Stage 4 (Pass 4.2 变量消解)**：将第 2 句的 `Var("X")` 替换为 `HistoryCount(ReturnedByThisAbility)`，删掉第 3 句 `DefineVarStatement`。
+4. **Stage 5 (Lowering)**：生成 `RepeatNode(2, SequenceNode(ZoneMove, Draw, IfNode))`，超进化段落生成 `InvokeSkillAction(Play)`。**零正则 hack，层次极其清晰！**
+
+#### 案例 2：多动作共享目标 + 移除能力 + 伤害
+> **原句**：`Fanfare: Select 2 enemy followers on the field, remove all abilities from them, and deal them 9 damage.`
+
+1. **Stage 3 (Parser)**：
+   * `Select` 解析出 `TargetNP(Owner=Opponent, Zone=Board, Type=Follower, Mode=Choose, Count=2)`。
+   * 发现后面紧跟 `, <VP1>, and <VP2>` 动词短语并列结构。
+   * 解析 `<VP1>`: `RemoveAbilities(Target: Pronoun("them"))`。
+   * 解析 `<VP2>`: `Damage(Amount: 9, Target: Pronoun("them"))`。
+2. **Stage 4 (Pass 4.3 代词绑定)**：
+   * 看到 `Select` 产出的目标被消费了 **2 次**。
+   * 将第 1 个动作 `RemoveAbilities.Target` 替换为 `TargetNP(Mode=Choose, Count=2)`。
+   * 将第 2 个动作 `Damage.Target` 替换为 `TargetSpec(Where = PredOp.IsPrevious)`。
+
+---
+
+## 八、 落地实施路线图（替代原《文档37》第 4.3 节）
+
+为了让你最快看到成效，并且每一步都有 100% 确定性的量化验收指标，建议按以下 5 步推进：
+
+### Step 1：构建闭环词典与全量 Tokenizer（预计耗时：0.5 天）
+* 从 `cards_eng_flat.json` 自动导出所有 `CardName`、`CrestName`、`Trait`、`Keyword` 字典。
+* 编写 `ClosedWorldLexer`，跑通全部 982 张卡的文本分词。
+* **验收标准**：1450 个句子 100% 完成 Token 化，无任何 `UnknownToken`；验证 `Istyndet vs. Mitilykket` 不再被句号截断，验证 `Rodeo` 的限定词不再进入 `CardName` Token。
+
+### Step 2：实现 `TargetPhraseParser` 单元测试（预计耗时：1 天）
+* 从 1450 个句子中提取出所有约 180 个去重后的目标名词短语（如 `a random enemy follower with the highest attack`、`3 random differently named amulets that cost 3 or less from your deck`）。
+* 编写 `TargetPhraseParser` 并对这 180 个名词短语做独立测试。
+* **验收标准**：180 个目标短语 100% 解析为准确的 `TargetSpec` 并在还原测试中通过。
+
+### Step 3：实现 28 个核心动词骨架与 `PrefixParser`（预计耗时：1.5 天）
+* 编写 `PrefixParser`（处理 `Fanfare:`, `When...`, `Combo(3) -`, `Earth Rite(1) -` 等）。
+* 编写 28 个动词的解析函数与 `GrantableEffect` 列表解析。
+* **验收标准**：1450 个独立句子 100% 生成 `SemanticAbility`，彻底删除 `PlainAction` 和 `Verb.None` 等一切兜底代码。
+
+### Step 4：实现 Stage 4 四个控制流 Pass（预计耗时：1 天）
+* 实现 `ModeTreeStitcher`（支持嵌套模式）、`VariableResolver`（消解 X/Y/Z）、`AnaphoraResolver`（消解 it/them）、`InsteadWeaver`（合成 IfNode）。
+* **验收标准**：包含模式选择、`instead`、`X is ...` 的复杂卡（如 `City of Babelon`, `Rodeo`, `Dimension Climb`）全部生成无 `problems` 的 AST。
+
+### Step 5：接入 Stage 6 双向还原验证与补齐 10 个引擎执行器（预计耗时：1 天）
+* 运行 `AstEnglishPrinter` 对 982 张卡做全量双向比对。
+* 顺手补齐你在《文档 33》第五节列出的 10 个缺失执行器（`Reanimate`, `RestorePlayPoint`, `MultiAttack`, `ReturnToDeck`, `AdvanceCountdown`, `Spellboost`, `Transform`, `ReturnToHand`, `CreateDeck`, `IncreaseCombo`）。
+* **最终验收标准**：982 张卡 `problems` 数量从 **691 降为 0**，228 张静默缺失卡全部恢复结构化 AST！
+
+---
+
+> **下一步建议**：如果你需要，我可以直接为你写出 **Step 1（`ClosedWorldLexer`）+ Step 2（`TargetPhraseParser`）的完整可运行 C# 源码**，或者针对某几张最复杂的嵌套模式/控制流单卡演示完整的 IR 转换过程。

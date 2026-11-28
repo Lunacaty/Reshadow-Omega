@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<style>
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 1920px; height: 1080px; overflow: hidden;
+  background: #060714;
+  color: #F6EFE2;
+  font-family: "Microsoft YaHei", "PingFang SC", "Noto Serif SC", "Songti SC", serif;
+  -webkit-font-smoothing: antialiased;
+}
+.slide {
+  position: relative;
+  width: 1920px; height: 1080px;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse 85% 65% at 50% 18%, rgba(88, 46, 168, 0.34), transparent 65%),
+    radial-gradient(ellipse 70% 55% at 15% 88%, rgba(212, 162, 62, 0.16), transparent 60%),
+    radial-gradient(ellipse 65% 55% at 88% 82%, rgba(36, 128, 198, 0.22), transparent 60%),
+    linear-gradient(155deg, #070817 0%, #0E1029 48%, #09091B 100%);
+}
+/* Subtle starfield + diamond grid */
+.starfield {
+  position: absolute; inset: 0; pointer-events: none; z-index: 1;
+  background-image:
+    radial-gradient(1.6px 1.6px at 120px 140px, rgba(254,240,175,0.85), transparent),
+    radial-gradient(1.2px 1.2px at 420px 80px, rgba(186,230,253,0.75), transparent),
+    radial-gradient(2px 2px at 860px 110px, rgba(253,224,71,0.75), transparent),
+    radial-gradient(1.5px 1.5px at 1340px 90px, rgba(233,213,255,0.8), transparent),
+    radial-gradient(1.8px 1.8px at 1760px 160px, rgba(254,240,175,0.8), transparent),
+    radial-gradient(1.4px 1.4px at 260px 540px, rgba(167,243,208,0.6), transparent),
+    radial-gradient(1.6px 1.6px at 1680px 520px, rgba(253,224,71,0.7), transparent),
+    radial-gradient(1.3px 1.3px at 540px 960px, rgba(233,213,255,0.65), transparent),
+    radial-gradient(1.7px 1.7px at 1420px 940px, rgba(254,240,175,0.75), transparent),
+    radial-gradient(1.2px 1.2px at 980px 990px, rgba(186,230,253,0.7), transparent);
+}
+/* Ornate double gold border & SVG corners */
+.frame-outer {
+  position: absolute; inset: 24px; z-index: 20; pointer-events: none;
+  border: 2px solid rgba(232, 193, 108, 0.52);
+  box-shadow: inset 0 0 0 6px rgba(10, 12, 32, 0.6), inset 0 0 0 7px rgba(232, 193, 108, 0.25);
+}
+.corner { position: absolute; width: 92px; height: 92px; z-index: 25; pointer-events: none; }
+.corner.tl { top: 14px; left: 14px; }
+.corner.tr { top: 14px; right: 14px; transform: scaleX(-1); }
+.corner.bl { bottom: 14px; left: 14px; transform: scaleY(-1); }
+.corner.br { bottom: 14px; right: 14px; transform: scale(-1, -1); }
+
+/* Header bar for content slides */
+.slide-header {
+  position: relative; z-index: 10;
+  padding: 54px 86px 0 86px;
+  display: flex; align-items: flex-end; justify-content: space-between;
+}
+.eyebrow {
+  font-family: "Cinzel", "Georgia", "Times New Roman", serif;
+  font-size: 16px; letter-spacing: 5px; text-transform: uppercase;
+  color: #E7C373; margin-bottom: 10px;
+  display: flex; align-items: center; gap: 12px;
+}
+.eyebrow::before {
+  content: "✦"; color: #FDE68A; font-size: 18px;
+}
+.slide-title {
+  font-family: "STZhongsong", "SimSun", "Songti SC", "Microsoft YaHei", serif;
+  font-size: 50px; font-weight: 700; line-height: 1.15; letter-spacing: 2px;
+  background: linear-gradient(180deg, #FFFDF4 0%, #FCE6A6 52%, #C9963B 100%);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 4px 16px rgba(212, 162, 62, 0.32));
+}
+.page-badge {
+  font-family: "Georgia", serif;
+  font-size: 18px; letter-spacing: 3px; color: rgba(246, 224, 168, 0.8);
+  padding: 8px 20px;
+  border: 1px solid rgba(232, 193, 108, 0.45);
+  background: rgba(15, 18, 46, 0.65);
+  border-radius: 999px;
+}
+.divider-line {
+  position: relative; z-index: 10;
+  margin: 22px 86px 0 86px; height: 2px;
+  background: linear-gradient(90deg, rgba(232,193,108,0.85) 0%, rgba(168,125,245,0.55) 48%, rgba(232,193,108,0.08) 100%);
+}
+.divider-line::after {
+  content: "❖"; position: absolute; left: 0; top: -11px;
+  color: #FDE68A; font-size: 18px;
+}
+
+/* Ornate Glass Panel */
+.panel {
+  position: relative;
+  background: linear-gradient(160deg, rgba(22, 24, 58, 0.82) 0%, rgba(11, 13, 33, 0.90) 100%);
+  border: 1.5px solid rgba(232, 193, 108, 0.42);
+  border-radius: 16px;
+  box-shadow:
+    0 18px 46px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 243, 200, 0.22),
+    inset 0 0 32px rgba(124, 77, 255, 0.08);
+  overflow: hidden;
+}
+.panel-glow-violet {
+  border-color: rgba(178, 132, 255, 0.55);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55), inset 0 0 36px rgba(139, 92, 246, 0.16);
+}
+.panel-glow-cyan {
+  border-color: rgba(96, 205, 255, 0.5);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55), inset 0 0 36px rgba(56, 189, 248, 0.14);
+}
+.panel-glow-gold {
+  border-color: rgba(246, 203, 110, 0.65);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6), inset 0 0 36px rgba(245, 185, 66, 0.14);
+}
+
+.shot-frame {
+  position: relative;
+  border-radius: 14px;
+  padding: 8px;
+  background: linear-gradient(145deg, rgba(246,207,118,0.65), rgba(140,94,240,0.45), rgba(246,207,118,0.4));
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.72), 0 0 35px rgba(139, 92, 246, 0.22);
+}
+.shot-frame img {
+  display: block; width: 100%; height: 100%; object-fit: cover;
+  border-radius: 9px; border: 1px solid rgba(255, 244, 214, 0.22);
+}
+.tag-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 16px; border-radius: 999px;
+  font-size: 16px; font-weight: 600; letter-spacing: 1px;
+  background: rgba(232, 193, 108, 0.14);
+  border: 1px solid rgba(232, 193, 108, 0.5);
+  color: #FCE6A6;
+}
+.tag-pill.violet { background: rgba(139, 92, 246, 0.18); border-color: rgba(186, 148, 255, 0.55); color: #E9D5FF; }
+.tag-pill.cyan   { background: rgba(56, 189, 248, 0.16); border-color: rgba(125, 211, 252, 0.55); color: #BAE6FD; }
+
+.footer-bar {
+  position: absolute; left: 86px; right: 86px; bottom: 40px; z-index: 15;
+  display: flex; justify-content: space-between; align-items: center;
+  font-size: 15px; letter-spacing: 2px; color: rgba(226, 214, 190, 0.55);
+}
+
+
+.s5-wrap { position: relative; z-index: 10; padding: 26px 86px 0 86px; }
+.s5-gallery {
+  display: grid; grid-template-columns: 1024px 1fr; gap: 26px; margin-bottom: 20px;
+}
+.s5-hero {
+  position: relative; height: 582px;
+}
+.s5-hero img { object-fit: contain; background: #142822; }
+.shot-caption {
+  position: absolute; left: 16px; top: 14px; z-index: 5;
+  padding: 6px 16px; border-radius: 999px;
+  font-size: 15px; font-weight: 600; letter-spacing: 1px; color: #FFF5D6;
+  background: rgba(8, 10, 26, 0.88);
+  border: 1px solid rgba(232, 193, 108, 0.68);
+  box-shadow: 0 6px 20px rgba(0,0,0,0.65);
+}
+.shot-caption.sm { left: 12px; top: 10px; padding: 4px 13px; font-size: 13px; }
+.s5-subcol {
+  display: flex; flex-direction: column; gap: 20px;
+}
+.s5-subshot {
+  position: relative; height: 281px;
+}
+.s5-subshot img { object-fit: contain; background: #111F1C; }
+.rune-bar {
+  padding: 16px 28px;
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px;
+}
+.rune-item {
+  border-left: 3px solid rgba(232,193,108,0.65); padding-left: 16px;
+}
+.rune-item .rt { font-size: 20px; font-weight: 700; color: #FCE6A6; margin-bottom: 4px; }
+.rune-item .rd { font-size: 16px; color: #CFC8E8; line-height: 1.45; }
+
+</style>
+</head>
+<body>
+<div class="slide">
+  <div class="starfield"></div>
+  <div class="frame-outer"></div>
+  <div class="corner tl">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  <div class="corner tr">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  <div class="corner bl">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  <div class="corner br">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  
+<div class="slide-header">
+  <div>
+    <div class="eyebrow">ASTRAL ARENA · 实机战场视觉与打击表现</div>
+    <div class="slide-title">还原纯正对战手感 · 铺场交锋、换牌与打击特效</div>
+  </div>
+  <div class="page-badge">CHAPTER 04</div>
+</div>
+<div class="divider-line"></div>
+<div class="s5-wrap">
+  <div class="s5-gallery">
+    <div class="shot-frame s5-hero">
+      <img src="file:///E:/text/reshadow/docs/%E5%AE%A3%E4%BC%A0PPT/assets/battle_board_dmg.png" alt="Live 4v4 Battle & Damage VFX"/>
+      <div class="shot-caption">✦ 实机对战 · 4v4 随从交锋 / 守护金盾 / 伤害波纹与主战者掉血特效</div>
+    </div>
+    <div class="s5-subcol">
+      <div class="shot-frame s5-subshot">
+        <img src="file:///E:/text/reshadow/docs/%E5%AE%A3%E4%BC%A0PPT/assets/battle_mulligan.png" alt="Mulligan Screen"/>
+        <div class="shot-caption sm">✦ 先后手起手换牌 · 逐张保留或重抽</div>
+      </div>
+      <div class="shot-frame s5-subshot">
+        <img src="file:///E:/text/reshadow/docs/%E5%AE%A3%E4%BC%A0PPT/assets/battle_badges.png" alt="Keyword Badges"/>
+        <div class="shot-caption sm">✦ 关键词角标 · 守护 / 突进 / 疾驰可攻高亮</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel rune-bar">
+    <div class="rune-item">
+      <div class="rt">进化 & 超进化</div>
+      <div class="rd">EP/SEP 独立解锁、免费进化、超进化溢出伤害与专属特效</div>
+    </div>
+    <div class="rune-item">
+      <div class="rt">复合打牌形态</div>
+      <div class="rd">爆能强化、激奏、结晶、抉择、融合、瞬念召唤全支持</div>
+    </div>
+    <div class="rune-item">
+      <div class="rt">职业核心体系</div>
+      <div class="rd">连击、唤灵、土之秘术、增幅、觉醒、复仇/狂乱/渴望、共鸣</div>
+    </div>
+    <div class="rune-item">
+      <div class="rt">高阶战场生态</div>
+      <div class="rd">纹章、信仰、载具、奥义/解放奥义、48 种内置关键词</div>
+    </div>
+  </div>
+</div>
+
+  
+    <div class="footer-bar">
+      <span>✦ RESHADOW · 幻想策略卡牌引擎与造卡圣殿</span>
+      <span>GODOT 4.7 MONO · KERNEL V3 · 05 / 09</span>
+    </div>
+    
+</div>
+</body>
+</html>

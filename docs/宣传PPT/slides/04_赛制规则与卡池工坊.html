@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<style>
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 1920px; height: 1080px; overflow: hidden;
+  background: #060714;
+  color: #F6EFE2;
+  font-family: "Microsoft YaHei", "PingFang SC", "Noto Serif SC", "Songti SC", serif;
+  -webkit-font-smoothing: antialiased;
+}
+.slide {
+  position: relative;
+  width: 1920px; height: 1080px;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse 85% 65% at 50% 18%, rgba(88, 46, 168, 0.34), transparent 65%),
+    radial-gradient(ellipse 70% 55% at 15% 88%, rgba(212, 162, 62, 0.16), transparent 60%),
+    radial-gradient(ellipse 65% 55% at 88% 82%, rgba(36, 128, 198, 0.22), transparent 60%),
+    linear-gradient(155deg, #070817 0%, #0E1029 48%, #09091B 100%);
+}
+/* Subtle starfield + diamond grid */
+.starfield {
+  position: absolute; inset: 0; pointer-events: none; z-index: 1;
+  background-image:
+    radial-gradient(1.6px 1.6px at 120px 140px, rgba(254,240,175,0.85), transparent),
+    radial-gradient(1.2px 1.2px at 420px 80px, rgba(186,230,253,0.75), transparent),
+    radial-gradient(2px 2px at 860px 110px, rgba(253,224,71,0.75), transparent),
+    radial-gradient(1.5px 1.5px at 1340px 90px, rgba(233,213,255,0.8), transparent),
+    radial-gradient(1.8px 1.8px at 1760px 160px, rgba(254,240,175,0.8), transparent),
+    radial-gradient(1.4px 1.4px at 260px 540px, rgba(167,243,208,0.6), transparent),
+    radial-gradient(1.6px 1.6px at 1680px 520px, rgba(253,224,71,0.7), transparent),
+    radial-gradient(1.3px 1.3px at 540px 960px, rgba(233,213,255,0.65), transparent),
+    radial-gradient(1.7px 1.7px at 1420px 940px, rgba(254,240,175,0.75), transparent),
+    radial-gradient(1.2px 1.2px at 980px 990px, rgba(186,230,253,0.7), transparent);
+}
+/* Ornate double gold border & SVG corners */
+.frame-outer {
+  position: absolute; inset: 24px; z-index: 20; pointer-events: none;
+  border: 2px solid rgba(232, 193, 108, 0.52);
+  box-shadow: inset 0 0 0 6px rgba(10, 12, 32, 0.6), inset 0 0 0 7px rgba(232, 193, 108, 0.25);
+}
+.corner { position: absolute; width: 92px; height: 92px; z-index: 25; pointer-events: none; }
+.corner.tl { top: 14px; left: 14px; }
+.corner.tr { top: 14px; right: 14px; transform: scaleX(-1); }
+.corner.bl { bottom: 14px; left: 14px; transform: scaleY(-1); }
+.corner.br { bottom: 14px; right: 14px; transform: scale(-1, -1); }
+
+/* Header bar for content slides */
+.slide-header {
+  position: relative; z-index: 10;
+  padding: 54px 86px 0 86px;
+  display: flex; align-items: flex-end; justify-content: space-between;
+}
+.eyebrow {
+  font-family: "Cinzel", "Georgia", "Times New Roman", serif;
+  font-size: 16px; letter-spacing: 5px; text-transform: uppercase;
+  color: #E7C373; margin-bottom: 10px;
+  display: flex; align-items: center; gap: 12px;
+}
+.eyebrow::before {
+  content: "✦"; color: #FDE68A; font-size: 18px;
+}
+.slide-title {
+  font-family: "STZhongsong", "SimSun", "Songti SC", "Microsoft YaHei", serif;
+  font-size: 50px; font-weight: 700; line-height: 1.15; letter-spacing: 2px;
+  background: linear-gradient(180deg, #FFFDF4 0%, #FCE6A6 52%, #C9963B 100%);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 4px 16px rgba(212, 162, 62, 0.32));
+}
+.page-badge {
+  font-family: "Georgia", serif;
+  font-size: 18px; letter-spacing: 3px; color: rgba(246, 224, 168, 0.8);
+  padding: 8px 20px;
+  border: 1px solid rgba(232, 193, 108, 0.45);
+  background: rgba(15, 18, 46, 0.65);
+  border-radius: 999px;
+}
+.divider-line {
+  position: relative; z-index: 10;
+  margin: 22px 86px 0 86px; height: 2px;
+  background: linear-gradient(90deg, rgba(232,193,108,0.85) 0%, rgba(168,125,245,0.55) 48%, rgba(232,193,108,0.08) 100%);
+}
+.divider-line::after {
+  content: "❖"; position: absolute; left: 0; top: -11px;
+  color: #FDE68A; font-size: 18px;
+}
+
+/* Ornate Glass Panel */
+.panel {
+  position: relative;
+  background: linear-gradient(160deg, rgba(22, 24, 58, 0.82) 0%, rgba(11, 13, 33, 0.90) 100%);
+  border: 1.5px solid rgba(232, 193, 108, 0.42);
+  border-radius: 16px;
+  box-shadow:
+    0 18px 46px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 243, 200, 0.22),
+    inset 0 0 32px rgba(124, 77, 255, 0.08);
+  overflow: hidden;
+}
+.panel-glow-violet {
+  border-color: rgba(178, 132, 255, 0.55);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55), inset 0 0 36px rgba(139, 92, 246, 0.16);
+}
+.panel-glow-cyan {
+  border-color: rgba(96, 205, 255, 0.5);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55), inset 0 0 36px rgba(56, 189, 248, 0.14);
+}
+.panel-glow-gold {
+  border-color: rgba(246, 203, 110, 0.65);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6), inset 0 0 36px rgba(245, 185, 66, 0.14);
+}
+
+.shot-frame {
+  position: relative;
+  border-radius: 14px;
+  padding: 8px;
+  background: linear-gradient(145deg, rgba(246,207,118,0.65), rgba(140,94,240,0.45), rgba(246,207,118,0.4));
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.72), 0 0 35px rgba(139, 92, 246, 0.22);
+}
+.shot-frame img {
+  display: block; width: 100%; height: 100%; object-fit: cover;
+  border-radius: 9px; border: 1px solid rgba(255, 244, 214, 0.22);
+}
+.tag-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 16px; border-radius: 999px;
+  font-size: 16px; font-weight: 600; letter-spacing: 1px;
+  background: rgba(232, 193, 108, 0.14);
+  border: 1px solid rgba(232, 193, 108, 0.5);
+  color: #FCE6A6;
+}
+.tag-pill.violet { background: rgba(139, 92, 246, 0.18); border-color: rgba(186, 148, 255, 0.55); color: #E9D5FF; }
+.tag-pill.cyan   { background: rgba(56, 189, 248, 0.16); border-color: rgba(125, 211, 252, 0.55); color: #BAE6FD; }
+
+.footer-bar {
+  position: absolute; left: 86px; right: 86px; bottom: 40px; z-index: 15;
+  display: flex; justify-content: space-between; align-items: center;
+  font-size: 15px; letter-spacing: 2px; color: rgba(226, 214, 190, 0.55);
+}
+
+
+.s4-grid {
+  position: relative; z-index: 10;
+  padding: 34px 86px 0 86px;
+  display: grid; grid-template-columns: 0.88fr 1.12fr; gap: 36px; align-items: stretch;
+}
+.s4-left { display: flex; flex-direction: column; gap: 20px; }
+.rule-card { padding: 26px 30px; }
+.rule-card h3 { font-size: 26px; color: #FDE68A; margin-bottom: 10px; display: flex; align-items: center; gap: 10px; }
+.rule-card p  { font-size: 19px; line-height: 1.6; color: #E2DCF2; }
+.rule-chips { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.chip {
+  padding: 6px 14px; border-radius: 8px; font-size: 16px;
+  background: rgba(255,255,255,0.06); border: 1px solid rgba(232,193,108,0.35); color: #F6E6BC;
+}
+.s4-right { display: flex; flex-direction: column; gap: 20px; }
+.s4-shot { height: 556px; }
+.s4-note {
+  padding: 20px 28px; display: flex; align-items: center; justify-content: space-between;
+  font-size: 19px; color: #DFD8F2;
+}
+
+</style>
+</head>
+<body>
+<div class="slide">
+  <div class="starfield"></div>
+  <div class="frame-outer"></div>
+  <div class="corner tl">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  <div class="corner tr">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  <div class="corner bl">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  <div class="corner br">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  
+<div class="slide-header">
+  <div>
+    <div class="eyebrow">REALM ARCHITECT · 赛制规则与卡池工坊</div>
+    <div class="slide-title">不止造卡，更能造规则 · 43 项赛制参数全开放</div>
+  </div>
+  <div class="page-badge">CHAPTER 03</div>
+</div>
+<div class="divider-line"></div>
+<div class="s4-grid">
+  <div class="s4-left">
+    <div class="panel panel-glow-gold rule-card">
+      <h3>✦ 43 项赛制规则即时改写</h3>
+      <p>所有底层对局规则均已参数化并中文可视化，修改保存后立即热重载生效，轻松打造专属乱斗模式：</p>
+      <div class="rule-chips">
+        <span class="chip">主战者血量 / 上限</span>
+        <span class="chip">每回合涨费 & PP 上限</span>
+        <span class="chip">先/后手首回合抽牌</span>
+        <span class="chip">EP / SEP 数量与解锁回合</span>
+        <span class="chip">后手额外 PP</span>
+        <span class="chip">牌组张数 & 同名上限</span>
+        <span class="chip">跨职业构筑开关</span>
+        <span class="chip">土之印 / 唤灵 / 觉醒阈值</span>
+      </div>
+    </div>
+
+    <div class="panel panel-glow-violet rule-card">
+      <h3>✦ 自定义职业 · 计数器 · 具名牌组</h3>
+      <p>在卡池级别自由新增专属职业、注册带生命周期与规则脚本的主战者计数器（如自定义能量条），并为赛制配置独立具名牌组（如启示录牌组）。</p>
+    </div>
+
+    <div class="panel panel-glow-cyan rule-card">
+      <h3>✦ 一键导出 / 导入整合包</h3>
+      <p>卡包与卡池支持一键打包分享；跨创作者同名/撞号自动隔离，保证不同社区扩展包和平共存。</p>
+    </div>
+  </div>
+
+  <div class="s4-right">
+    <div class="shot-frame s4-shot">
+      <img src="file:///E:/text/reshadow/game/_shots/v189_pm.png" alt="Pack and Pool Manager"/>
+    </div>
+    <div class="panel s4-note">
+      <span>❖ 游戏内实机截图：卡包 / 卡池管理台与 MatchRules 全字段可视化编辑器</span>
+      <span class="tag-pill">修改即热重载</span>
+    </div>
+  </div>
+</div>
+
+  
+    <div class="footer-bar">
+      <span>✦ RESHADOW · 幻想策略卡牌引擎与造卡圣殿</span>
+      <span>GODOT 4.7 MONO · KERNEL V3 · 04 / 09</span>
+    </div>
+    
+</div>
+</body>
+</html>

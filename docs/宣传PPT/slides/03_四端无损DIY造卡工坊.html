@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<style>
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  width: 1920px; height: 1080px; overflow: hidden;
+  background: #060714;
+  color: #F6EFE2;
+  font-family: "Microsoft YaHei", "PingFang SC", "Noto Serif SC", "Songti SC", serif;
+  -webkit-font-smoothing: antialiased;
+}
+.slide {
+  position: relative;
+  width: 1920px; height: 1080px;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse 85% 65% at 50% 18%, rgba(88, 46, 168, 0.34), transparent 65%),
+    radial-gradient(ellipse 70% 55% at 15% 88%, rgba(212, 162, 62, 0.16), transparent 60%),
+    radial-gradient(ellipse 65% 55% at 88% 82%, rgba(36, 128, 198, 0.22), transparent 60%),
+    linear-gradient(155deg, #070817 0%, #0E1029 48%, #09091B 100%);
+}
+/* Subtle starfield + diamond grid */
+.starfield {
+  position: absolute; inset: 0; pointer-events: none; z-index: 1;
+  background-image:
+    radial-gradient(1.6px 1.6px at 120px 140px, rgba(254,240,175,0.85), transparent),
+    radial-gradient(1.2px 1.2px at 420px 80px, rgba(186,230,253,0.75), transparent),
+    radial-gradient(2px 2px at 860px 110px, rgba(253,224,71,0.75), transparent),
+    radial-gradient(1.5px 1.5px at 1340px 90px, rgba(233,213,255,0.8), transparent),
+    radial-gradient(1.8px 1.8px at 1760px 160px, rgba(254,240,175,0.8), transparent),
+    radial-gradient(1.4px 1.4px at 260px 540px, rgba(167,243,208,0.6), transparent),
+    radial-gradient(1.6px 1.6px at 1680px 520px, rgba(253,224,71,0.7), transparent),
+    radial-gradient(1.3px 1.3px at 540px 960px, rgba(233,213,255,0.65), transparent),
+    radial-gradient(1.7px 1.7px at 1420px 940px, rgba(254,240,175,0.75), transparent),
+    radial-gradient(1.2px 1.2px at 980px 990px, rgba(186,230,253,0.7), transparent);
+}
+/* Ornate double gold border & SVG corners */
+.frame-outer {
+  position: absolute; inset: 24px; z-index: 20; pointer-events: none;
+  border: 2px solid rgba(232, 193, 108, 0.52);
+  box-shadow: inset 0 0 0 6px rgba(10, 12, 32, 0.6), inset 0 0 0 7px rgba(232, 193, 108, 0.25);
+}
+.corner { position: absolute; width: 92px; height: 92px; z-index: 25; pointer-events: none; }
+.corner.tl { top: 14px; left: 14px; }
+.corner.tr { top: 14px; right: 14px; transform: scaleX(-1); }
+.corner.bl { bottom: 14px; left: 14px; transform: scaleY(-1); }
+.corner.br { bottom: 14px; right: 14px; transform: scale(-1, -1); }
+
+/* Header bar for content slides */
+.slide-header {
+  position: relative; z-index: 10;
+  padding: 54px 86px 0 86px;
+  display: flex; align-items: flex-end; justify-content: space-between;
+}
+.eyebrow {
+  font-family: "Cinzel", "Georgia", "Times New Roman", serif;
+  font-size: 16px; letter-spacing: 5px; text-transform: uppercase;
+  color: #E7C373; margin-bottom: 10px;
+  display: flex; align-items: center; gap: 12px;
+}
+.eyebrow::before {
+  content: "✦"; color: #FDE68A; font-size: 18px;
+}
+.slide-title {
+  font-family: "STZhongsong", "SimSun", "Songti SC", "Microsoft YaHei", serif;
+  font-size: 50px; font-weight: 700; line-height: 1.15; letter-spacing: 2px;
+  background: linear-gradient(180deg, #FFFDF4 0%, #FCE6A6 52%, #C9963B 100%);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 4px 16px rgba(212, 162, 62, 0.32));
+}
+.page-badge {
+  font-family: "Georgia", serif;
+  font-size: 18px; letter-spacing: 3px; color: rgba(246, 224, 168, 0.8);
+  padding: 8px 20px;
+  border: 1px solid rgba(232, 193, 108, 0.45);
+  background: rgba(15, 18, 46, 0.65);
+  border-radius: 999px;
+}
+.divider-line {
+  position: relative; z-index: 10;
+  margin: 22px 86px 0 86px; height: 2px;
+  background: linear-gradient(90deg, rgba(232,193,108,0.85) 0%, rgba(168,125,245,0.55) 48%, rgba(232,193,108,0.08) 100%);
+}
+.divider-line::after {
+  content: "❖"; position: absolute; left: 0; top: -11px;
+  color: #FDE68A; font-size: 18px;
+}
+
+/* Ornate Glass Panel */
+.panel {
+  position: relative;
+  background: linear-gradient(160deg, rgba(22, 24, 58, 0.82) 0%, rgba(11, 13, 33, 0.90) 100%);
+  border: 1.5px solid rgba(232, 193, 108, 0.42);
+  border-radius: 16px;
+  box-shadow:
+    0 18px 46px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 243, 200, 0.22),
+    inset 0 0 32px rgba(124, 77, 255, 0.08);
+  overflow: hidden;
+}
+.panel-glow-violet {
+  border-color: rgba(178, 132, 255, 0.55);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55), inset 0 0 36px rgba(139, 92, 246, 0.16);
+}
+.panel-glow-cyan {
+  border-color: rgba(96, 205, 255, 0.5);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55), inset 0 0 36px rgba(56, 189, 248, 0.14);
+}
+.panel-glow-gold {
+  border-color: rgba(246, 203, 110, 0.65);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6), inset 0 0 36px rgba(245, 185, 66, 0.14);
+}
+
+.shot-frame {
+  position: relative;
+  border-radius: 14px;
+  padding: 8px;
+  background: linear-gradient(145deg, rgba(246,207,118,0.65), rgba(140,94,240,0.45), rgba(246,207,118,0.4));
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.72), 0 0 35px rgba(139, 92, 246, 0.22);
+}
+.shot-frame img {
+  display: block; width: 100%; height: 100%; object-fit: cover;
+  border-radius: 9px; border: 1px solid rgba(255, 244, 214, 0.22);
+}
+.tag-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 16px; border-radius: 999px;
+  font-size: 16px; font-weight: 600; letter-spacing: 1px;
+  background: rgba(232, 193, 108, 0.14);
+  border: 1px solid rgba(232, 193, 108, 0.5);
+  color: #FCE6A6;
+}
+.tag-pill.violet { background: rgba(139, 92, 246, 0.18); border-color: rgba(186, 148, 255, 0.55); color: #E9D5FF; }
+.tag-pill.cyan   { background: rgba(56, 189, 248, 0.16); border-color: rgba(125, 211, 252, 0.55); color: #BAE6FD; }
+
+.footer-bar {
+  position: absolute; left: 86px; right: 86px; bottom: 40px; z-index: 15;
+  display: flex; justify-content: space-between; align-items: center;
+  font-size: 15px; letter-spacing: 2px; color: rgba(226, 214, 190, 0.55);
+}
+
+
+.s3-grid {
+  position: relative; z-index: 10;
+  padding: 34px 86px 0 86px;
+  display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 36px; align-items: stretch;
+}
+.s3-left { display: flex; flex-direction: column; gap: 22px; }
+.s3-shot { height: 540px; }
+.s3-caption {
+  padding: 20px 26px; display: flex; justify-content: space-between; align-items: center;
+}
+.s3-caption .cap-t { font-size: 22px; font-weight: 700; color: #FDE68A; }
+.s3-caption .cap-s { font-size: 18px; color: #CFC8E8; margin-top: 4px; }
+
+.s3-right { display: flex; flex-direction: column; gap: 18px; }
+.pillar {
+  padding: 22px 26px; display: flex; gap: 18px; align-items: flex-start;
+}
+.pillar-num {
+  width: 50px; height: 50px; flex-shrink: 0; border-radius: 12px;
+  display: flex; align-items: center; justify-content: center;
+  font-family: "Georgia", serif; font-size: 24px; font-weight: 800; color: #FFF8DC;
+  background: linear-gradient(145deg, #D4A23E, #7C3AED);
+  box-shadow: 0 0 18px rgba(167, 139, 250, 0.35);
+}
+.pillar h4 { font-size: 24px; color: #FDE68A; margin-bottom: 6px; letter-spacing: 1px; }
+.pillar p  { font-size: 18px; line-height: 1.55; color: #DED8F0; }
+
+</style>
+</head>
+<body>
+<div class="slide">
+  <div class="starfield"></div>
+  <div class="frame-outer"></div>
+  <div class="corner tl">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  <div class="corner tr">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  <div class="corner bl">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  <div class="corner br">
+<svg viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M8 92 L8 18 Q8 8 18 8 L92 8" stroke="#E9C46A" stroke-width="2.5"/>
+  <path d="M16 78 L16 24 Q16 16 24 16 L78 16" stroke="#E9C46A" stroke-width="1.2" stroke-opacity="0.6"/>
+  <polygon points="18,18 28,12 24,24 12,28" fill="#FDE68A" fill-opacity="0.9"/>
+  <circle cx="8" cy="8" r="4" fill="#FDE68A"/>
+  <path d="M36 8 L44 2 L52 8" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+  <path d="M8 36 L2 44 L8 52" stroke="#E9C46A" stroke-width="1.4" fill="none"/>
+</svg>
+</div>
+  
+<div class="slide-header">
+  <div>
+    <div class="eyebrow">ARCANE FORGE · 四端无损 DIY 造卡工坊</div>
+    <div class="slide-title">四种视角自由切换 · 人人都能锻造真·可玩卡牌</div>
+  </div>
+  <div class="page-badge">CHAPTER 02</div>
+</div>
+<div class="divider-line"></div>
+<div class="s3-grid">
+  <div class="s3-left">
+    <div class="shot-frame s3-shot">
+      <img src="file:///E:/text/reshadow/game/_shots/v188_diy.png" alt="DIY Workshop"/>
+    </div>
+    <div class="panel panel-glow-gold s3-caption">
+      <div>
+        <div class="cap-t">✦ 实时卡面预览 × 四端同步 × 一键保存热重载</div>
+        <div class="cap-s">上传进化前 / 进化后 / 异画立绘，保存进卡包后立刻就能塞进牌组实战出战</div>
+      </div>
+      <div class="tag-pill violet">100% 无损往返</div>
+    </div>
+  </div>
+
+  <div class="s3-right">
+    <div class="panel pillar">
+      <div class="pillar-num">I</div>
+      <div>
+        <h4>表单向导端 · 零门槛上手</h4>
+        <p>可视化填写费用、攻血、进化身材、职业、兵种、常驻关键词与构筑修正，几分钟即可捏出完整卡牌。</p>
+      </div>
+    </div>
+    <div class="panel panel-glow-violet pillar">
+      <div class="pillar-num">II</div>
+      <div>
+        <h4>Scratch 积木端 · 全量 AST 开放</h4>
+        <p>全量开放全部触发器、条件谓词、目标筛选与动作积木，像拼魔法回路一样拖拽构建复杂连锁。</p>
+      </div>
+    </div>
+    <div class="panel panel-glow-cyan pillar">
+      <div class="pillar-num">III</div>
+      <div>
+        <h4>受限自然语言端（CNL）· 字节级无损</h4>
+        <p>与 PyAST 严格一一对应，双向无损互转不丢任何语义细节，同时兼容经典自由英文写法。</p>
+      </div>
+    </div>
+    <div class="panel panel-glow-gold pillar">
+      <div class="pillar-num">IV</div>
+      <div>
+        <h4>PyAST 规范脚本端 · 硬核生产力</h4>
+        <p>Python 风格清晰缩进语法，一键插入触发模板；支持纹章、信仰、激奏、结晶、融合等高阶子卡结构。</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+  
+    <div class="footer-bar">
+      <span>✦ RESHADOW · 幻想策略卡牌引擎与造卡圣殿</span>
+      <span>GODOT 4.7 MONO · KERNEL V3 · 03 / 09</span>
+    </div>
+    
+</div>
+</body>
+</html>

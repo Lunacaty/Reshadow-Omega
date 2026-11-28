@@ -1,0 +1,517 @@
+import argparse
+import json
+import math
+import time
+from typing import Dict, List, Tuple
+
+import numpy as np
+import scipy.stats as stats
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class DeckSetEncoder(nn.Module):
+    """
+    Set-Transformer 构筑编码器 (Lee et al., ICML 2019)：
+    将任意 40 张合法构筑的多重集 {(card_feat, count/3)} 映射为置换不变的构筑表征（支持最多 40 种单卡无截断）。
+    """
+    def __init__(self, card_feat_dim: int, d_model: int = 128):
+        super().__init__()
+        self.in_proj = nn.Linear(card_feat_dim + 2, d_model)
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=d_model, nhead=4, dim_feedforward=d_model * 2,
+            dropout=0.05, activation="gelu", batch_first=True, norm_first=True
+        )
+        self.sab = nn.TransformerEncoder(enc_layer, num_layers=2, enable_nested_tensor=False)
+        self.pma_seed = nn.Parameter(torch.randn(1, 2, d_model) * 0.02)
+        self.pma_attn = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True)
+        self.summary_proj = nn.Linear(10, d_model)
+        self.out_proj = nn.Linear(d_model * 2, d_model)
+        self.out_norm = nn.LayerNorm(d_model)
+
+    def forward(self, card_feats: torch.Tensor, deck_counts: torch.Tensor) -> torch.Tensor:
+        bsz, num_c = deck_counts.shape
+        k = min(40, num_c)
+        top_cnt, top_idx = torch.topk(deck_counts, k=k, dim=-1)  # [B, K]
+        pad_mask = top_cnt <= 1e-5
+        pad_mask[:, 0] = False
+
+        picked_feats = card_feats[top_idx]  # [B, K, F]
+        cnt_norm = (top_cnt / 3.0).unsqueeze(-1)
+        is_full_playset = (top_cnt >= 2.9).float().unsqueeze(-1)
+        tok_in = torch.cat([picked_feats, cnt_norm, is_full_playset], dim=-1)
+
+        h = self.sab(self.in_proj(tok_in), src_key_padding_mask=pad_mask)
+        seed = self.pma_seed.expand(bsz, -1, -1)
+        pooled, _ = self.pma_attn(seed, h, h, key_padding_mask=pad_mask)
+        pooled_flat = pooled.reshape(bsz, -1)
+
+        # 注入整副构筑曲线统计矩（职业、随从/法术/护符比、费用/攻血均值、节奏/爆发均值及AST复杂度）提升泛化排序精度
+        weights = deck_counts / deck_counts.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        mean_feat = torch.matmul(weights, card_feats[:, :10])
+        return self.out_norm(self.out_proj(pooled_flat) + self.summary_proj(mean_feat))
+
+
+class AntisymmetricMatchupSurrogate(nn.Module):
+    """
+    严格反对称构筑胜率与二维行为代理网络 (Zhang et al. GECCO 2022)：
+      w_hat(A, B) = sigmoid(g(z_A, z_B) - g(z_B, z_A))
+    恒满足 w_hat(A, A) == 0.5 且 w_hat(A, B) + w_hat(B, A) == 1.0！
+    """
+    def __init__(self, card_feat_dim: int, d_model: int = 128):
+        super().__init__()
+        self.encoder = DeckSetEncoder(card_feat_dim, d_model=d_model)
+        self.adv_mlp = nn.Sequential(
+            nn.Linear(d_model * 4, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, 1),
+        )
+        self.beh_head = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, 2),
+            nn.Sigmoid(),
+        )
+
+    def encode_decks(self, card_feats: torch.Tensor, deck_counts: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        z = self.encoder(card_feats, deck_counts)
+        beh = self.beh_head(z)
+        return z, beh
+
+    def score_latent_pairs(self, z_a: torch.Tensor, z_b: torch.Tensor) -> torch.Tensor:
+        in_ab = torch.cat([z_a, z_b, z_a * z_b, z_a - z_b], dim=-1)
+        in_ba = torch.cat([z_b, z_a, z_b * z_a, z_b - z_a], dim=-1)
+        logit = self.adv_mlp(in_ab) - self.adv_mlp(in_ba)
+        return torch.sigmoid(logit).squeeze(-1)
+
+    def forward(self, card_feats: torch.Tensor, deck_a: torch.Tensor, deck_b: torch.Tensor):
+        z_a, beh_a = self.encode_decks(card_feats, deck_a)
+        z_b, _ = self.encode_decks(card_feats, deck_b)
+        win_ab = self.score_latent_pairs(z_a, z_b)
+        return win_ab, beh_a
+
+
+def build_static_card_features(ast_bank: dict, device: torch.device) -> torch.Tensor:
+    cards = ast_bank["cards"]
+    vocab_size = max(ast_bank["tokenVocab"].values()) + 2
+    feat_dim = 10 + min(vocab_size, 64)
+    mat = np.zeros((len(cards), feat_dim), dtype=np.float32)
+
+    for i, c in enumerate(cards):
+        mat[i, 0] = c["clanIdx"] / 7.0
+        mat[i, 1] = 1.0 if c["kindIdx"] == 0 else 0.0
+        mat[i, 2] = 1.0 if c["kindIdx"] == 1 else 0.0
+        mat[i, 3] = 1.0 if c["kindIdx"] == 2 else 0.0
+        mat[i, 4] = c["baseCost"] / 10.0
+        mat[i, 5] = c["baseAtk"] / 10.0
+        mat[i, 6] = c["baseLife"] / 10.0
+        mat[i, 7] = c.get("paceRole", 0.5)
+        mat[i, 8] = c.get("burstRole", 0.0)
+        mat[i, 9] = min(len(c["tokens"]), 40) / 40.0
+        for tk in c["tokens"]:
+            bucket = 10 + (tk["typeId"] % (feat_dim - 10))
+            mat[i, bucket] += 0.25
+    return torch.from_numpy(np.clip(mat, -3.0, 5.0)).to(device)
+
+
+def project_batch_vectors_to_legal_decks(
+    u_pop: np.ndarray,
+    copy_limits: np.ndarray,
+    min_copies: np.ndarray = None,
+    deck_size: int = 40,
+) -> np.ndarray:
+    pop_size, e_len = u_pop.shape
+    order = np.argsort(-u_pop, axis=1)
+    local_counts = np.zeros((pop_size, e_len), dtype=np.float32)
+    if min_copies is not None:
+        base_min = np.clip(min_copies, 0, copy_limits).astype(np.float32)
+        local_counts[:] = base_min[None, :]
+
+    for p in range(pop_size):
+        rem = deck_size - int(local_counts[p].sum())
+        for pos in range(e_len):
+            if rem <= 0:
+                break
+            c_local = order[p, pos]
+            avail = int(copy_limits[c_local] - local_counts[p, c_local])
+            if avail <= 0:
+                continue
+            # 正向偏好卡允许完整满编 (支持标准 13x3 + 1 构筑)；低权重补位卡适度探索 2 张双编分摊
+            desired = avail if u_pop[p, c_local] >= -0.05 or pos < 13 else min(avail, 2)
+            take = min(desired, rem)
+            local_counts[p, c_local] += take
+            rem -= take
+        if rem > 0:
+            for pos in range(e_len):
+                if rem <= 0:
+                    break
+                c_local = order[p, pos]
+                avail = int(copy_limits[c_local] - local_counts[p, c_local])
+                if avail > 0:
+                    take = min(avail, rem)
+                    local_counts[p, c_local] += take
+                    rem -= take
+    return local_counts
+
+
+def run_surrogate_cmamae(args):
+    t0 = time.time()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+
+    with open(args.ast_bank, "r", encoding="utf-8") as f:
+        ast_bank = json.load(f)
+    with open(args.request_json, "r", encoding="utf-8") as f:
+        req = json.load(f)
+
+    cards = ast_bank["cards"]
+    num_cards = len(cards)
+    card_feats = build_static_card_features(ast_bank, device)
+    feat_dim = card_feats.shape[1]
+
+    records = req["matchupRecords"]
+    # 仅按无序对分组做训练/留出划分（严禁让 (A,B) 在训练集而镜像 (B,A) 在验证集造成反对称泄漏！）
+    pair_groups: Dict[Tuple, List[int]] = {}
+    for i, r in enumerate(records):
+        ka = tuple((int(x[0]), int(x[1])) for x in r["deckA"])
+        kb = tuple((int(x[0]), int(x[1])) for x in r["deckB"])
+        canon = (ka, kb) if ka <= kb else (kb, ka)
+        pair_groups.setdefault(canon, []).append(i)
+
+    n_rec = len(records)
+    deck_a_np = np.zeros((n_rec, num_cards), dtype=np.float32)
+    deck_b_np = np.zeros((n_rec, num_cards), dtype=np.float32)
+    scores_np = np.zeros(n_rec, dtype=np.float32)
+    pairs_np = np.zeros(n_rec, dtype=np.int32)
+    weights_np = np.zeros(n_rec, dtype=np.float32)
+    beh_a_np = np.zeros((n_rec, 2), dtype=np.float32)
+
+    for i, r in enumerate(records):
+        for cid_idx, cnt in r["deckA"]:
+            deck_a_np[i, cid_idx] = cnt
+        for cid_idx, cnt in r["deckB"]:
+            deck_b_np[i, cid_idx] = cnt
+        scores_np[i] = r["scoreAB"]
+        pairs_np[i] = int(r["pairs"])
+        weights_np[i] = float(max(1, r["pairs"]))
+        beh_a_np[i, 0] = r["paceA"]
+        beh_a_np[i, 1] = r["burstA"]
+
+    # 分层无偏训练/验证划分：不再人为剔除 0.5 势均力敌对局，且按采样对数分层留出 ~15%，防止高样本对局被验证集抽空
+    all_keys = list(pair_groups.keys())
+    high_pair_keys = [k for k in all_keys if pairs_np[pair_groups[k][0]] >= 3]
+    low_pair_keys = [k for k in all_keys if pairs_np[pair_groups[k][0]] < 3]
+    np.random.shuffle(high_pair_keys)
+    np.random.shuffle(low_pair_keys)
+    val_high_cnt = max(min(20, len(high_pair_keys) // 6), 2) if len(high_pair_keys) >= 10 else 0
+    val_low_cnt = max(min(12, len(low_pair_keys) // 7), 2) if (len(all_keys) >= 12 and val_high_cnt < 8) else 0
+    val_key_set = set(high_pair_keys[:val_high_cnt] + low_pair_keys[:val_low_cnt])
+
+    val_idx = np.array([idx for k in val_key_set for idx in pair_groups[k]], dtype=np.int64)
+    trn_idx = np.array([idx for k in all_keys if k not in val_key_set for idx in pair_groups[k]], dtype=np.int64)
+    if len(trn_idx) == 0:
+        trn_idx = np.arange(n_rec, dtype=np.int64)
+
+    ensemble_size = 5
+    ensemble: List[AntisymmetricMatchupSurrogate] = []
+
+    deck_a_t = torch.from_numpy(deck_a_np).to(device)
+    deck_b_t = torch.from_numpy(deck_b_np).to(device)
+    # 经验贝叶斯 Beta(0.5, 0.5) 平滑收缩：消除小对局数 (如 2 对全胜/全负) 导致的 BCE 对数无穷大过拟合，大样本时自动收敛回原胜率
+    smoothed_scores_np = ((scores_np * pairs_np + 0.5) / (pairs_np + 1.0)).astype(np.float32)
+    scores_t = torch.from_numpy(smoothed_scores_np).to(device)
+    weights_t = (torch.from_numpy(weights_np).to(device) / max(1.0, float(weights_np.mean())))
+    beh_a_t = torch.from_numpy(beh_a_np).to(device)
+
+    for m_idx in range(ensemble_size):
+        torch.manual_seed(args.seed + m_idx * 101)
+        net = AntisymmetricMatchupSurrogate(feat_dim, d_model=128).to(device)
+        opt = torch.optim.AdamW(net.parameters(), lr=2.2e-3, weight_decay=3e-4)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=2e-4)
+
+        boot_choices = np.random.choice(trn_idx, size=len(trn_idx), replace=True)
+        for _ in range(args.epochs):
+            net.train()
+            shuf = np.random.permutation(boot_choices)
+            for st in range(0, len(shuf), 64):
+                b_ids = shuf[st:st + 64]
+                da, db = deck_a_t[b_ids], deck_b_t[b_ids]
+                sc, wt, ba = scores_t[b_ids], weights_t[b_ids], beh_a_t[b_ids]
+
+                pred_w, pred_beh = net(card_feats, da, db)
+                eps_p = pred_w.clamp(1e-5, 1.0 - 1e-5)
+                bce = -(sc * torch.log(eps_p) + (1.0 - sc) * torch.log(1.0 - eps_p))
+                loss_w = (bce * wt).mean()
+                loss_b = F.mse_loss(pred_beh, ba)
+                loss = loss_w + 0.20 * loss_b
+
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
+                opt.step()
+            sched.step()
+
+        net.eval()
+        ensemble.append(net)
+
+    kendall_tau, spearman_rho, antisym_err = 0.0, 0.0, 0.0
+    if len(val_idx) >= 4:
+        with torch.no_grad():
+            va, vb = deck_a_t[val_idx], deck_b_t[val_idx]
+            preds_ab = torch.stack([m(card_feats, va, vb)[0] for m in ensemble], dim=0).mean(dim=0)
+            preds_ba = torch.stack([m(card_feats, vb, va)[0] for m in ensemble], dim=0).mean(dim=0)
+            antisym_err = float((preds_ab + preds_ba - 1.0).abs().max().item())
+            p_np = preds_ab.cpu().numpy()
+            t_np = scores_np[val_idx]
+            if np.std(t_np) > 1e-5 and np.std(p_np) > 1e-5:
+                kt = float(stats.kendalltau(p_np, t_np).statistic)
+                sr = float(stats.spearmanr(p_np, t_np).statistic)
+                kendall_tau = kt if math.isfinite(kt) else 0.0
+                spearman_rho = sr if math.isfinite(sr) else 0.0
+
+    elites = req["metaElites"]
+    m_elites = len(elites)
+    elite_decks_np = np.zeros((m_elites, num_cards), dtype=np.float32)
+    pi_weights = np.zeros(m_elites, dtype=np.float32)
+    for j, el in enumerate(elites):
+        pi_weights[j] = el["metaShare"]
+        for cid_idx, cnt in el["deck"]:
+            elite_decks_np[j, cid_idx] = cnt
+    pi_weights = pi_weights / max(1e-8, pi_weights.sum())
+    elite_decks_t = torch.from_numpy(elite_decks_np).to(device)
+    pi_t = torch.from_numpy(pi_weights).to(device)
+
+    with torch.no_grad():
+        elite_latents = [m.encode_decks(card_feats, elite_decks_t)[0] for m in ensemble]
+
+    # CMA-MAE 连续潜空间 4x4 质量多样性演化
+    proposed_by_clan = {}
+    total_virtual_evals = 0
+
+    for clan_cfg in req["clanConfigs"]:
+        clan_name = clan_cfg["clan"]
+        elig_idx = np.array(clan_cfg["eligibleCardIndices"], dtype=np.int64)
+        copy_lim = np.array(clan_cfg["copyLimits"], dtype=np.float32)
+        min_cop = (
+            np.array(clan_cfg["minCopies"], dtype=np.float32)
+            if clan_cfg.get("minCopies") is not None
+            else np.zeros(len(elig_idx), dtype=np.float32)
+        )
+        deck_sz = int(clan_cfg.get("deckSize") or 40)
+        e_dim = len(elig_idx)
+
+        grid_t = np.full((4, 4), 0.35, dtype=np.float32)
+        grid_best_score = np.full((4, 4), -1.0, dtype=np.float32)
+        grid_best_deck: Dict[Tuple[int, int], Tuple[float, float, float, List[List[int]]]] = {}
+        alpha_mae = 0.25
+
+        mean_u = np.zeros(e_dim, dtype=np.float32)
+        if clan_cfg.get("seedLocalCounts"):
+            seed_arr = np.array(clan_cfg["seedLocalCounts"], dtype=np.float32)
+            mean_u = (seed_arr / 3.0) * 1.2
+        niche_means = []
+        if clan_cfg.get("nicheSeedLocalCounts"):
+            for ns in clan_cfg["nicheSeedLocalCounts"]:
+                if ns and len(ns) == e_dim:
+                    niche_means.append((np.array(ns, dtype=np.float32) / 3.0) * 1.2)
+        # Separable CMA-MAE (Fontaine & Nikolaidis, GECCO 2023; Ros & Hansen, PPSN 2008)：
+        # 完整维护各向同性步长演化路径 p_sigma (CSA) 与各向异性演化路径 p_c + Rank-1 / Rank-mu 对角协方差更新，
+        # 并将多中心生态位锚点探索样本与主 CMA 分布采样解耦，杜绝跨生态位中心差污染协方差估计。
+        cov_diag = np.ones(e_dim, dtype=np.float32)
+        p_sigma = np.zeros(e_dim, dtype=np.float32)
+        p_c = np.zeros(e_dim, dtype=np.float32)
+        sigma = 0.85
+
+        pop_size = args.cma_pop
+        iters = args.cma_iters
+        anchor_quota = max(4, pop_size // 4) if niche_means else 0
+        cma_pop_n = max(8, pop_size - anchor_quota)
+        mu = max(4, cma_pop_n // 2)
+
+        raw_w = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1, dtype=np.float64))
+        w_cma = (raw_w / raw_w.sum()).astype(np.float32)
+        mu_eff = float(1.0 / np.sum(w_cma.astype(np.float64) ** 2))
+        d_flt = float(max(2, e_dim))
+        c_sigma = (mu_eff + 2.0) / (d_flt + mu_eff + 3.0)
+        d_sigma = 1.0 + 2.0 * max(0.0, math.sqrt((mu_eff - 1.0) / (d_flt + 1.0)) - 1.0) + c_sigma
+        chi_d = math.sqrt(d_flt) * (1.0 - 1.0 / (4.0 * d_flt) + 1.0 / (21.0 * d_flt * d_flt))
+        c_c = 4.0 / (d_flt + 4.0)
+        sep_factor = (d_flt + 2.0) / 3.0
+        c_1 = min(0.5, sep_factor * 2.0 / ((d_flt + 1.3) ** 2 + mu_eff))
+        c_mu = min(1.0 - c_1, sep_factor * 2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((d_flt + 2.0) ** 2 + mu_eff))
+
+        for gen_step in range(1, iters + 1):
+            sqrt_c = np.sqrt(cov_diag)
+            z_cma = np.random.randn(cma_pop_n, e_dim).astype(np.float32)
+            u_cma = mean_u[None, :] + sigma * (z_cma * sqrt_c[None, :])
+
+            if anchor_quota > 0:
+                u_anc = np.zeros((anchor_quota, e_dim), dtype=np.float32)
+                for k_idx in range(anchor_quota):
+                    nm = niche_means[k_idx % len(niche_means)]
+                    u_anc[k_idx] = nm + np.random.randn(e_dim).astype(np.float32) * 0.90
+                u_pop = np.concatenate([u_cma, u_anc], axis=0)
+            else:
+                u_pop = u_cma
+
+            eval_n = u_pop.shape[0]
+            local_cnts = project_batch_vectors_to_legal_decks(
+                u_pop, copy_lim, min_copies=min_cop, deck_size=deck_sz
+            )
+            full_decks_np = np.zeros((eval_n, num_cards), dtype=np.float32)
+            full_decks_np[:, elig_idx] = local_cnts
+            total_virtual_evals += eval_n
+
+            with torch.no_grad():
+                cand_t = torch.from_numpy(full_decks_np).to(device)
+                ens_meta_scores = []
+                ens_behs = []
+                for m_idx, net in enumerate(ensemble):
+                    z_c, beh_c = net.encode_decks(card_feats, cand_t)
+                    z_e = elite_latents[m_idx]
+                    z_c_exp = z_c.unsqueeze(1).expand(-1, m_elites, -1).reshape(-1, z_c.shape[-1])
+                    z_e_exp = z_e.unsqueeze(0).expand(eval_n, -1, -1).reshape(-1, z_e.shape[-1])
+                    w_pm = net.score_latent_pairs(z_c_exp, z_e_exp).view(eval_n, m_elites)
+                    meta_w = torch.matmul(w_pm, pi_t)
+                    ens_meta_scores.append(meta_w)
+                    ens_behs.append(beh_c)
+
+                stacked_w = torch.stack(ens_meta_scores, dim=0)
+                mu_w = stacked_w.mean(dim=0).cpu().numpy()
+                std_w = stacked_w.std(dim=0).cpu().numpy()
+                beh_mean = torch.stack(ens_behs, dim=0).mean(dim=0).cpu().numpy()
+
+            ucb_w = mu_w + args.ucb_beta * std_w
+            pre_grid_t = grid_t.copy()
+            raw_diffs = np.zeros(eval_n, dtype=np.float32)
+            improvements = np.zeros(eval_n, dtype=np.float32)
+
+            # 严格对齐 Fontaine & Nikolaidis (GECCO 2023, Algorithm 1)：同批次候选统一相对批前阈值 pre_grid_t 计算改进量以消除下标顺序偏置，
+            # 未突破阈值的个体保留有符号差值 f_val - t_e 排序，杜绝 imp==0 时退化回单峰全局 UCB 排序！
+            for p in range(eval_n):
+                bx = min(3, max(0, int(beh_mean[p, 0] * 4.0)))
+                by = min(3, max(0, int(beh_mean[p, 1] * 4.0)))
+                f_val = float(ucb_w[p])
+                diff = f_val - float(pre_grid_t[bx, by])
+                raw_diffs[p] = diff
+                improvements[p] = max(0.0, diff)
+                if f_val > grid_t[bx, by]:
+                    grid_t[bx, by] = (1.0 - alpha_mae) * grid_t[bx, by] + alpha_mae * f_val
+                if f_val > grid_best_score[bx, by]:
+                    grid_best_score[bx, by] = f_val
+                    nz = np.where(local_cnts[p] > 0)[0]
+                    deck_pairs = [[int(elig_idx[k]), int(local_cnts[p, k])] for k in nz]
+                    grid_best_deck[(bx, by)] = (f_val, float(mu_w[p]), float(std_w[p]), deck_pairs)
+
+            cma_imp = improvements[:cma_pop_n]
+            cma_diff = raw_diffs[:cma_pop_n]
+            cma_rank_score = np.where(cma_imp > 0.0, 10.0 + cma_imp, cma_diff)
+            rank_idx = np.argsort(-cma_rank_score)[:mu]
+
+            old_mean = mean_u.copy()
+            mean_u = (u_cma[rank_idx] * w_cma[:, None]).sum(axis=0)
+            z_mean = (z_cma[rank_idx] * w_cma[:, None]).sum(axis=0)
+            y_w = (mean_u - old_mean) / max(1e-5, sigma)
+
+            p_sigma = (1.0 - c_sigma) * p_sigma + math.sqrt(c_sigma * (2.0 - c_sigma) * mu_eff) * z_mean
+            norm_ps = float(np.linalg.norm(p_sigma))
+            h_sigma = 1.0 if (norm_ps / math.sqrt(max(1e-8, 1.0 - (1.0 - c_sigma) ** (2 * gen_step)))) < (1.4 + 2.0 / (d_flt + 1.0)) * chi_d else 0.0
+            p_c = (1.0 - c_c) * p_c + h_sigma * math.sqrt(c_c * (2.0 - c_c) * mu_eff) * y_w
+
+            rank_one = p_c ** 2
+            step_sq = ((u_cma[rank_idx] - old_mean[None, :]) / max(1e-5, sigma)) ** 2
+            rank_mu = (step_sq * w_cma[:, None]).sum(axis=0)
+            delta_h = (1.0 - h_sigma) * c_c * (2.0 - c_c)
+            cov_diag = np.clip((1.0 - c_1 - c_mu + c_1 * delta_h) * cov_diag + c_1 * rank_one + c_mu * rank_mu, 0.12, 3.8)
+            sigma = float(np.clip(sigma * math.exp((c_sigma / d_sigma) * (norm_ps / chi_d - 1.0)), 0.25, 1.80))
+
+        all_cells = sorted(grid_best_deck.items(), key=lambda kv: -kv[1][0])
+        selected = []
+        selected_vecs = []
+        niche_targets = [(0.56, 0.72), (1.60, 1.40), (2.72, 1.68), (3.04, 3.60)]
+
+        def try_add_cell(bx: int, by: int, entry, min_l1: float = 6.0) -> bool:
+            ucb_v, mu_v, std_v, dpairs = entry
+            vec = np.zeros(num_cards, dtype=np.float32)
+            for c_i, c_n in dpairs:
+                vec[c_i] = c_n
+            if any(np.abs(vec - sv).sum() < min_l1 for sv in selected_vecs):
+                return False
+            selected_vecs.append(vec)
+            selected.append({
+                "cell": [int(bx), int(by)],
+                "ucbScore": round(ucb_v, 4),
+                "predWinRate": round(mu_v, 4),
+                "predStd": round(std_v, 4),
+                "deck": dpairs,
+            })
+            return True
+
+        # 先为四个典型生态位象限各挑出局部最优代表，再按全局 UCB 补齐剩余名额
+        used_coords = set()
+        for tx, ty in niche_targets:
+            if len(selected) >= args.challengers_per_clan:
+                break
+            best_near = None
+            best_obj = -1e9
+            for (bx, by), entry in all_cells:
+                if (bx, by) in used_coords:
+                    continue
+                dist = abs(bx + 0.5 - tx) + abs(by + 0.5 - ty)
+                if dist <= 2.2:
+                    obj = entry[0] - 0.04 * dist
+                    if obj > best_obj:
+                        best_obj = obj
+                        best_near = ((bx, by), entry)
+            if best_near is not None and try_add_cell(best_near[0][0], best_near[0][1], best_near[1]):
+                used_coords.add(best_near[0])
+
+        for (bx, by), entry in all_cells:
+            if len(selected) >= args.challengers_per_clan:
+                break
+            if (bx, by) in used_coords:
+                continue
+            if try_add_cell(bx, by, entry):
+                used_coords.add((bx, by))
+        proposed_by_clan[clan_name] = selected
+
+    out_payload = {
+        "device": str(device),
+        "gpuName": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
+        "recordsUsed": n_rec,
+        "valPairsCount": int(len(val_idx)),
+        "virtualDecksEvaluated": total_virtual_evals,
+        "kendallTau": round(kendall_tau, 4),
+        "spearmanRho": round(spearman_rho, 4),
+        "antisymmetryMaxError": round(antisym_err, 8),
+        "elapsedSec": round(time.time() - t0, 2),
+        "proposedByClan": proposed_by_clan,
+    }
+    with open(args.out_json, "w", encoding="utf-8") as f:
+        json.dump(out_payload, f, ensure_ascii=False, allow_nan=False, indent=2)
+    print("SURROGATE_CMAMAE_DONE " + json.dumps({
+        "virtualEvals": total_virtual_evals,
+        "valPairs": out_payload["valPairsCount"],
+        "kendallTau": out_payload["kendallTau"],
+        "spearmanRho": out_payload["spearmanRho"],
+        "antisymErr": out_payload["antisymmetryMaxError"],
+        "elapsedSec": out_payload["elapsedSec"],
+    }, ensure_ascii=False, allow_nan=False), flush=True)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ast-bank", required=True)
+    ap.add_argument("--request-json", required=True)
+    ap.add_argument("--out-json", required=True)
+    ap.add_argument("--epochs", type=int, default=36)
+    ap.add_argument("--cma-pop", type=int, default=224)
+    ap.add_argument("--cma-iters", type=int, default=28)
+    ap.add_argument("--ucb-beta", type=float, default=0.85)
+    ap.add_argument("--challengers-per-clan", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=20260501)
+    run_surrogate_cmamae(ap.parse_args())
