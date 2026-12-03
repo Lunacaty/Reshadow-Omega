@@ -922,8 +922,7 @@ card 131441020 "无垠龙神" (Follower, clan=龙, cost=7, atk=5, life=6, rarity
         restore 5 life to self:leader
         banish self:deck<Card> All where prop:BaseCost <= 6
         if ctr:max_pp >= 10:
-            counter half_cost on $self = 0
-            reduce_cost self:hand<Follower> All where (has clan 龙 and prop:BaseCost >= 7) by 4
+                reduce_cost self:hand<Follower> All where (has clan 龙 and prop:BaseCost >= 7) by 4
 ```
 **真实效果**：守护。入场曲：选择1个敌方随从将其破坏，为己方主战者回复5点生命值，消失己方牌库中所有基础费用<=6的卡牌；如果PP上限>=10，使己方手牌中所有基础费用>=7的龙族随从费用-4。
 **原文描述**：守护 / 入场曲 破坏1个敌方的随从。回复自己的主战者5点生命值。使自己牌堆中「原始费用为6以下的卡牌」全部消失。如果自己的能量点最大值为10，则会使自己手牌中「原始费用为7以上的龙族随从卡」全部费用减半（小数点后无条件进位）。

@@ -1925,8 +1925,7 @@ card 131441020 "无垠龙神" (Follower, clan=龙族, cost=7, atk=5, life=6, rar
         restore 5 life to self:leader
         banish self:deck<Card> All where prop:BaseCost <= 6
         if ctr:max_pp >= 10:
-            counter half_cost on $self = 0
-            reduce_cost self:hand<Follower> All where (has clan 龙 and prop:BaseCost >= 7) by 4
+                reduce_cost self:hand<Follower> All where (has clan 龙 and prop:BaseCost >= 7) by 4
 ```
 **真实效果**
 进化后身材为标准 +2/+2（7/8）。保留进化前的「守护」。

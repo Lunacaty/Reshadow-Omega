@@ -423,13 +423,17 @@ card 127141010 "剪枝的罪人·玛伽绮耶" (Follower, clan=精灵, cost=2, a
     keywords: [free_evolve]
     fanfare:
         counter combo by 1
+    evolve:
+        if ctr:turns_played_4_cards >= 4:
+            buff self:board<Follower> All +2/+2
+            grant_keyword storm to self:board<Follower> All
 ```
 **真实效果**
-已核对（精灵 2费）。
+已核对（精灵 2费）。进化时：若本局中「使用过4张以上卡片的回合」达4回合以上，给予己方全体随从+2/+2与疾驰。
 **原文描述**
-不消费EP即可进化。（1回合中依旧只能进化1张卡片） / 入场曲 使本回合中已使用的卡片张数+1。
+不消费EP即可进化。（1回合中依旧只能进化1张卡片） / 入场曲 使本回合中已使用的卡片张数+1。 / 进化时 如果「这场对战中，自己已经使用的卡片数为4张以上之回合」为4回合以上，则会给予自己的八狱从者全体+2/+2与疾驰 效果。
 **结论**
-通过
+通过；遗留差异：卡池未把「八狱」建成 trait，实际作用于全体随从而非仅八狱随从。
 
 ---
 

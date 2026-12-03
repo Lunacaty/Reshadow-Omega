@@ -1213,11 +1213,14 @@ card 115341020 "猫耳魔法使·凯留" (Follower, clan=巫师, cost=6, atk=4, 
 ```
 card 115341030 "禁约之黑魔术师" (Follower, clan=巫师, cost=8, atk=2, life=2, rarity=4):
     crystallize #115341030 (cost=1):
-        countdown(3)
+        traits: [土之印]
+        aura:
+            damage_modifier TakenCap amount=4 mask=All reduce on self:leader
         turn_end turn=Self:
             draw 1
         turn_start turn=Self:
             restore 1 life to self:leader
+            counter earth_rite by -1
     fanfare:
         buff $self +count(self:shadow<Amulet> history=DestroyedThisMatch All where has trait 土之印)/+count(self:shadow<Amulet> history=DestroyedThisMatch All where has trait 土之印)
         select opponent:board<Follower> +leader Choose(1)
@@ -1225,7 +1228,7 @@ card 115341030 "禁约之黑魔术师" (Follower, clan=巫师, cost=8, atk=2, li
 ```
 
 **真实效果**
-结晶1：倒数3，己方回合结束时抽1张牌，己方回合开始时回复己方主战者1点生命。本体入场曲：自身获得+X/+X（X为本局被破坏的己方土之印数量），选择1个对方随从或主战者造成等同于自身攻击力的伤害。
+结晶1（土之印，无倒数），在场期间己方主战者受到的伤害被压到 4；己方回合结束时抽1张牌，己方回合开始时回复己方主战者1点生命并发动1次土之秘术。本体入场曲：自身获得+X/+X（X为本局被破坏的己方土之印数量），选择1个对方随从或主战者造成等同于自身攻击力的伤害。
 
 **原文描述**
 结晶 1； 土之印
@@ -1236,7 +1239,8 @@ card 115341030 "禁约之黑魔术师" (Follower, clan=巫师, cost=8, atk=2, li
 入场曲 获得+X/+X效果。X为「本次对战中自己已被破坏的土之印护符数」。给予敌方的主战者或1个敌方的随从与「这个随从的攻击力」等量的伤害。
 
 **结论**
-错误：结晶1缺少土之印特性、缺少主战者减伤光环（>=5转变为4）、缺少回合开始时发动土之秘术，且错误添加了countdown(3)
+通过（原记的四处缺陷均已修复：结晶补上土之印特性、补上主战者减伤光环、"turn_start" 补上土之秘术、去掉误加的 countdown(3)）。
+减伤光环用 `damage_modifier TakenCap amount=4`（伤害统一压到 4 以下）表达「受到 5 以上伤害转变为 4」，与原记的 `max_incoming=5` 相反——`max_incoming` 的语义是「不超过该值的伤害才受修正」，写成 5 会让 6 点以上伤害原样通过。
 
 ---
 

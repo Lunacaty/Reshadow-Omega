@@ -351,13 +351,18 @@ card 127141010 "剪枝的罪人·玛伽绮耶" (Follower, clan=精灵, cost=2, a
     keywords: [free_evolve]
     fanfare:
         counter combo by 1
+    evolve:
+        if ctr:turns_played_4_cards >= 4:
+            buff self:board<Follower> All +2/+2
+            grant_keyword storm to self:board<Follower> All
 ```
 **真实效果**
-进化后身材为标准 +2/+2（4/4）。进化时效果「若本局中使用4张以上卡片的回合达4回合以上，给予己方全部八狱随从+2/+2与疾驰」未实装。
+进化后身材为标准 +2/+2（4/4）。进化时效果「若本局中使用4张以上卡片的回合达4回合以上，给予己方全部八狱随从+2/+2与疾驰」。
 **原文描述**
 进化后 4/4：进化时 如果「这场对战中，自己已经使用的卡片数为4张以上之回合」为4回合以上，则会给予自己的八狱从者全体+2/+2与疾驰 效果。
 **结论**
-错误（引擎缺口）：引擎缺少「本局中使用4张以上卡片的回合数」计数器，进化时效果无法表达
+通过（引擎已补「本局中使用4张以上卡片的回合数」计数器 `turns_played_4_cards`，`TurnRunner.EndTurn` 在 combo>=4 时递增）；
+遗留差异：卡池未把「八狱」建成 trait，`self:board<Follower> All` 作用于全体随从而非仅八狱随从。
 
 ---
 

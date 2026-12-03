@@ -27,7 +27,8 @@ class DeckSetEncoder(nn.Module):
         self.sab = nn.TransformerEncoder(enc_layer, num_layers=2, enable_nested_tensor=False)
         self.pma_seed = nn.Parameter(torch.randn(1, 2, d_model) * 0.02)
         self.pma_attn = nn.MultiheadAttention(d_model, num_heads=4, batch_first=True)
-        self.summary_proj = nn.Linear(10, d_model)
+        self.summary_dim = min(17, card_feat_dim)
+        self.summary_proj = nn.Linear(self.summary_dim, d_model)
         self.out_proj = nn.Linear(d_model * 2, d_model)
         self.out_norm = nn.LayerNorm(d_model)
 
@@ -48,9 +49,9 @@ class DeckSetEncoder(nn.Module):
         pooled, _ = self.pma_attn(seed, h, h, key_padding_mask=pad_mask)
         pooled_flat = pooled.reshape(bsz, -1)
 
-        # 注入整副构筑曲线统计矩（职业、随从/法术/护符比、费用/攻血均值、节奏/爆发均值及AST复杂度）提升泛化排序精度
+        # 注入整副构筑曲线统计矩（全 17 维静态特征：职业、随从/法术/护符比、费用/攻血均值、节奏/爆发均值及AST复杂度）
         weights = deck_counts / deck_counts.sum(dim=-1, keepdim=True).clamp(min=1.0)
-        mean_feat = torch.matmul(weights, card_feats[:, :10])
+        mean_feat = torch.matmul(weights, card_feats[:, :self.summary_dim])
         return self.out_norm(self.out_proj(pooled_flat) + self.summary_proj(mean_feat))
 
 
@@ -98,22 +99,24 @@ class AntisymmetricMatchupSurrogate(nn.Module):
 def build_static_card_features(ast_bank: dict, device: torch.device) -> torch.Tensor:
     cards = ast_bank["cards"]
     vocab_size = max(ast_bank["tokenVocab"].values()) + 2
-    feat_dim = 10 + min(vocab_size, 64)
+    # 232.md 维度5 修复：职业改用 8 维 One-Hot（替代连续标量 clanIdx / 7.0）
+    feat_dim = 17 + min(vocab_size, 64)
     mat = np.zeros((len(cards), feat_dim), dtype=np.float32)
 
     for i, c in enumerate(cards):
-        mat[i, 0] = c["clanIdx"] / 7.0
-        mat[i, 1] = 1.0 if c["kindIdx"] == 0 else 0.0
-        mat[i, 2] = 1.0 if c["kindIdx"] == 1 else 0.0
-        mat[i, 3] = 1.0 if c["kindIdx"] == 2 else 0.0
-        mat[i, 4] = c["baseCost"] / 10.0
-        mat[i, 5] = c["baseAtk"] / 10.0
-        mat[i, 6] = c["baseLife"] / 10.0
-        mat[i, 7] = c.get("paceRole", 0.5)
-        mat[i, 8] = c.get("burstRole", 0.0)
-        mat[i, 9] = min(len(c["tokens"]), 40) / 40.0
+        c_idx = max(0, min(7, int(c["clanIdx"])))
+        mat[i, c_idx] = 1.0
+        mat[i, 8] = 1.0 if c["kindIdx"] == 0 else 0.0
+        mat[i, 9] = 1.0 if c["kindIdx"] == 1 else 0.0
+        mat[i, 10] = 1.0 if c["kindIdx"] == 2 else 0.0
+        mat[i, 11] = c["baseCost"] / 10.0
+        mat[i, 12] = c["baseAtk"] / 10.0
+        mat[i, 13] = c["baseLife"] / 10.0
+        mat[i, 14] = c.get("paceRole", 0.5)
+        mat[i, 15] = c.get("burstRole", 0.0)
+        mat[i, 16] = min(len(c["tokens"]), 40) / 40.0
         for tk in c["tokens"]:
-            bucket = 10 + (tk["typeId"] % (feat_dim - 10))
+            bucket = 17 + (tk["typeId"] % (feat_dim - 17))
             mat[i, bucket] += 0.25
     return torch.from_numpy(np.clip(mat, -3.0, 5.0)).to(device)
 
@@ -158,6 +161,16 @@ def project_batch_vectors_to_legal_decks(
     return local_counts
 
 
+def uncertainty_calibration(prediction, actual, counts):
+    mean = prediction.mean(axis=0)
+    ensemble_std = prediction.std(axis=0, ddof=1)
+    match_noise = np.sqrt(.25 / np.maximum(1., 2. * counts))
+    scale = np.hypot(ensemble_std, match_noise)
+    errors = np.abs(actual - mean)
+    multiplier = float(np.quantile(errors / scale, .90, method="higher"))
+    return multiplier, float(np.mean(errors <= multiplier * scale))
+
+
 def run_surrogate_cmamae(args):
     t0 = time.time()
     requested = os.environ.get("OMEGA_SURROGATE_DEVICE", "auto")
@@ -175,14 +188,35 @@ def run_surrogate_cmamae(args):
     cards = ast_bank["cards"]
     num_cards = len(cards)
     card_feats = build_static_card_features(ast_bank, device)
+    # 236.md 5.4：支持传入已训练 Omega 权重迁移冻结 ast_only_emb（PCA 降维至 32 维拼接进静态特征）
+    omega_ckpt = getattr(args, "omega_ckpt", None)
+    if omega_ckpt and os.path.isfile(omega_ckpt):
+        from omega_core import ReshadowOmegaModel, infer_model_config_from_checkpoint, load_compatible_state_dict, use_checkpoint_semantics
+        bank_copy = dict(ast_bank)
+        use_checkpoint_semantics(bank_copy, omega_ckpt)
+        dm, nh, nl, av = infer_model_config_from_checkpoint(omega_ckpt)
+        om = ReshadowOmegaModel(bank_copy, d_model=dm, n_heads=nh, n_layers=nl, arch_version=av).to(device)
+        load_compatible_state_dict(om, omega_ckpt, bank_copy, device)
+        om.eval()
+        with torch.no_grad():
+            ast_emb, _ = om.ast_enc.compute_card_tables(training_mode=False)
+            ast_c = ast_emb.float() - ast_emb.float().mean(dim=0, keepdim=True)
+            k_svd = min(32, ast_c.shape[0], ast_c.shape[1])
+            _, _, vh = torch.linalg.svd(ast_c, full_matrices=False)
+            ast_proj = torch.matmul(ast_c, vh[:k_svd].T)
+            ast_proj = ast_proj / ast_proj.std(dim=0, keepdim=True).clamp_min(1e-4)
+            card_feats = torch.cat([card_feats, ast_proj.to(device)], dim=-1)
     feat_dim = card_feats.shape[1]
 
-    records = req["matchupRecords"]
+    records = list(req["matchupRecords"])
+    time_out = list(req.get("timeHoldoutRecords", ()))
+    measured_records = len(records)
+    records.extend(time_out)
     # 仅按无序对分组做训练/留出划分（严禁让 (A,B) 在训练集而镜像 (B,A) 在验证集造成反对称泄漏！）
     pair_groups: Dict[Tuple, List[int]] = {}
     for i, r in enumerate(records):
-        ka = tuple((int(x[0]), int(x[1])) for x in r["deckA"])
-        kb = tuple((int(x[0]), int(x[1])) for x in r["deckB"])
+        ka = tuple(sorted((int(x[0]), int(x[1])) for x in r["deckA"]))
+        kb = tuple(sorted((int(x[0]), int(x[1])) for x in r["deckB"]))
         canon = (ka, kb) if ka <= kb else (kb, ka)
         pair_groups.setdefault(canon, []).append(i)
 
@@ -205,18 +239,25 @@ def run_surrogate_cmamae(args):
         beh_a_np[i, 0] = r["paceA"]
         beh_a_np[i, 1] = r["burstA"]
 
-    all_keys = list(pair_groups)
+    all_keys = [key for key, indices in pair_groups.items() if indices[0] < measured_records]
     deck_keys = sorted({d for pair in all_keys for d in pair})
     # Neither orientation of a held-out matchup may train the model. More importantly,
     # every validation matchup has a deck that never occurs on either training side.
     holdout_count = max(1, len(deck_keys) // 6) if len(deck_keys) >= 6 else 0
-    holdout_decks = {deck_keys[i] for i in np.random.permutation(len(deck_keys))[:holdout_count]}
-    val_keys = [key for key in all_keys if any(d in holdout_decks for d in key)]
+    holdout_order = [deck_keys[i] for i in np.random.permutation(len(deck_keys))[:holdout_count]]
+    holdout_decks = set(holdout_order)
+    calib_decks = set(holdout_order[::2]) if len(holdout_order) >= 2 else set()
+    test_decks = holdout_decks - calib_decks
+    val_keys = [key for key in all_keys if any(d in test_decks for d in key)
+                and all(d not in calib_decks for d in key)]
+    calib_keys = [key for key in all_keys if any(d in calib_decks for d in key)
+                  and all(d not in test_decks for d in key)]
     train_keys = [key for key in all_keys if all(d not in holdout_decks for d in key)]
     if not train_keys:
-        train_keys, val_keys, holdout_decks = all_keys, [], set()
+        train_keys, val_keys, calib_keys, holdout_decks = all_keys, [], [], set()
     val_idx = np.array([pair_groups[key][0] for key in val_keys], dtype=np.int64)
-    trn_idx = np.array([i for key in train_keys for i in pair_groups[key]], dtype=np.int64)
+    calib_idx = np.array([pair_groups[key][0] for key in calib_keys], dtype=np.int64)
+    trn_idx = np.array([i for key in train_keys for i in pair_groups[key] if i < measured_records], dtype=np.int64)
     if len(trn_idx) == 0:
         raise ValueError("No measured matchups to train the surrogate")
 
@@ -225,11 +266,21 @@ def run_surrogate_cmamae(args):
 
     deck_a_t = torch.from_numpy(deck_a_np).to(device)
     deck_b_t = torch.from_numpy(deck_b_np).to(device)
-    # 经验贝叶斯 Beta(0.5, 0.5) 平滑收缩：消除小对局数 (如 2 对全胜/全负) 导致的 BCE 对数无穷大过拟合，大样本时自动收敛回原胜率
-    smoothed_scores_np = ((scores_np * pairs_np + 0.5) / (pairs_np + 1.0)).astype(np.float32)
+    # 经验贝叶斯 Beta(0.5, 0.5) 平滑收缩：每个 pair 为 2 局镜像对局，总对局数 = 2 * pairs_np
+    total_games_np = 2.0 * pairs_np
+    smoothed_scores_np = ((scores_np * total_games_np + 0.5) / (total_games_np + 1.0)).astype(np.float32)
     scores_t = torch.from_numpy(smoothed_scores_np).to(device)
     weights_t = (torch.from_numpy(weights_np).to(device) / max(1.0, float(weights_np[trn_idx].mean())))
     beh_a_t = torch.from_numpy(beh_a_np).to(device)
+
+    # 232.md 维度5 修复：按无序对局对 (min(A,B), max(A,B)) 分组做 Bootstrap，避免双向行被独立抽样导致集成不确定度 std_w 系统性低估
+    pair_groups: dict = {}
+    for idx in trn_idx:
+        ka = deck_a_np[idx].tobytes()
+        kb = deck_b_np[idx].tobytes()
+        pkey = (ka, kb) if ka <= kb else (kb, ka)
+        pair_groups.setdefault(pkey, []).append(int(idx))
+    unique_pair_lists = list(pair_groups.values())
 
     for m_idx in range(ensemble_size):
         torch.manual_seed(args.seed + m_idx * 101)
@@ -237,7 +288,8 @@ def run_surrogate_cmamae(args):
         opt = torch.optim.AdamW(net.parameters(), lr=2.2e-3, weight_decay=3e-4)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=2e-4)
 
-        boot_choices = np.random.choice(trn_idx, size=len(trn_idx), replace=True)
+        picked_pairs = np.random.choice(len(unique_pair_lists), size=len(unique_pair_lists), replace=True)
+        boot_choices = np.array([r for p_i in picked_pairs for r in unique_pair_lists[p_i]], dtype=np.int64)
         for _ in range(args.epochs):
             net.train()
             shuf = np.random.permutation(boot_choices)
@@ -262,8 +314,40 @@ def run_surrogate_cmamae(args):
         net.eval()
         ensemble.append(net)
 
+    @torch.no_grad()
+    def predict(indices):
+        a, b = deck_a_t[indices], deck_b_t[indices]
+        return torch.stack([model(card_feats, a, b)[0] for model in ensemble]).cpu().numpy()
+
+    uncertainty_scale = None
+    calibration_coverage = None
+    if len(calib_idx) >= 4:
+        uncertainty_scale, calibration_coverage = uncertainty_calibration(
+            predict(calib_idx), scores_np[calib_idx], pairs_np[calib_idx])
+
+    def validate(indices):
+        if not len(indices):
+            return None
+        samples = predict(indices)
+        mean = samples.mean(axis=0)
+        expected = scores_np[indices]
+        p = np.clip(mean, 1e-5, 1 - 1e-5)
+        matches = pairs_np[indices]
+        spread = np.hypot(samples.std(axis=0, ddof=1), np.sqrt(.25 / np.maximum(1., 2. * matches)))
+        return {
+            "records": len(indices),
+            "brier": float(np.mean((mean - expected) ** 2)),
+            "nll": float(np.mean(-expected * np.log(p) - (1 - expected) * np.log1p(-p))),
+            "intervalCoverage": None if uncertainty_scale is None else
+                float(np.mean(np.abs(mean - expected) <= uncertainty_scale * spread)),
+        }
+
+    independent_validation = validate(val_idx)
+    time_validation = validate(np.arange(measured_records, n_rec))
     kendall_tau, spearman_rho, antisym_err = 0.0, 0.0, 0.0
+    val_measured = False
     if len(val_idx) >= 4:
+        val_measured = True
         with torch.no_grad():
             va, vb = deck_a_t[val_idx], deck_b_t[val_idx]
             preds_ab = torch.stack([m(card_feats, va, vb)[0] for m in ensemble], dim=0).mean(dim=0)
@@ -389,7 +473,8 @@ def run_surrogate_cmamae(args):
                 std_w = stacked_w.std(dim=0).cpu().numpy()
                 beh_mean = torch.stack(ens_behs, dim=0).mean(dim=0).cpu().numpy()
 
-            ucb_w = mu_w + args.ucb_beta * std_w
+            calibrated_std = np.minimum(1., std_w * uncertainty_scale) if uncertainty_scale is not None else std_w
+            ucb_w = mu_w + args.ucb_beta * calibrated_std
             pre_grid_t = grid_t.copy()
             raw_diffs = np.zeros(eval_n, dtype=np.float32)
             improvements = np.zeros(eval_n, dtype=np.float32)
@@ -405,11 +490,13 @@ def run_surrogate_cmamae(args):
                 improvements[p] = max(0.0, diff)
                 if f_val > grid_t[bx, by]:
                     grid_t[bx, by] = (1.0 - alpha_mae) * grid_t[bx, by] + alpha_mae * f_val
-                if f_val > grid_best_score[bx, by]:
-                    grid_best_score[bx, by] = f_val
+                # 235.md 维度5 修复：探索目标使用 UCB，但 Archive 格内精英替换判据采用均值 mu_w，防止高方差不确定卡组挤掉真正强构筑
+                mu_val = float(mu_w[p])
+                if mu_val > grid_best_score[bx, by]:
+                    grid_best_score[bx, by] = mu_val
                     nz = np.where(local_cnts[p] > 0)[0]
                     deck_pairs = [[int(elig_idx[k]), int(local_cnts[p, k])] for k in nz]
-                    grid_best_deck[(bx, by)] = (f_val, float(mu_w[p]), float(std_w[p]), deck_pairs)
+                    grid_best_deck[(bx, by)] = (f_val, mu_val, float(std_w[p]), deck_pairs)
 
             cma_imp = improvements[:cma_pop_n]
             cma_diff = raw_diffs[:cma_pop_n]
@@ -438,7 +525,7 @@ def run_surrogate_cmamae(args):
         selected_vecs = []
         niche_targets = [(0.56, 0.72), (1.60, 1.40), (2.72, 1.68), (3.04, 3.60)]
 
-        def try_add_cell(bx: int, by: int, entry, min_l1: float = 6.0) -> bool:
+        def try_add_cell(bx: int, by: int, entry, source, min_l1: float = 6.0) -> bool:
             ucb_v, mu_v, std_v, dpairs = entry
             vec = np.zeros(num_cards, dtype=np.float32)
             for c_i, c_n in dpairs:
@@ -451,12 +538,23 @@ def run_surrogate_cmamae(args):
                 "ucbScore": round(ucb_v, 4),
                 "predWinRate": round(mu_v, 4),
                 "predStd": round(std_v, 4),
+                "calibratedStd": None if uncertainty_scale is None else round(min(1., std_v * uncertainty_scale), 4),
+                "source": source,
                 "deck": dpairs,
             })
             return True
 
-        # 先为四个典型生态位象限各挑出局部最优代表，再按全局 UCB 补齐剩余名额
         used_coords = set()
+        if args.challengers_per_clan >= 3:
+            exploit = sorted(all_cells, key=lambda entry: -entry[1][1])
+            random_order = np.random.default_rng(args.seed + int(elig_idx[0])).permutation(len(all_cells))
+            for source, ordered_cells in (("predicted-mean", exploit), ("random-cell", [all_cells[i] for i in random_order])):
+                for cell, entry in ordered_cells:
+                    if cell not in used_coords and try_add_cell(*cell, entry, source):
+                        used_coords.add(cell)
+                        break
+
+        # 先为四个典型生态位象限各挑出局部最优代表，再按全局 UCB 补齐剩余名额
         for tx, ty in niche_targets:
             if len(selected) >= args.challengers_per_clan:
                 break
@@ -471,7 +569,7 @@ def run_surrogate_cmamae(args):
                     if obj > best_obj:
                         best_obj = obj
                         best_near = ((bx, by), entry)
-            if best_near is not None and try_add_cell(best_near[0][0], best_near[0][1], best_near[1]):
+            if best_near is not None and try_add_cell(best_near[0][0], best_near[0][1], best_near[1], "behavior-niche"):
                 used_coords.add(best_near[0])
 
         for (bx, by), entry in all_cells:
@@ -479,15 +577,21 @@ def run_surrogate_cmamae(args):
                 break
             if (bx, by) in used_coords:
                 continue
-            if try_add_cell(bx, by, entry):
+            if try_add_cell(bx, by, entry, "upper-confidence"):
                 used_coords.add((bx, by))
         proposed_by_clan[clan_name] = selected
 
     out_payload = {
         "device": str(device),
         "gpuName": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
-        "recordsUsed": n_rec,
+        "recordsUsed": int(len(trn_idx)),
+        "modelFingerprint": req.get("modelFingerprint"),
+        "generation": req.get("generation"),
+        "uncertaintyCalibration": {"pairs": int(len(calib_idx)), "scale": uncertainty_scale, "coverage": calibration_coverage},
+        "independentValidation": independent_validation,
+        "timeValidation": time_validation,
         "valPairsCount": int(len(val_idx)),
+        "valMeasured": bool(val_measured),
         "heldOutDecks": len(holdout_decks),
         "validationSplit": "unseen-deck",
         "virtualDecksEvaluated": total_virtual_evals,
@@ -519,5 +623,6 @@ if __name__ == "__main__":
     ap.add_argument("--cma-iters", type=int, default=28)
     ap.add_argument("--ucb-beta", type=float, default=0.85)
     ap.add_argument("--challengers-per-clan", type=int, default=4)
+    ap.add_argument("--omega-ckpt", default=None, help="Optional trained ReshadowOmegaModel .pt to transfer frozen ast_only_emb")
     ap.add_argument("--seed", type=int, default=20260501)
     run_surrogate_cmamae(ap.parse_args())
