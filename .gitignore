@@ -10,12 +10,18 @@
 
 /*
 
-# 放行：模型系统源码与文档
+# 放行：模型系统源码（Python + C# DeckSearch/Omega）与文档
 !.gitignore
+!/README.md
 !/tools/
 /tools/*
 !/tools/reshadow_omega/
+!/tools/decksearch/
 !/docs/
+
+# C# 构建产物
+tools/decksearch/bin/
+tools/decksearch/obj/
 
 # Python 缓存与虚拟环境
 __pycache__/

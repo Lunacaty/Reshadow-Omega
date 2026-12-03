@@ -68,7 +68,9 @@ def main():
     py_exe = sys.executable
     py_dir = os.path.dirname(py_exe)
     game_dir = os.path.join(REPO_ROOT, "game")
-    dll_path = os.path.join(game_dir, "tools", "decksearch", "bin", "Release", "net10.0", "DeckSearch.dll")
+    dll_path = os.path.join(REPO_ROOT, "tools", "decksearch", "bin", "Release", "net10.0", "DeckSearch.dll")
+    if not os.path.isfile(dll_path):
+        dll_path = os.path.join(game_dir, "tools", "decksearch", "bin", "Release", "net10.0", "DeckSearch.dll")
     train_dir = os.path.abspath(args.train_dir)
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)

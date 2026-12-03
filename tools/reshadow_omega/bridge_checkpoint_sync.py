@@ -128,7 +128,9 @@ def _snapshot(config_path):
                     and any(fnmatch.fnmatchcase(run.name, pattern) for pattern in patterns)):
                 paths.update(p for p in run.rglob("*") if p.is_file())
         paths.update((producer / "tools/reshadow_omega").glob("*.py"))
-        binary = producer / "game/tools/decksearch/bin/Release/net10.0"
+        binary = producer / "tools/decksearch/bin/Release/net10.0"
+        if not binary.is_dir():
+            binary = producer / "game/tools/decksearch/bin/Release/net10.0"
         paths.update(p for p in binary.glob("*") if p.is_file())
     for directory in map(Path, config.get("additionalDirectories", [])):
         # These archives duplicate already-backed-up raw curricula.

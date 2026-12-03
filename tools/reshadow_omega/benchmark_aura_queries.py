@@ -30,7 +30,9 @@ def main():
     for pair, order in enumerate((("before", "after"), ("after", "before"), ("before", "after"))):
         for treatment in order:
             root = Path(getattr(args, treatment)).resolve()
-            assembly = root / "game/tools/decksearch/bin/Release/net10.0/DeckSearch.dll"
+            assembly = root / "tools/decksearch/bin/Release/net10.0/DeckSearch.dll"
+            if not assembly.is_file():
+                assembly = root / "game/tools/decksearch/bin/Release/net10.0/DeckSearch.dll"
             hashes[treatment] = hashlib.sha256(assembly.read_bytes()).hexdigest()
             command = [args.dotnet, str(assembly), "--omega-collect-drills", str(args.episodes), str(args.workers)]
             name = f"{pair}-{treatment}"

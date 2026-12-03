@@ -1,10 +1,10 @@
-# Reshadow-Omega 技术介绍与训练架构文档
+﻿# Reshadow-Omega 技术介绍与训练架构文档
 
 **Reshadow-Omega** 是面向 *Shadowverse: Worlds Beyond*（影之诗 WB）同人复刻引擎（`game/src/KernelV3`）构建的**非完全信息卡牌博弈强化学习与元环境生态演化系统**。
 
 它旨在回答一个核心工程与研究问题：**在不依赖大规模人类棋谱的前提下，如何训练一个严格遵守战争迷雾、能够理解卡牌可执行规则（AST）以零样本泛化至未见新卡、并在 7 职业非传递克制生态中持续自我进化的卡牌对战与构筑 AI？**
 
-当前工作树使用 **64 槽 × 40 维实体、20 维动作、RNETv214**。历史基准保留其原版本信息。
+当前工作树使用 **64 槽 × 40 维实体、20 维动作、RNETv215**。历史基准保留其原版本信息。
 
 - **在线训练**。C# 写出 OTRAJ007，Python 兼容读取 OTRAJ004/005/006。换牌是一项联合决策，每张起手牌的留换条件对数概率相加。结算多选按实际顺序记录，达到最少选择数后才允许选择停止。换牌与多选会根据已选前缀重新打分。PPO 和快照蒸馏按相同条件动作集合计算损失。
 - **宽动作**。轨迹仍按 64 个动作一页存储，课程训练、在线 PPO、快照蒸馏和搜索均合并整组后执行动作注意力。固定宽度 CUDA 传输将宽决策交给 SIMD，同一批中的普通决策继续使用 CUDA。
@@ -19,7 +19,7 @@
 
 | 层次 | 代码落点 | 核心职责 | 不可妥协的工程约束 |
 |---|---|---|---|
-| **符号内核与对弈引擎** | `game/src/KernelV3`<br>`game/tools/decksearch/Omega/` | 精确规则执行、AST 提取、战争迷雾编码、信念决定化克隆、高速并发自对弈、生态均衡求解 | 严格战争迷雾隔离；与 PyTorch 张量契约逐位对齐；纯 C# AVX2 推理误差 `< 1e-4` |
+| **符号内核与对弈引擎** | `game/src/KernelV3`<br>`tools/decksearch/Omega/` | 精确规则执行、AST 提取、战争迷雾编码、信念决定化克隆、高速并发自对弈、生态均衡求解 | 严格战争迷雾隔离；与 PyTorch 张量契约逐位对齐；纯 C# AVX2 推理误差 `< 1e-4` |
 | **神经估值与信念网络** | `tools/reshadow_omega/omega_core.py` | 符号 AST 卡牌语义编码、对手暗牌后验推断、策略先验打分、纯真实胜平负（WDL）估值 | 严禁在推理期读取任何未公开实体；训练期特权/辅助头导出时完全裁剪 |
 | **训练管线与代理演化** | `tools/reshadow_omega/` | BC / DAgger / Gumbel 自对弈、纯在线 PPO + EMA 策略 KL 正则、PFSP 联赛、快照池蒸馏、CMA-MAE 构筑代理 | 真实推演标注（拒绝伪造标签）；物理隔离离线行与零样本留出卡 |
 
@@ -35,18 +35,18 @@
 
 ```mermaid
 flowchart TD
-    subgraph CS["C# 符号内核与仿真引擎 (game/tools/decksearch/Omega)"]
+    subgraph CS["C# 符号内核与仿真引擎 (tools/decksearch/Omega)"]
         K["KernelV3 战斗状态机<br/>精确规则 / CloneDeterminized"]
         ENC["OmegaEncoder<br/>战争迷雾隔离 · 64x40 实体(含8槽公开动作历史) · 动态 K×20 动作"]
         PILOT["搜索驾驶员<br/>GumbelSearchPilot / OmegaHistoryPilot<br/>公共随机数 · 信息集树 · 冻结对手策略"]
-        SIMD["NativeSimdInferencer<br/>纯 C# AVX2 4-row 分块 + AddScaled (RNETv214 · 动态 K · 异步零 LOH IPC)"]
+        SIMD["NativeSimdInferencer<br/>纯 C# AVX2 4-row 分块 + AddScaled (RNETv215 · 动态 K · 异步零 LOH IPC)"]
         ECO["MetaEcologySolver & PopulationStudy<br/>72/28 双层均衡 · HodgeRank · 动态种群模拟"]
     end
 
     subgraph IPC["二进制数据与推理桥梁"]
         TCP["TCP CUDA 守护进程 (OMG2/3/4)<br/>CUDA Graphs + FP16 + 异步 ArrayPool 零 LOH"]
         SHARD["轨迹分片<br/>OTRAJ003 (搜索/教师) · OTRAJ007 (纯在线 PPO，兼容 OTRAJ004/005/006)"]
-        RNET["轻量推理权重<br/>RNETv214 (.rnet，兼容 v211/v212)"]
+        RNET["轻量推理权重<br/>RNETv215 (.rnet，兼容 v211/v212)"]
     end
 
     subgraph PY["Python 训练与演化引擎 (tools/reshadow_omega)"]
@@ -79,7 +79,7 @@ flowchart TD
 
 ## 三、神经网络架构详解（`ReshadowOmegaModel` V3）
 
-当前架构升级至 **V3（`RNETv214`）**：**`64×40` 实体序列（含 8 槽公开动作历史与 `symlog` 数值缩放）+ Tree-Aware AST 结构注意力 + AdaLN Conditioned RMSNorm + 解耦主干动态 K `ActionSetAttention`**，支持 `d_model=192, L=4` 标准档与 `d_model=256, L=6` 扩展档，定义于 `tools/reshadow_omega/omega_core.py`，C# 侧逐算子镜像实现于 `game/tools/decksearch/Omega/OmegaInference.cs`。
+当前架构升级至 **V3（`RNETv215`）**：**`64×40` 实体序列（含 8 槽公开动作历史与 `symlog` 数值缩放）+ Tree-Aware AST 结构注意力 + AdaLN Conditioned RMSNorm + 解耦主干动态 K `ActionSetAttention`**，支持 `d_model=192, L=4` 标准档与 `d_model=256, L=6` 扩展档，定义于 `tools/reshadow_omega/omega_core.py`，C# 侧逐算子镜像实现于 `tools/decksearch/Omega/OmegaInference.cs`。
 
 ```mermaid
 flowchart LR
@@ -94,7 +94,7 @@ flowchart LR
 ```
 
 ### 1. 支柱 I：`SymbolicAstEncoder`（Tree-Aware 可执行符号 AST 编码器）
-- **输入**：每张卡的规则 AST 节点序列（`typeId` 词表嵌入 + 节点深度 `depth ∈ [0,15]` 嵌入 + 归一化数值 `tanh(val/10)` 投影）、6 维基础元数据（职业、种类、费用、攻、血、是否衍生卡）、先序遍历还原的**树结构偏置（父子/兄弟边 + 相对深度注意力偏置）**，以及可选的 `OrderedRuleEncoder`（`Conv1d`）。所有 AST 嵌入在导出 `RNETv214` 时离线烘焙为固定卡表，C# 推理期**零额外开销**。
+- **输入**：每张卡的规则 AST 节点序列（`typeId` 词表嵌入 + 节点深度 `depth ∈ [0,15]` 嵌入 + 归一化数值 `tanh(val/10)` 投影）、6 维基础元数据（职业、种类、费用、攻、血、是否衍生卡）、先序遍历还原的**树结构偏置（父子/兄弟边 + 相对深度注意力偏置）**，以及可选的 `OrderedRuleEncoder`（`Conv1d`）。所有 AST 嵌入在导出 `RNETv215` 时离线烘焙为固定卡表，C# 推理期**零额外开销**。
 - **双通道嵌入与零样本机制**：
   - `ast_only`：纯符号 AST 经 Tree-Aware + 2 层 Transformer 池化后的语义向量；
   - `full_emb = full_norm(ast_only + id_residual)`：叠加逐卡可学习残差。
@@ -118,7 +118,7 @@ flowchart LR
   - 每个合法动作拼接 `src_token`、`dst_token`、全局 `[CLS]`、动作类型 `kind_emb` 以及 **20 维动作特征**（0..7 为基础特征，8..19 为 C# 引擎预计算的确定性后果：剩余 PP、可继续出牌数、交换击杀/存活、破守护/破膜、明牌斩杀、反杀风险、场面身材净值、手牌差、进化/连击推进等）。
   - **解耦主干动态 K 打分（`score_actions`）**：当合法动作超过 64 个（如 `K=129`）时，C# `OmegaActionAudit.EvaluatePaginated` 合并全部合法动作，仅执行 **1 次** Transformer 主干前向并一次性送入全量 `ActionSetAttention`，实现 100% 跨页置换不变性并免除重复主干计算。
 - **公开 WDL 价值头**：拼接 `[CLS]` 与 `[MY_DECK_CTX]` 预测 `[Loss, Draw, Win]` 三分类概率，100% 由真实对局终局监督。
-- **训练期专属辅助头（导出 `RNETv214` 时裁剪，推理零开销）**：
+- **训练期专属辅助头（导出 `RNETv215` 时裁剪，推理零开销）**：
   - `priv_wdl_head`（不对称特权 Critic）：训练期额外输入对手真实暗牌袋 `true_opp_hid_bag` 的语义均值与剩余牌数，直接驱动低方差特权 GAE；
   - `aux_head`（KataGo 4 维辅助头）+ `hl_gauss_head`（HL-Gauss 30-bin 分布头）。
 
@@ -167,7 +167,7 @@ flowchart LR
    - **可学习度加权 + 合法构筑掩码信念损失 + `id_residual` L2 正则**：信念损失仅对敌方职业+中立非衍生非留出列计算（消除 6~7× 零列稀释），`train_omega.py` 同步支持 `--use-muon`、`--ema-decay`、`--confident-keep-prob`、`--exit-margin-boost` 与 `--kl-lr-target`。
 
 3. **跨语言推理与吞吐加速基础设施**：
-   - **纯 C# `NativeSimdInferencer`**（`RNETv214`，兼容 `v211/v212`）：稀疏 `bel_obs` 列累加、4-row 寄存器分块 `LinearSpan`、向量化 `RmsNorm` 与全量 `SimdOps.AddScaled / MulInPlace`；
+   - **纯 C# `NativeSimdInferencer`**（`RNETv215`，兼容 `v211/v212`）：稀疏 `bel_obs` 列累加、4-row 寄存器分块 `LinearSpan`、向量化 `RmsNorm` 与全量 `SimdOps.AddScaled / MulInPlace`；
    - **异步零 LOH CUDA TCP 客户端**：`SendBatchOverStreamAsync` 采用 `ArrayPool<byte>.Shared` + `MemoryMarshal.Cast` + `WriteAsync / ReadExactlyAsync`，搭配 `GumbelSearchPilot` 同世界轮次 `Task.WhenAll` 波次批处理（Wave Batching）与多卡 CUDA Graph 守护进程（`OMG2/3/4`）。
 - **数据加载与断点续训**：
   - `training_columns.py`：支持列式缓存（`--columnar-cache`）、显存直载（`--preload-training`，带 1/3 剩余显存上限保护）与有界双缓冲异步预取（`DoubleBufferedBatches`）。
@@ -213,7 +213,7 @@ Reshadow-Omega 将「防止静默退化与数据泄露」作为一等工程原�
 
 | 文件 | 职责 |
 |---|---|
-| `omega_core.py` | `ReshadowOmegaModel` V3（Tree-Aware AST + AdaLN + 动态 K `ActionSetAttention`）、`RNETv214` 导出、CUDA Graph TCP 推理守护进程 |
+| `omega_core.py` | `ReshadowOmegaModel` V3（Tree-Aware AST + AdaLN + 动态 K `ActionSetAttention`）、`RNETv215` 导出、CUDA Graph TCP 推理守护进程 |
 | `train_omega.py` | 课程训练器（BC / DAgger / Gumbel R-NaD + Muon/EMA + Confident Subsampling + ExIt Margin + `kl_lr_target`） |
 | `train_policy_ppo.py` | V3 纯在线非对称 PPO（EMA 策略 KL 正则、特权 GAE、按回合折扣、Confident Subsampling、KL 双刹车、零样本审计与比率门禁） |
 | `omega_optim.py` | `Muon`、`HybridMuonAdamW`、`ModelEma`、`learnability_weights` |
@@ -226,12 +226,12 @@ Reshadow-Omega 将「防止静默退化与数据泄露」作为一等工程原�
 | `gpu_timeslice.py` | 同卡训练/推理微批次时分仲裁 |
 | `test_*.py` / `verify_*.py` | 56 项自动化测试套件（含 `test_v2_upgrades.py`、`test_audit_229_regressions.py`、`test_audit_231_regressions.py`） |
 
-### C# 侧（`game/tools/decksearch/Omega/`）
+### C# 侧（`tools/decksearch/Omega/`）
 
 | 文件 | 职责 |
 |---|---|
 | `OmegaEncoder.cs` | 符号 AST 导出、全阶段 64×40（含 8 槽公开动作历史与 `symlog`）/ 动态 K×20 编码、战争迷雾与 `IsOriginFromDeck` 隔离 |
-| `OmegaInference.cs` | `NativeSimdInferencer`（`RNETv214` AdaLN + 4-row SIMD + `AddScaled` + 稀疏 `bel_obs`）与异步零 LOH CUDA TCP 客户端 |
+| `OmegaInference.cs` | `NativeSimdInferencer`（`RNETv215` AdaLN + 4-row SIMD + `AddScaled` + 稀疏 `bel_obs`）与异步零 LOH CUDA TCP 客户端 |
 | `GumbelSearchPilot.cs` | Gumbel Sequential-Halving 信念决定化搜索（Wave Batching + 跨世界均值抉择）与 `OTRAJ003` 轨迹录制 |
 | `OmegaHistoryPilot.cs` | V3 双向 Opponent-PUCT Gumbel-IS-MCTS（Gumbel(0,1)+CRN + 敌方回合入树 + 4 页深展） |
 | `OmegaOnPolicyTrajectory.cs` / `OmegaCloseStatePool.cs` | `OTRAJ007` 并发纯在线采集器、留出名单与按牌表对加权的续局池 |
@@ -244,7 +244,7 @@ Reshadow-Omega 将「防止静默退化与数据泄露」作为一等工程原�
 
 ## 八、当前验证与历史基准
 
-### 2026-12-03 · RNETv214 / OTRAJ006
+### 2026-12-03 · RNETv215 / OTRAJ006
 
 - **轨迹回放**。16 局自对弈采集到 799 个有效决策，其中主阶段 725 个、换牌 32 个、结算抉择 42 个。C# 采样概率与 Python 重算的最大比率误差为 `5.48 × 10⁻⁶`。10 张留出卡和 2 组留出联动均为零暴露。跨页另有 65 和 129 动作的回归用例。
 - **短程棋力对照**。从相同初始权重出发，PPO 更新一轮后的裸网与初始裸网在留出牌组上打了 448 局，覆盖 28 个职业对阵格，233 胜、215 负，得分 **52.01%**。分层 95% 区间为 **39.18%–64.84%**，当前样本不足以确认棋力提升。448 局的引擎回放均复现了原终局。
@@ -276,10 +276,10 @@ Reshadow-Omega 将「防止静默退化与数据泄露」作为一等工程原�
 ### 1. 构建与全量契约自检
 ```powershell
 # 构建 Release 版本
-dotnet build game/tools/decksearch/DeckSearch.csproj -c Release
+dotnet build tools/decksearch/DeckSearch.csproj -c Release
 
 # 运行 C# 全量 Omega 契约测试（战争迷雾、决定化克隆、SIMD/RNET 对齐等）
-dotnet run --project game/tools/decksearch/DeckSearch.csproj -c Release -- --omega-contract-test
+dotnet run --project tools/decksearch/DeckSearch.csproj -c Release -- --omega-contract-test
 
 # 运行 Python 单元测试
 python -m unittest discover -s tools/reshadow_omega -v
@@ -288,31 +288,31 @@ python -m unittest discover -s tools/reshadow_omega -v
 ### 2. 启动训练与研究任务
 ```powershell
 # 全课程端到端训练（Stage 4-BC -> DAgger -> Stage 5 Gumbel 自对弈 + 门禁复验）
-dotnet run --project game/tools/decksearch/DeckSearch.csproj -c Release -- --train-omega
+dotnet run --project tools/decksearch/DeckSearch.csproj -c Release -- --train-omega
 
 # V2.1 端到端纯在线 PPO + PFSP + 零样本隔离蒸馏 + 独立 cal_test 评估冲刺
 python tools/reshadow_omega/run_v2_ppo_sprint.py --iters 4 --games-per-iter 80 --temperature 1.0
 
 # 单独采集 OTRAJ007 纯在线自博弈轨迹（继承 rosters.json 零样本隔离）
-dotnet game/tools/decksearch/bin/Release/net10.0/DeckSearch.dll --omega-collect-onpolicy `
+dotnet tools/decksearch/bin/Release/net10.0/DeckSearch.dll --omega-collect-onpolicy `
   <model.rnet> <out.otraj6> 80 20261400 1.0 0 16 none 0.35 <rosters.json>
 
 # 224 局正式配对基准（policy-vs-legacy / search16）
-dotnet game/tools/decksearch/bin/Release/net10.0/DeckSearch.dll --omega-baseline policy-vs-legacy 56 0 24 20261203 <model.rnet>
-dotnet game/tools/decksearch/bin/Release/net10.0/DeckSearch.dll --omega-baseline search16 56 0 24 20261203 <model.rnet>
+dotnet tools/decksearch/bin/Release/net10.0/DeckSearch.dll --omega-baseline policy-vs-legacy 56 0 24 20261203 <model.rnet>
+dotnet tools/decksearch/bin/Release/net10.0/DeckSearch.dll --omega-baseline search16 56 0 24 20261203 <model.rnet>
 ```
 
 ### 3. 生态演化与专题研究
 ```powershell
 # 12 道标准战术残局考核
-dotnet run --project game/tools/decksearch/DeckSearch.csproj -c Release -- --puzzle-omega <model.rnet>
+dotnet run --project tools/decksearch/DeckSearch.csproj -c Release -- --puzzle-omega <model.rnet>
 
 # 动态种群生态模拟（72/28 忠诚+流动玩家）
-dotnet run --project game/tools/decksearch/DeckSearch.csproj -c Release -- --omega-population <model.rnet> 10 3 8 42 4 250
+dotnet run --project tools/decksearch/DeckSearch.csproj -c Release -- --omega-population <model.rnet> 10 3 8 42 4 250
 
 # V2 挑战者统一研究 / 策略路线 DAG 分析
-dotnet run --project game/tools/decksearch/DeckSearch.csproj -c Release -- --omega-challenge-study <study.json>
-dotnet run --project game/tools/decksearch/DeckSearch.csproj -c Release -- --omega-route-study <route.json>
+dotnet run --project tools/decksearch/DeckSearch.csproj -c Release -- --omega-challenge-study <study.json>
+dotnet run --project tools/decksearch/DeckSearch.csproj -c Release -- --omega-route-study <route.json>
 ```
 
 ---
@@ -331,3 +331,4 @@ dotnet run --project game/tools/decksearch/DeckSearch.csproj -c Release -- --ome
 - `docs/221-ReshadowOmega-演化吞吐性能报告.md`：SIMD vs CUDA 批推理与多叶批处理性能归因
 - `docs/215-ReshadowOmega-初期技术报告.md`：v0.1 首次全栈训练基准与工程教训
 - `docs/220-项目目录导览.md`：整个 Reshadow 双仓库结构边界与资产说明
+
