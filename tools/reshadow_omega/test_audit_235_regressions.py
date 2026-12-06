@@ -126,11 +126,12 @@ class Audit236RegressionTests(unittest.TestCase):
         af = torch.zeros((bsz, MAX_ACTIONS, ACT_FEAT_DIM))
         lm = torch.zeros((bsz, MAX_ACTIONS), dtype=torch.bool)
         lm[:, :2] = True
-        m(c_idx, pad, ef, own_b, opp_b, clan, ak, asrc, adst, af, lm, training_mode=True)
+        critic = m(c_idx, pad, ef, own_b, opp_b, clan, ak, asrc, adst, af, lm,
+                   training_mode=True, return_context=True)[-1]
         hid_bag = torch.ones((bsz, 8))
         slot_cards = torch.full((bsz, MAX_TOKENS), -1, dtype=torch.long)
         slot_cards[:, 4] = 2
-        priv_out = m.compute_privileged_wdl(hid_bag, slot_cards)
+        priv_out = m.compute_privileged_wdl(hid_bag, slot_cards, context=critic)
         self.assertEqual(priv_out.shape, (bsz, 3))
         self.assertTrue(bool(torch.isfinite(priv_out).all()))
 

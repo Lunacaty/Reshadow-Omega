@@ -111,7 +111,7 @@ class TestAudit231Regressions(unittest.TestCase):
     def test_v3_feat_dim_38_tree_aware_ast_and_dynamic_k_permutation_invariance(self):
         from omega_core import ACT_FEAT_DIM, FEAT_DIM, MAX_TOKENS
 
-        self.assertEqual(FEAT_DIM, 40)
+        self.assertEqual(FEAT_DIM, 56)
         ast = make_synthetic_ast_bank(8)
         device = torch.device("cpu")
         torch.manual_seed(123)

@@ -8,6 +8,7 @@ internal sealed class OmegaParticleFilter<T>(IEnumerable<OmegaWeightedWorld<T>> 
     Func<T, string> key, int capacity, int seed)
 {
     private List<OmegaWeightedWorld<T>> _worlds = Normalize(prior);
+    private double _postResampleEss = double.PositiveInfinity;
     internal IReadOnlyList<OmegaWeightedWorld<T>> Worlds => _worlds;
     internal double EffectiveSize => 1 / _worlds.Sum(x => x.Weight * x.Weight);
     internal int Resamples { get; private set; }
@@ -32,7 +33,9 @@ internal sealed class OmegaParticleFilter<T>(IEnumerable<OmegaWeightedWorld<T>> 
         if (merged.Length == 0 || merged.Sum(x => x.Weight) <= 0) return false;
         _worlds = Normalize(merged);
         LastSequence = sequence;
-        if (capacity > 0 && (_worlds.Count > capacity || EffectiveSize < Math.Min(capacity, _worlds.Count) / 2.0))
+        double ess = EffectiveSize;
+        if (capacity > 0 && (_worlds.Count > capacity ||
+            (_worlds.Count > 1 && ess < Math.Min(capacity, _worlds.Count) / 2.0 && ess < _postResampleEss * 0.85)))
             Resample(sequence);
         return true;
     }
@@ -55,6 +58,7 @@ internal sealed class OmegaParticleFilter<T>(IEnumerable<OmegaWeightedWorld<T>> 
             .OrderBy(x => x.Key, StringComparer.Ordinal)
             .Select(g => new OmegaWeightedWorld<T>(g.First().World, g.Sum(x => x.Weight)))
             .ToList();
+        _postResampleEss = EffectiveSize;
         Resamples++;
     }
 

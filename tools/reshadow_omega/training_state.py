@@ -20,7 +20,8 @@ def file_digest(path):
 
 def training_identity(args):
     ignored = {"out_ckpt", "out_rnet", "out_metrics", "resume_training_state",
-               "checkpoint_every", "stop_after_steps", "verify_preloaded_batches"}
+               "checkpoint_every", "stop_after_steps", "verify_preloaded_batches",
+               "prefetch_training", "auto_prefetch_training", "preload_training", "verify_cache"}
     ignored.add("columnar_cache")
     files = {"ast_bank", "traj_files", "replay_bc_file", "counterfactual_file", "init_ckpt", "rnad_anchor", "calibration_traj_files"}
     config = {key: value for key, value in vars(args).items() if key not in ignored | files}
@@ -28,13 +29,19 @@ def training_identity(args):
     config["gpuMicrobatchArbitration"] = bool(os.environ.get("OMEGA_GPU_SLICE_DIRECTORY"))
     for key in sorted(files):
         value = getattr(args, key, None)
-        config[key] = None if value is None else [
-            {"name": Path(path).name, "sha256": file_digest(path),
-             "lineage": file_digest(lineage) if (lineage := Path(str(path) + ".split-lineage.json")).is_file() else None}
-            for path in (value if isinstance(value, list) else [value])]
+        if not value:
+            config[key] = None
+        else:
+            paths = value if isinstance(value, list) else [value]
+            existing = [path for path in paths if path and os.path.isfile(path)]
+            config[key] = None if not existing else [
+                {"name": Path(path).name, "sha256": file_digest(path),
+                 "lineage": file_digest(lineage) if (lineage := Path(str(path) + ".split-lineage.json")).is_file() else None}
+                for path in existing]
     directory = Path(__file__).parent
     config["source"] = {name: file_digest(directory / name)
-                        for name in ("train_omega.py", "omega_core.py", "training_state.py", "training_columns.py", "gpu_timeslice.py")}
+                        for name in ("train_omega.py", "omega_core.py", "omega_optim.py", "training_state.py",
+                                     "training_columns.py", "gpu_timeslice.py")}
     config["runtime"] = {"torch": str(torch.__version__), "numpy": np.__version__,
                          "cuda": torch.version.cuda,
                          "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu"}

@@ -63,8 +63,11 @@ public sealed record AblationMatchupSummary(
     bool? CompleteCoverage = null,
     string ConfidenceMethod = null);
 
+public sealed record OmegaMatchBehavior(int Turns, int LethalTurnDamage, bool SpecialWin = false);
+
 public sealed record OmegaDuelBlock(int Index, int Seed, string DeckA, string DeckB,
-    string ClanA, string ClanB, int[] Winners, double WallSeconds, OmegaReplayReference[] Replays = null);
+    string ClanA, string ClanB, int[] Winners, double WallSeconds, OmegaReplayReference[] Replays = null,
+    OmegaMatchBehavior[] Behaviors = null);
 
 public sealed record OmegaTrainingReport(
     string PoolId,
@@ -95,16 +98,33 @@ internal static class OmegaTrainingPipeline
 {
     private static void RunLearner(List<string> arguments)
     {
+        int output = arguments.IndexOf("--out-ckpt");
         string columns = Environment.GetEnvironmentVariable("OMEGA_TRAIN_COLUMN_CACHE");
-        if (!string.IsNullOrWhiteSpace(columns)) arguments.AddRange(["--columnar-cache", columns]);
+        if (columns != "0")
+            arguments.AddRange(["--columnar-cache", string.IsNullOrWhiteSpace(columns)
+                ? Path.Combine(Path.GetDirectoryName(arguments[output + 1])!, "column-cache") : columns]);
         if (Environment.GetEnvironmentVariable("OMEGA_TRAIN_PRELOAD") == "1") arguments.Add("--preload-training");
-        if (Environment.GetEnvironmentVariable("OMEGA_TRAIN_PREFETCH") == "1") arguments.Add("--prefetch-training");
+        else if (Environment.GetEnvironmentVariable("OMEGA_TRAIN_PREFETCH") != "0") arguments.Add("--auto-prefetch-training");
+        arguments.AddRange(["--use-muon", "--ema-decay", "0.995"]);
+        if (Environment.GetEnvironmentVariable("OMEGA_EARLY_STOP_PATIENCE") != "0")
+            arguments.AddRange(["--early-stop-patience",
+                string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OMEGA_EARLY_STOP_PATIENCE"))
+                    ? "3" : Environment.GetEnvironmentVariable("OMEGA_EARLY_STOP_PATIENCE")!]);
+        // 264.md P0-3：删除硬编码 192d/6h/4L，默认继承 omega_core.py V5 (256d/8h/6L)，仅在显式配置环境变量时覆盖
+        if (!arguments.Contains("--init-ckpt"))
+        {
+            string dm = Environment.GetEnvironmentVariable("OMEGA_D_MODEL");
+            string nh = Environment.GetEnvironmentVariable("OMEGA_N_HEADS");
+            string nl = Environment.GetEnvironmentVariable("OMEGA_N_LAYERS");
+            if (!string.IsNullOrWhiteSpace(dm)) arguments.AddRange(["--d-model", dm]);
+            if (!string.IsNullOrWhiteSpace(nh)) arguments.AddRange(["--n-heads", nh]);
+            if (!string.IsNullOrWhiteSpace(nl)) arguments.AddRange(["--n-layers", nl]);
+        }
         string resumeDirectory = Environment.GetEnvironmentVariable("OMEGA_RESUME_TRAINING_FROM");
         if (!string.IsNullOrWhiteSpace(resumeDirectory))
         {
             if (!Directory.Exists(resumeDirectory))
                 throw new DirectoryNotFoundException("OMEGA_RESUME_TRAINING_FROM does not exist.");
-            int output = arguments.IndexOf("--out-ckpt");
             string state = Path.Combine(resumeDirectory, Path.GetFileName(arguments[output + 1]) + ".training-state.pt");
             if (File.Exists(state)) arguments.AddRange(["--resume-training-state", state]);
         }
@@ -211,6 +231,13 @@ internal static class OmegaTrainingPipeline
         return 0;
     }
 
+    private static CardPoolRuntime[] LoadPoolsParallel(Func<CardPoolRuntime> loadPool, int count)
+    {
+        var pools = new CardPoolRuntime[count];
+        Parallel.For(0, count, i => pools[i] = loadPool());
+        return pools;
+    }
+
     public static OmegaTrainingReport RunCleanStage5Refinement(string inputRun = null, bool verbose = true)
     {
         lock (_gates) _gates.Clear();
@@ -224,10 +251,22 @@ internal static class OmegaTrainingPipeline
 
         var settings = CreateStandardSubsetSettings(gameRoot);
         int workers = Math.Clamp(Environment.ProcessorCount, 4, 16);
-        var workerPools = Enumerable.Range(0, workers).Select(_ => settings.LoadPool(gameRoot)).ToArray();
+        var workerPools = LoadPoolsParallel(() => settings.LoadPool(gameRoot), workers);
         var masterPool = workerPools[0];
         var masterView = masterPool.ToCardPoolView();
-        var encoder = new OmegaEncoder(masterPool);
+        Dictionary<string, int> inputVocab = null;
+        string inputAstBankPath = Path.Combine(inputRun, "sv2_01_ast_bank.json");
+        if (File.Exists(inputAstBankPath))
+        {
+            using var bankDoc = JsonDocument.Parse(File.ReadAllText(inputAstBankPath));
+            if (bankDoc.RootElement.TryGetProperty("tokenVocab", out var vocabEl) && vocabEl.ValueKind == JsonValueKind.Object)
+            {
+                inputVocab = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var prop in vocabEl.EnumerateObject())
+                    inputVocab[prop.Name] = prop.Value.GetInt32();
+            }
+        }
+        var encoder = new OmegaEncoder(masterPool, inputVocab);
         var sharedProfiles = encoder.SemanticProfiles.ToDictionary(k => k.Key, v => v.Value);
         encoder.SaveAstBankJson(astBankPath);
 
@@ -330,7 +369,9 @@ internal static class OmegaTrainingPipeline
         var finArgs = new List<string>
         {
             trainPy, "--ast-bank", astBankPath,
-            "--traj-files", bootTrajPath, drillTrajPath, daggerTrajPath, strongDaggerPath, cleanGumbelPath,
+            "--traj-files", drillTrajPath, daggerTrajPath, strongDaggerPath, cleanGumbelPath,
+            "--replay-bc-file", bootTrajPath,
+            "--replay-bc-fraction", "0.15",
             "--init-ckpt", midCkpt,
             "--rnad-anchor", midCkpt,
             "--rnad-kl", "0.05",
@@ -435,11 +476,12 @@ internal static class OmegaTrainingPipeline
         var writeLock = new object();
         var shards = CaptureShards(outPath, encoder, decks, "strong-dagger", games, baseSeed, zeroShotExcludedIds, [studentNet.WeightFingerprint]);
 
+        int nextGame = -1;
         Parallel.ForEachAsync(Enumerable.Range(0, workerPools.Length), new ParallelOptions { MaxDegreeOfParallelism = workerPools.Length }, async (w, token) =>
         {
             var rt = workerPools[w];
             var vw = views[w];
-            for (int g = w; g < games; g += workerPools.Length)
+            for (int g; (g = Interlocked.Increment(ref nextGame)) < games;)
             {
                 int seed = Seeds.Combine(baseSeed, g);
                 var d0 = decks[(g * 5 + 2) % decks.Count];
@@ -490,7 +532,7 @@ internal static class OmegaTrainingPipeline
 
         var settings = CreateStandardSubsetSettings(gameRoot);
         int workers = Math.Clamp(Environment.ProcessorCount, 4, 16);
-        var workerPools = Enumerable.Range(0, workers).Select(_ => settings.LoadPool(gameRoot)).ToArray();
+        var workerPools = LoadPoolsParallel(() => settings.LoadPool(gameRoot), workers);
         var masterPool = workerPools[0];
         var masterView = masterPool.ToCardPoolView();
         var encoder = new OmegaEncoder(masterPool);
@@ -621,9 +663,10 @@ internal static class OmegaTrainingPipeline
         ProgressDocLogger.Log("", $"Omega training run {workDir}");
 
         var settings = CreateStandardSubsetSettings(gameRoot);
-        int workers = Setting("OMEGA_WORKERS", Math.Clamp(Environment.ProcessorCount, 4, 16), 1, 128);
+        int workers = Setting("OMEGA_WORKERS", Math.Clamp(Environment.ProcessorCount * 2, 8, 64), 1, 128);
         int trainingSeed = Setting("OMEGA_TRAIN_SEED", 20260417, 1, int.MaxValue);
-        int evaluationBlocks = Setting("OMEGA_EVAL_BLOCKS", 56, 1, 10000);
+        bool fastBootstrap = Environment.GetEnvironmentVariable("OMEGA_FAST_BOOTSTRAP") == "1";
+        int evaluationBlocks = Setting("OMEGA_EVAL_BLOCKS", fastBootstrap ? 16 : 56, 1, 10000);
         int Seed(int original) => Seeds.Combine(trainingSeed, original);
         string Epochs(int defaultValue) => Setting("OMEGA_EPOCHS", defaultValue, 1, 1000).ToString();
         string semantics = Environment.GetEnvironmentVariable("OMEGA_SEMANTICS") ?? "ordered";
@@ -633,10 +676,10 @@ internal static class OmegaTrainingPipeline
         if (!double.IsFinite(anchorKl) || anchorKl < 0 || anchorKl > 1)
             throw new ArgumentException("OMEGA_ANCHOR_KL must be between 0 and 1.");
         string replaySetting = Environment.GetEnvironmentVariable("OMEGA_REPLAY_BC_FRACTION");
-        double replayBcFraction = double.Parse(replaySetting ?? "0", System.Globalization.CultureInfo.InvariantCulture);
+        double replayBcFraction = double.Parse(replaySetting ?? "0.15", System.Globalization.CultureInfo.InvariantCulture);
         if (!double.IsFinite(replayBcFraction) || replayBcFraction < 0 || replayBcFraction >= 1)
             throw new ArgumentException("OMEGA_REPLAY_BC_FRACTION must be in [0, 1).");
-        var workerPools = Enumerable.Range(0, workers).Select(_ => settings.LoadPool(gameRoot)).ToArray();
+        var workerPools = LoadPoolsParallel(() => settings.LoadPool(gameRoot), workers);
         var masterPool = workerPools[0];
         var masterView = masterPool.ToCardPoolView();
         // 从头课程训练（--train-omega）必须基于当前代码与当前卡池重新生成干净紧凑的词表：
@@ -735,12 +778,14 @@ internal static class OmegaTrainingPipeline
         string stage4Rnet = Path.Combine(workDir, "stage4_bootstrap.rnet");
         string stage4MetricsPath = Path.Combine(workDir, "stage4_metrics.json");
 
+        var bcSources = new List<string> { bootTrajPath };
+        if (drillSteps > 0) bcSources.Add(drillTrajPath);
         var s4BcArgs = new List<string>
         {
             trainPy,
             "--ast-bank", astBankPath,
             "--semantics", semantics,
-            "--traj-files", bootTrajPath, drillTrajPath,
+            "--traj-files",
             "--out-ckpt", stage4BcCkpt,
             "--out-rnet", stage4BcRnet,
             "--out-metrics", Path.Combine(workDir, "bc-metrics.json"),
@@ -751,6 +796,7 @@ internal static class OmegaTrainingPipeline
             "--rnad-kl", "0.0",
             "--zero-shot-indices"
         };
+        s4BcArgs.InsertRange(s4BcArgs.IndexOf("--traj-files") + 1, bcSources);
         s4BcArgs.AddRange(zeroShotIndices);
         AddCounterfactualArguments(s4BcArgs);
         using (OmegaTiming.Begin("bc-learner-process")) RunLearner(s4BcArgs);
@@ -773,7 +819,7 @@ internal static class OmegaTrainingPipeline
             trainPy,
             "--ast-bank", astBankPath,
             "--semantics", semantics,
-            "--traj-files", bootTrajPath, drillTrajPath, daggerTrajPath,
+            "--traj-files",
             "--init-ckpt", stage4BcCkpt,
             "--out-ckpt", stage4Ckpt,
             "--out-rnet", stage4Rnet,
@@ -785,6 +831,7 @@ internal static class OmegaTrainingPipeline
             "--rnad-kl", "0.0",
             "--zero-shot-indices"
         };
+        s4Args.InsertRange(s4Args.IndexOf("--traj-files") + 1, bcSources.Append(daggerTrajPath));
         s4Args.AddRange(zeroShotIndices);
         AddCounterfactualArguments(s4Args);
         using (OmegaTiming.Begin("dagger-learner-process")) RunLearner(s4Args);
@@ -819,7 +866,6 @@ internal static class OmegaTrainingPipeline
         var rnadMetricsList = new List<JsonElement>();
         string currentCkpt = stage4Ckpt;
         string currentRnet = stage4Rnet;
-        string anchorCkpt = stage4Ckpt;
         var leagueRnets = new List<string> { stage4Rnet };
         var gumbelTrajs = new List<string>();
 
@@ -845,11 +891,10 @@ internal static class OmegaTrainingPipeline
             }
             gumbelTrajs.Add(genTraj);
 
-            // 采用滑动课程窗口：Gen 1 保留完整 Stage 4 基础，Gen >= 2 移除浅层 bootTrajPath 以防 58 轮过拟合稀释高阶自对弈改进策略
-            var activeTrajs = gen == 1
-                ? new List<string> { bootTrajPath, drillTrajPath, daggerTrajPath }
-                : new List<string> { drillTrajPath, daggerTrajPath };
-            // 231.md 维度4 修复：滑动窗口硬上限保留最近 4 代 Gumbel 搜索轨迹
+            // 264.md §3.2.2：Gen 1 起即通过 --replay-bc-file 控制 15% DAgger 回放，不再将 1140 局旧数据 100% 硬混淹没新自博弈
+            var activeTrajs = new List<string>();
+            if (drillSteps > 0) activeTrajs.Add(drillTrajPath);
+            // 231.md 维度4 修复：滑动窗口硬上限保留最近 4 代搜索轨迹
             activeTrajs.AddRange(gumbelTrajs.TakeLast(4));
 
             string nextCkpt = Path.Combine(workDir, $"stage5_gen{gen}.pt");
@@ -858,17 +903,17 @@ internal static class OmegaTrainingPipeline
 
             var pyArgs = new List<string> { trainPy, "--ast-bank", astBankPath, "--semantics", semantics, "--traj-files" };
             pyArgs.AddRange(activeTrajs);
-            if (gen >= 2 && replaySetting != null)
-                pyArgs.AddRange(["--replay-bc-file", bootTrajPath, "--replay-bc-fraction",
+            if (replayBcFraction > 0.0)
+                pyArgs.AddRange(["--replay-bc-file", daggerTrajPath, "--replay-bc-fraction",
                     replayBcFraction.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
             pyArgs.AddRange([
                 "--init-ckpt", currentCkpt,
-                "--rnad-anchor", anchorCkpt,
+                "--rnad-anchor", currentCkpt,
                 "--rnad-kl", anchorKl.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "--out-ckpt", nextCkpt,
                 "--out-rnet", nextRnet,
                 "--out-metrics", nextMetrics,
-                "--epochs", Epochs(10),
+                "--epochs", Epochs(6),
                 "--batch-size", "256",
                 "--lr", "0.0008",
                 "--seed", (Seed(gen) & int.MaxValue).ToString(),
@@ -879,7 +924,6 @@ internal static class OmegaTrainingPipeline
             using (OmegaTiming.Begin("self-play-learner-process")) RunLearner(pyArgs);
 
             rnadMetricsList.Add(JsonDocument.Parse(File.ReadAllText(nextMetrics)).RootElement.Clone());
-            anchorCkpt = currentCkpt;
             currentCkpt = nextCkpt;
             currentRnet = nextRnet;
             leagueRnets.Add(nextRnet);
@@ -907,54 +951,82 @@ internal static class OmegaTrainingPipeline
         ProgressDocLogger.Log(repoRoot, $"[Ablation 1] Pure ReshadowNet (0-Search) vs Legacy Greedy: {pureNetVsLegacy.Interval.Mean:P1} [{pureNetVsLegacy.Interval.Low95:P1}, {pureNetVsLegacy.Interval.High95:P1}]");
         RecordGate(repoRoot, OmegaEvaluationProtocol.DuelGate(OmegaEvaluationProtocol.FinalPolicy, pureNetVsLegacy));
 
-        // 消融 2: 完整 ReshadowZero (Gumbel N=16) vs 旧贪心 AI
+        if (fastBootstrap)
+        {
+            var fastGates = _gates.ToArray();
+            var fastReport = new OmegaTrainingReport(
+                masterPool.PoolId, settings.EnabledPacks, encoder.NumCards,
+                heldOutCardIds.OrderBy(x => x).ToArray(), stage4Json, rnadMetricsList,
+                pureNetVsLegacy, null, null, null, null, 0, 0, finalProdRnet,
+                Math.Round(totalSw.Elapsed.TotalSeconds, 2), fastGates, OmegaEvaluationProtocol.Version, s4PureVsLegacy, null);
+            string fastReportPath = Path.Combine(workDir, "training-report.json");
+            OmegaResearchRun.WriteJson(fastReportPath, fastReport);
+            OmegaResearchRun.WriteJson(Path.Combine(workDir, "candidate.json"), new
+            {
+                status = "fast-bootstrap-ready",
+                rnet = finalProdRnet, checkpoint = finalProdCkpt,
+                weightsSha256 = OmegaResearchRun.HashFile(finalProdRnet),
+                checkpointSha256 = OmegaResearchRun.HashFile(finalProdCkpt),
+                astBankSha256 = OmegaResearchRun.HashFile(astBankPath),
+                trainingRosterSha256 = OmegaResearchRun.HashFile(Path.Combine(workDir, "rosters.json")),
+                reportSha256 = OmegaResearchRun.HashFile(fastReportPath),
+            });
+            ProgressDocLogger.Log(repoRoot, $"[OMEGA_FAST_BOOTSTRAP=1] 已跳过 1120+ 局重型消融评估，冷启动权重就绪：{finalProdCkpt} ({totalSw.Elapsed.TotalSeconds:F1}s)");
+            return fastReport;
+        }
+
+        // 消融 2: 完整 ReshadowZero (V5 多步双向 PUCT 树搜索 N=32, 覆盖完整己方回合 + 敌方反打) vs 旧贪心 AI
         var zeroVsLegacy = EvaluatePairedDuel(
-            "ReshadowZero (Belief + Gumbel N=16 + R-NaD)",
+            "ReshadowZero V5 (HistoryTree N=32, 1-Turn)",
             "Legacy Greedy Pilot",
             workerPools, heldOutDecks, pairCount: evaluationBlocks, baseSeed: 365000,
-            makeChallenger: (rt, d) => new GumbelSearchPilot(rt, encoder, finalInferencer, d.Deck,
-                simulationBudget: 16, enableExactLethalVerifier: true),
+            makeChallenger: (_, _) => new OmegaHistoryPilot(encoder, finalInferencer,
+                simulationBudget: 32, leafBatchSize: 8, maxSearchDepth: 16, maxSearchTurns: 1, enableEnemyResponse: true,
+                useAutoregressiveChoice: false),
             makeDefender: (_, d) => new LegacyPilotAdapter(new Pilot(d.Ai, 77)),
             evidenceDirectory: Path.Combine(workDir, "duels", "zeroVsLegacy"),
             evidenceFiles: [astBankPath, finalProdCkpt, finalProdRnet, Path.Combine(repoRoot, "tools", "reshadow_omega", "omega_core.py")]);
-        ProgressDocLogger.Log(repoRoot, $"[Ablation 2] ReshadowZero (Gumbel N=16) vs Legacy Greedy: {zeroVsLegacy.Interval.Mean:P1} [{zeroVsLegacy.Interval.Low95:P1}, {zeroVsLegacy.Interval.High95:P1}]");
+        ProgressDocLogger.Log(repoRoot, $"[Ablation 2] ReshadowZero V5 (HistoryTree N=32) vs Legacy Greedy: {zeroVsLegacy.Interval.Mean:P1} [{zeroVsLegacy.Interval.Low95:P1}, {zeroVsLegacy.Interval.High95:P1}]");
 
-        // 消融 3: 完整 ReshadowZero (Gumbel N=16) vs 纯裸网络 (0 搜索) — 验证 Gumbel 搜索严格策略提升
+        // 消融 3: 完整 ReshadowZero V5 (HistoryTree N=32) vs 纯裸网络 (0 搜索)
         var zeroVsPureNet = EvaluatePairedDuel(
-            "ReshadowZero (Belief + Gumbel N=16 + R-NaD)",
+            "ReshadowZero V5 (HistoryTree N=32, 1-Turn)",
             "Pure ReshadowNet (0-Search)",
             workerPools, heldOutDecks, pairCount: evaluationBlocks, baseSeed: 395000,
-            makeChallenger: (rt, d) => new GumbelSearchPilot(rt, encoder, finalInferencer, d.Deck,
-                simulationBudget: 16, enableExactLethalVerifier: true),
+            makeChallenger: (_, _) => new OmegaHistoryPilot(encoder, finalInferencer,
+                simulationBudget: 32, leafBatchSize: 8, maxSearchDepth: 16, maxSearchTurns: 1, enableEnemyResponse: true,
+                useAutoregressiveChoice: false),
             makeDefender: (rt, d) => new GumbelSearchPilot(rt, encoder, finalInferencer, d.Deck,
                 simulationBudget: 0, enableExactLethalVerifier: false),
             evidenceDirectory: Path.Combine(workDir, "duels", "zeroVsPureNet"),
             evidenceFiles: [astBankPath, finalProdCkpt, finalProdRnet, Path.Combine(repoRoot, "tools", "reshadow_omega", "omega_core.py")]);
-        ProgressDocLogger.Log(repoRoot, $"[Ablation 3] ReshadowZero (Gumbel N=16) vs Pure ReshadowNet (0-Search): {zeroVsPureNet.Interval.Mean:P1} [{zeroVsPureNet.Interval.Low95:P1}, {zeroVsPureNet.Interval.High95:P1}]");
+        ProgressDocLogger.Log(repoRoot, $"[Ablation 3] ReshadowZero V5 (HistoryTree N=32) vs Pure ReshadowNet (0-Search): {zeroVsPureNet.Interval.Mean:P1} [{zeroVsPureNet.Interval.Low95:P1}, {zeroVsPureNet.Interval.High95:P1}]");
 
-        // Gate 5A: 完整 ReshadowZero (Gumbel N=16) vs 多步符号集束教师 (w=5, d=4) (> 58.0%)
+        // Gate 5A: 完整 ReshadowZero V5 (HistoryTree N=32) vs 多步符号集束教师 (w=5, d=4) (> 58.0%)
         var zeroVsTeacher = EvaluatePairedDuel(
-            "ReshadowZero (Belief + Gumbel N=16 + R-NaD)",
+            "ReshadowZero V5 (HistoryTree N=32, 1-Turn)",
             "Gen-0 Symbolic Beam Teacher (w=5,d=4)",
             workerPools, heldOutDecks, pairCount: evaluationBlocks, baseSeed: 710000,
-            makeChallenger: (rt, d) => new GumbelSearchPilot(rt, encoder, finalInferencer, d.Deck,
-                simulationBudget: 16, enableExactLethalVerifier: true),
+            makeChallenger: (_, _) => new OmegaHistoryPilot(encoder, finalInferencer,
+                simulationBudget: 32, leafBatchSize: 8, maxSearchDepth: 16, maxSearchTurns: 1, enableEnemyResponse: true,
+                useAutoregressiveChoice: false),
             makeDefender: (rt, d) => new BootstrapBeamTeacher(rt, d.Deck, sharedProfiles,
                 beamWidth: 5, maxDepth: 4, bridgeTopK: 0, determinizations: 1),
             evidenceDirectory: Path.Combine(workDir, "duels", "zeroVsTeacher"),
             evidenceFiles: [astBankPath, finalProdCkpt, finalProdRnet, Path.Combine(repoRoot, "tools", "reshadow_omega", "omega_core.py")]);
-        ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gate-5A] ReshadowZero vs Gen-0 Beam Teacher(w=5,d=4) 胜率：{zeroVsTeacher.Interval.Mean:P1} [{zeroVsTeacher.Interval.Low95:P1}, {zeroVsTeacher.Interval.High95:P1}]");
+        ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gate-5A] ReshadowZero V5 vs Gen-0 Beam Teacher(w=5,d=4) 胜率：{zeroVsTeacher.Interval.Mean:P1} [{zeroVsTeacher.Interval.Low95:P1}, {zeroVsTeacher.Interval.High95:P1}]");
         RecordGate(repoRoot, OmegaEvaluationProtocol.DuelGate(OmegaEvaluationProtocol.Teacher, zeroVsTeacher));
 
-        // Gate 5B: 12 道标准战术残局 100% 通过（GumbelSearchPilot 内部零 BootstrapBeamTeacher 引用！）
+        // Gate 5B: 战术残局 100% 通过
         var puzzleRes = TacticalBenchmarkSuite.EvaluateAll(masterPool,
-            (rt, d) => new GumbelSearchPilot(rt, encoder, finalInferencer, d,
-                simulationBudget: 16, enableExactLethalVerifier: true), verbose: verbose);
+            (_, _) => new OmegaHistoryPilot(encoder, finalInferencer,
+                simulationBudget: 32, leafBatchSize: 8, maxSearchDepth: 16, maxSearchTurns: 1, enableEnemyResponse: true,
+                useAutoregressiveChoice: false), verbose: verbose);
         int puzzlesPassed = puzzleRes.Count(p => p.Passed);
         string failedP = puzzlesPassed < puzzleRes.Count
             ? " 未过: " + string.Join(", ", puzzleRes.Where(x => !x.Passed).Select(x => $"{x.Id}({x.Detail})"))
             : "";
-        ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gate-5B] 12 题标准战术残局通过率：{puzzlesPassed}/{puzzleRes.Count}{failedP}");
+        ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gate-5B] 6 题终局战术残局通过率：{puzzlesPassed}/{puzzleRes.Count}{failedP}");
         RecordGate(repoRoot, OmegaEvaluationProtocol.TacticsGate(TacticalBenchmarkSuite.Review(puzzleRes, OmegaResearchRun.HashFile(astBankPath))));
 
         // Gate 5C measures dependence on ID residuals for previously seen cards.
@@ -1281,11 +1353,13 @@ internal static class OmegaTrainingPipeline
         var writeLock = new object();
         var shards = CaptureShards(outPath, encoder, decks, "bc", games, baseSeed, zeroShotExcludedIds, previous: previousOutput);
 
-        Parallel.For(0, workerPools.Length, w =>
+        int nextGame = -1;
+        int cpuWorkers = Math.Clamp(Environment.ProcessorCount, 1, workerPools.Length);
+        Parallel.For(0, cpuWorkers, w =>
         {
             var rt = workerPools[w];
             var vw = views[w];
-            for (int g = w; g < games; g += workerPools.Length)
+            for (int g; (g = Interlocked.Increment(ref nextGame)) < games;)
             {
                 int seed = Seeds.Combine(baseSeed, g);
                 int recovered = shards.Restore(g, seed);
@@ -1301,12 +1375,12 @@ internal static class OmegaTrainingPipeline
                 var d0 = decks[g % decks.Count];
                 var d1 = decks[(g * 5 + 3) % decks.Count];
 
-                // 多步集束教师内战 + 多步集束教师对阵旧贪心 AI（升级至 w=4,d=3 消除浅层短视偏差）
-                bool vsLegacy = (g % 3 != 0);
-                ITacticalAgent t0 = new BootstrapBeamTeacher(rt, d0.Deck, sharedProfiles, beamWidth: 4, maxDepth: 3, bridgeTopK: 0, determinizations: 1);
+                // 262.md P1-3：Stage 4-BC 提升强教师内战比例至 60%（保留 40% 对阵旧贪心覆盖斩杀/优势局）
+                bool vsLegacy = (g % 5 < 2);
+                ITacticalAgent t0 = new BootstrapBeamTeacher(rt, d0.Deck, sharedProfiles, beamWidth: 5, maxDepth: 4, bridgeTopK: 0, determinizations: 1);
                 ITacticalAgent t1 = vsLegacy
                     ? new LegacyPilotAdapter(new Pilot(d1.Ai, Seeds.Combine(seed, 77)))
-                    : new BootstrapBeamTeacher(rt, d1.Deck, sharedProfiles, beamWidth: 4, maxDepth: 3, bridgeTopK: 0, determinizations: 1);
+                    : new BootstrapBeamTeacher(rt, d1.Deck, sharedProfiles, beamWidth: 5, maxDepth: 4, bridgeTopK: 0, determinizations: 1);
 
                 var (steps, winner) = PlayAndRecordMatch(
                     rt, vw, encoder, d0, d1, t0, t1, seed, g & 1,
@@ -1349,11 +1423,12 @@ internal static class OmegaTrainingPipeline
         var writeLock = new object();
         var shards = CaptureShards(outPath, encoder, decks, "dagger", games, baseSeed, zeroShotExcludedIds, [studentNet.WeightFingerprint]);
 
+        int nextGame = -1;
         Parallel.ForEachAsync(Enumerable.Range(0, workerPools.Length), new ParallelOptions { MaxDegreeOfParallelism = workerPools.Length }, async (w, token) =>
         {
             var rt = workerPools[w];
             var vw = views[w];
-            for (int g = w; g < games; g += workerPools.Length)
+            for (int g; (g = Interlocked.Increment(ref nextGame)) < games;)
             {
                 int seed = Seeds.Combine(baseSeed, g);
                 var d0 = decks[(g * 3 + 1) % decks.Count];
@@ -1367,10 +1442,11 @@ internal static class OmegaTrainingPipeline
                 var d1 = decks[(g * 7 + 4) % decks.Count];
                 var steps = new List<TrajectoryStepRecord>(44);
 
-                var daggerAgent = new DaggerInteractiveAgent(rt, encoder, studentNet, d0.Deck, sharedProfiles, steps, studentActionProb: 0.65, maskedZeroShotCardIds: zsMask);
-                ITacticalAgent foeAgent = (g % 4 < 3)
+                var daggerAgent = new DaggerInteractiveAgent(rt, encoder, studentNet, d0.Deck, sharedProfiles, steps, studentActionProb: 0.65,
+                    expertBeamWidth: 5, expertMaxDepth: 4, maskedZeroShotCardIds: zsMask);
+                ITacticalAgent foeAgent = (g % 2 == 0)
                     ? new LegacyPilotAdapter(new Pilot(d1.Ai, Seeds.Combine(seed, 91)))
-                    : new BootstrapBeamTeacher(rt, d1.Deck, sharedProfiles, beamWidth: 3, maxDepth: 2, bridgeTopK: 0, determinizations: 1);
+                    : new BootstrapBeamTeacher(rt, d1.Deck, sharedProfiles, beamWidth: 5, maxDepth: 4, bridgeTopK: 0, determinizations: 1);
 
                 var (_, winner) = await PlayAndRecordMatchAsync(
                     rt, vw, encoder, d0, d1, daggerAgent, foeAgent, seed, g & 1,
@@ -1424,8 +1500,8 @@ internal static class OmegaTrainingPipeline
         Dictionary<int, CardSemanticProfile> sharedProfiles,
         List<TrajectoryStepRecord> sink,
         double studentActionProb,
-        int expertBeamWidth = 4,
-        int expertMaxDepth = 3,
+        int expertBeamWidth = 5,
+        int expertMaxDepth = 4,
         HashSet<int> maskedZeroShotCardIds = null) : IAsyncTacticalAgent
     {
         // 学生网络在 DAgger 里既要作答也要落盘样本：零样本留出卡掩码必须与实战/自对弈训练路径
@@ -1483,7 +1559,6 @@ internal static class OmegaTrainingPipeline
             }
             int me = runner.ActivePlayer;
             int expIdx = Math.Clamp(_expert.ChooseActionIndex(runner, legalActions, stepSeed, handTracker), 0, legalActions.Count - 1);
-            int stuIdx = Math.Clamp(await _student.ChooseActionIndexAsync(runner, legalActions, stepSeed, handTracker).ConfigureAwait(false), 0, legalActions.Count - 1);
 
             var obs = encoder.EncodeFullMainPhase(runner, legalActions, me, handTracker, maskedZeroShotCardIds);
             // 231.md 维度4 修复：若专家动作越出单页 64 槽，跳过落盘而非 clamp 污染第 63 号动作
@@ -1501,6 +1576,9 @@ internal static class OmegaTrainingPipeline
 
             var rng = new Random(stepSeed);
             bool takeStudent = rng.NextDouble() < studentActionProb;
+            int stuIdx = takeStudent
+                ? Math.Clamp(await _student.ChooseActionIndexAsync(runner, legalActions, stepSeed, handTracker).ConfigureAwait(false), 0, legalActions.Count - 1)
+                : expIdx;
             // 只有**真正改道**（学生选中了与专家不同的动作）时，专家先前为该动作排好的抉择答案才作废。
             // 若 stuIdx == expIdx，实际执行的就是专家那个动作，它的抉择答案依然对得上，清掉反而丢信息。
             if (takeStudent && stuIdx != expIdx) _expert.ClearPlannedChoices();
@@ -1585,10 +1663,11 @@ internal static class OmegaTrainingPipeline
         var shards = CaptureShards(outPath, encoder, trainDecks, "tactical-drills", count, 66000, zeroShotExcludedIds,
             excludedCores: excludedCores);
         int total = 0;
+        int nextDrill = -1;
         Parallel.For(0, pools.Length, worker =>
         {
             int rows = CollectGenericTacticalDrillsWorker(pools[worker], pools[worker].ToCardPoolView(), encoder,
-                sharedProfiles, trainDecks, count, zeroShotExcludedIds, worker, pools.Length, shards, excludedCores);
+                sharedProfiles, trainDecks, count, zeroShotExcludedIds, () => Interlocked.Increment(ref nextDrill), shards, excludedCores);
             System.Threading.Interlocked.Add(ref total, rows);
         });
         shards.Assemble(count, 66000);
@@ -1602,7 +1681,7 @@ internal static class OmegaTrainingPipeline
         Dictionary<int, CardSemanticProfile> sharedProfiles,
         IReadOnlyList<Candidate> trainDecks,
         int count,
-        IReadOnlySet<int> zeroShotExcludedIds, int firstIndex, int stride, OmegaTrajectoryShards shards, int[][] excludedCores)
+        IReadOnlySet<int> zeroShotExcludedIds, Func<int> nextIndex, OmegaTrajectoryShards shards, int[][] excludedCores)
     {
         var zsMask = zeroShotExcludedIds != null ? new HashSet<int>(zeroShotExcludedIds) : null;
         var allConstructible = pool.AllCards.Values
@@ -1621,7 +1700,8 @@ internal static class OmegaTrainingPipeline
 
         int recorded = 0;
 
-        for (int i = firstIndex; i < count; i += stride)
+        int i;
+        while ((i = nextIndex()) < count)
         {
             int recovered = shards.Restore(i, Seeds.Combine(66000, i));
             if (recovered > 0) { recorded += recovered; continue; }
@@ -1656,6 +1736,8 @@ internal static class OmegaTrainingPipeline
 
             ConstructedDeck scenarioOwnDeck = null, scenarioFoeDeck = foeCand.Deck;
             bool PopulateLegalDeck(int pid, ConstructedDeck baseDeck, params int[] priorityIds)
+                => PopulateLegalDeckCore(pid, baseDeck, allowCemeteryOverflow: true, priorityIds);
+            bool PopulateLegalDeckCore(int pid, ConstructedDeck baseDeck, bool allowCemeteryOverflow, params int[] priorityIds)
             {
                 state.Players[pid].Deck.Clear();
                 // 同名 3 张上限是**整副牌组**的约束：演练会在调用本方法之前先往手牌塞入核心卡，
@@ -1695,7 +1777,7 @@ internal static class OmegaTrainingPipeline
                 state.Players[pid].Cemetery.Clear();
                 foreach (var (cid, cnt) in complete.Deck.Cards)
                     for (int k = inHand.GetValueOrDefault(cid); k < cnt; k++)
-                        state.CreateEntity(cid, state.Players[pid].Deck.Count < 30 ? ZoneRef.Deck : ZoneRef.Cemetery, pid);
+                        state.CreateEntity(cid, (!allowCemeteryOverflow || state.Players[pid].Deck.Count < 30) ? ZoneRef.Deck : ZoneRef.Cemetery, pid);
                 if (!DeckRuleResolver.ResolveAndValidate(complete.Deck, view).IsValid)
                     throw new InvalidDataException("Tactical template generated an illegal original roster.");
                 return true;
@@ -1725,7 +1807,7 @@ internal static class OmegaTrainingPipeline
                 state.CreateEntity(boss.CardId, ZoneRef.Hand, 0);
                 state.CreateEntity(sp.CardId, ZoneRef.Hand, 0);
                 state.CreateEntity(rng.NextDouble() < 0.5 ? two.CardId : boss.CardId, ZoneRef.Hand, 0);
-                if (!PopulateLegalDeck(0, runeCand.Deck, sb.CardId, boss.CardId, sp.CardId)) continue;
+                if (!PopulateLegalDeckCore(0, runeCand.Deck, allowCemeteryOverflow: false, sb.CardId, boss.CardId, sp.CardId)) continue;
 
                 var deckHint = scenarioOwnDeck;
                 SettleForFixture(runner);
@@ -1806,7 +1888,7 @@ internal static class OmegaTrainingPipeline
                 var cf = cheapFollowers[rng.Next(cheapFollowers.Length)];
                 var aEnt = state.CreateEntity(aoe.CardId, ZoneRef.Hand, 0);
                 aEnt.Counters[state.Schema.Counter("spellboost")] = 5;
-                aEnt.Counters[state.Schema.Counter("X")] = 5;
+                aEnt.Counters[state.Schema.Counter("x")] = 5;
                 state.CreateEntity(cf.CardId, ZoneRef.Hand, 0);
                 if (!PopulateLegalDeck(0, baseCand.Deck, aoe.CardId, cf.CardId)) continue;
                 int foeFid = PickFoeFollowerId();
@@ -1965,17 +2047,22 @@ internal static class OmegaTrainingPipeline
             int chosen = Math.Clamp(teacher.ChooseActionIndex(runner, acts, Seeds.Combine(88000, seedIdx)), 0, acts.Count - 1);
             // 先同步公开事件与槽位，再编码：编码器会消费 tracker 的 SnapshotHandViews。
             tracker?.Sync(runner.State, midAbilityPending: false);
-            var obs = encoder.EncodeMainPhase(runner, acts, 0, tracker, zeroShotMask);
+            var obs = encoder.EncodeFullMainPhase(runner, acts, 0, tracker, zeroShotMask);
+            bool policyValid = chosen >= 0 && chosen < obs.ActionCount;
             var tPol = new float[obs.ActionCount];
-            for (int k = 0; k < obs.ActionCount; k++)
-                tPol[k] = k == chosen ? 0.94f : 0.06f / Math.Max(1, obs.ActionCount - 1);
+            if (policyValid)
+            {
+                for (int k = 0; k < obs.ActionCount; k++)
+                    tPol[k] = k == chosen ? 0.94f : 0.06f / Math.Max(1, obs.ActionCount - 1);
+            }
             var (bag, slots) = TrajectorySerializer.CaptureGroundTruthForBelief(runner.State, 0, encoder, obs);
             float curOwn = runner.State.Players[0].Leader.Life / 20f;
             float curFoe = runner.State.Players[1].Leader.Life / 20f;
             int curTurn = runner.State.TurnNumber;
             runner.Execute(acts[chosen]);
             var (trueWin, finalTurn, nextOwn, nextFoe) = RolloutTrueOutcome(pool, runner, dHint, foeDeck, sharedProfiles, Seeds.Combine(95000, seedIdx));
-            var rec = new TrajectoryStepRecord(0, curTurn, curOwn, curFoe, 0, obs, tPol, bag, slots, Source: LabelSource.TacticalDrill);
+            var rec = new TrajectoryStepRecord(0, curTurn, curOwn, curFoe, 0, obs, tPol, bag, slots,
+                PolicyTargetValid: policyValid, Source: LabelSource.TacticalDrill);
             TrajectorySerializer.AppendMatchSteps(bw, [rec], winner: trueWin, encoder.NumCards, overrideMaxTurn: Math.Max(curTurn + 1, finalTurn), nextTurnLives: (nextOwn, nextFoe), allowTruncated: true);
             recorded++;
         }
@@ -2003,16 +2090,20 @@ internal static class OmegaTrainingPipeline
         int totalSteps = 0, completedGames = 0, failedGames = 0;
         int maxAllowedFailures = Math.Max(2, games / 50);
         var writeLock = new object();
+        int stage5Sims = Setting("OMEGA_STAGE5_SIMS", 24, 4, 64);
+        int lethalNodes = Setting("OMEGA_STAGE5_LETHAL_NODES", 128, 1, 950);
         var shards = CaptureShards(outPath, encoder, decks, "gumbel-selfplay", games, baseSeed, zeroShotExcludedIds,
             [currentModel.WeightFingerprint, historicalAnchorModel.WeightFingerprint], excludedCores: excludedCores,
-            semantics: new { episodeOffset });
+            semantics: new { episodeOffset, stage5Sims, lethalNodes });
 
+        int nextSelfPlayGame = -1;
         Parallel.ForEachAsync(Enumerable.Range(0, workerPools.Length), new ParallelOptions { MaxDegreeOfParallelism = workerPools.Length }, async (w, workerCancellation) =>
         {
             var rt = workerPools[w];
             var vw = views[w];
             var gensByClan = mutGenerators[w];
-            for (int g = w; g < games; g += workerPools.Length)
+            int g;
+            while ((g = Interlocked.Increment(ref nextSelfPlayGame)) < games)
             {
                 int episode = checked(episodeOffset + g);
                 int seed = Seeds.Combine(baseSeed, episode);
@@ -2044,21 +2135,23 @@ internal static class OmegaTrainingPipeline
                 // 必须把零样本留出卡掩码一起传下去：构筑牌表虽已剔除这 10 张卡，但对局中通过卡池随机生成 / 发现
                 // （EnumerateDiscoverPool）仍可能刷出它们；不掩码就会按「已见卡正下标」编码，并污染 loss_bel_slot。
                 var zsMask = zeroShotExcludedIds != null ? new HashSet<int>(zeroShotExcludedIds) : null;
-                int stage5Sims = Setting("OMEGA_STAGE5_SIMS", 10, 4, 64);
                 int anchorSims = Math.Max(4, stage5Sims * 3 / 5);
                 ITacticalAgent a0 = new GumbelSearchPilot(rt, encoder, currentModel, d0.Deck,
                     simulationBudget: stage5Sims, maxSampledActions: 6, addGumbelNoise: true,
-                    enableExactLethalVerifier: true, maskedZeroShotCardIds: zsMask, trajectorySink: steps);
+                    enableExactLethalVerifier: true, maskedZeroShotCardIds: zsMask, trajectorySink: steps,
+                    exactLethalNodeLimit: lethalNodes);
 
                 int mode = episode % 20;
                 ITacticalAgent a1 = mode < 11
                     ? new GumbelSearchPilot(rt, encoder, currentModel, d1.Deck,
                         simulationBudget: stage5Sims, maxSampledActions: 6, addGumbelNoise: true,
-                        enableExactLethalVerifier: true, maskedZeroShotCardIds: zsMask, trajectorySink: steps)
+                        enableExactLethalVerifier: true, maskedZeroShotCardIds: zsMask, trajectorySink: steps,
+                        exactLethalNodeLimit: lethalNodes)
                     : mode < 16
                         ? new GumbelSearchPilot(rt, encoder, historicalAnchorModel, d1.Deck,
                             simulationBudget: anchorSims, maxSampledActions: 6, addGumbelNoise: false,
-                            enableExactLethalVerifier: true, maskedZeroShotCardIds: zsMask)
+                            enableExactLethalVerifier: true, maskedZeroShotCardIds: zsMask,
+                            exactLethalNodeLimit: lethalNodes)
                         : new BootstrapBeamTeacher(rt, d1.Deck, sharedProfiles, beamWidth: 5, maxDepth: 4, bridgeTopK: 1, determinizations: 1);
 
                 var (_, winner) = Environment.GetEnvironmentVariable("OMEGA_SYNCHRONOUS_MATCHES") == "1"
@@ -2177,8 +2270,9 @@ internal static class OmegaTrainingPipeline
         Action<MatchRunner, IReadOnlyList<PlayerAction>, int, PublicHandTracker> onDecision = null,
         Action<MatchRunner, IReadOnlyList<PlayerAction>, int, int, PublicHandTracker> onDecisionResult = null,
         OmegaReplayTrace replayTrace = null,
-        bool wideActionCatalog = true)
-        => PlayAndRecordMatchAsync(rt, vw, encoder, d0, d1, a0, a1, seed, firstPlayer, recordFromTeacherP0, recordFromTeacherP1, externalSink, maxDecisions, maskedZeroShotCardIds, onDecision, onDecisionResult, replayTrace: replayTrace, wideActionCatalog: wideActionCatalog).GetAwaiter().GetResult();
+        bool wideActionCatalog = true,
+        Action<OmegaMatchBehavior> onBehavior = null)
+        => PlayAndRecordMatchAsync(rt, vw, encoder, d0, d1, a0, a1, seed, firstPlayer, recordFromTeacherP0, recordFromTeacherP1, externalSink, maxDecisions, maskedZeroShotCardIds, onDecision, onDecisionResult, replayTrace: replayTrace, wideActionCatalog: wideActionCatalog, onBehavior: onBehavior).GetAwaiter().GetResult();
 
     internal static async Task<(List<TrajectoryStepRecord> Steps, int Winner)> PlayAndRecordMatchAsync(
         CardPoolRuntime rt, CardPool vw, OmegaEncoder encoder,
@@ -2193,7 +2287,8 @@ internal static class OmegaTrainingPipeline
         Action<MatchRunner, IReadOnlyList<PlayerAction>, int, int, PublicHandTracker> onDecisionResult = null,
         CancellationToken cancellation = default,
         OmegaReplayTrace replayTrace = null,
-        bool wideActionCatalog = true)
+        bool wideActionCatalog = true,
+        Action<OmegaMatchBehavior> onBehavior = null)
     {
         bool anyTeacherRecord = recordFromTeacherP0 || recordFromTeacherP1;
         using var matchTiming = OmegaTiming.Begin("match");
@@ -2245,11 +2340,21 @@ internal static class OmegaTrainingPipeline
         trackers[1].RecordPostMulliganHand(state);
 
         var turnBoundaries = steps == null ? null : new List<(int Turn, int Active, float Life0, float Life1)>();
+        int lastTurnTrack = -1, lastActiveTrack = -1;
+        int lastTurnStartLife0 = state.Players[0].Leader.Life, lastTurnStartLife1 = state.Players[1].Leader.Life;
         int dec = 0;
         while (runner.Phase != MatchPhase.Finished && dec++ < maxDecisions)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (turnBoundaries != null && (turnBoundaries.Count == 0 || turnBoundaries[^1].Turn != state.TurnNumber))
+            if (lastTurnTrack != state.TurnNumber || lastActiveTrack != runner.ActivePlayer)
+            {
+                lastTurnTrack = state.TurnNumber;
+                lastActiveTrack = runner.ActivePlayer;
+                lastTurnStartLife0 = state.Players[0].Leader.Life;
+                lastTurnStartLife1 = state.Players[1].Leader.Life;
+            }
+            if (turnBoundaries != null && (turnBoundaries.Count == 0
+                || turnBoundaries[^1].Turn != state.TurnNumber || turnBoundaries[^1].Active != runner.ActivePlayer))
                 turnBoundaries.Add((state.TurnNumber, runner.ActivePlayer,
                     state.Players[0].Leader.Life / 20f, state.Players[1].Leader.Life / 20f));
             if (runner.Vm.Status == VmStatus.Faulted) return (null, -1);
@@ -2363,6 +2468,23 @@ internal static class OmegaTrainingPipeline
         if (runner.Phase != MatchPhase.Finished)
             return (null, -1);
         int winner = runner.Winner();
+        if (onBehavior != null)
+        {
+            int turns = Math.Max(1, state.TurnNumber);
+            if (winner is 0 or 1)
+            {
+                int loser = 1 - winner;
+                int startLife = loser == 0 ? lastTurnStartLife0 : lastTurnStartLife1;
+                int endLife = Math.Max(0, state.Players[loser].Leader.Life);
+                bool specialWin = endLife > 0;
+                int lethalDmg = specialWin ? 20 : Math.Max(0, startLife - endLife);
+                onBehavior(new OmegaMatchBehavior(turns, lethalDmg, specialWin));
+            }
+            else
+            {
+                onBehavior(new OmegaMatchBehavior(turns, 0, false));
+            }
+        }
         if (steps != null)
         {
             float life0 = Math.Max(0, state.Players[0].Leader.Life) / 20f;
@@ -2375,7 +2497,7 @@ internal static class OmegaTrainingPipeline
                 var (ours, theirs) = row.Player == 0 ? lives : (lives.Item2, lives.Item1);
                 steps[i] = row with { PublicTransition =
                 [
-                    winner == row.Player && row.TurnNumber >= state.TurnNumber && row.PhaseFlag != 1 ? 1f : 0f,
+                    winner == row.Player && row.Player == state.ActivePlayer && row.TurnNumber == state.TurnNumber && row.PhaseFlag != 1 ? 1f : 0f,
                     Math.Clamp((ours - row.OwnLifeNorm) * 2f, -1.5f, 1.5f),
                     Math.Clamp((row.FoeLifeNorm - theirs) * 2f, -1.5f, 1.5f),
                     Math.Clamp((state.TurnNumber - row.TurnNumber) / 10f, 0f, 1.5f)
@@ -2426,12 +2548,14 @@ internal static class OmegaTrainingPipeline
         var progressWatch = Stopwatch.StartNew();
         string repoRootForLog = Directory.GetParent(Stage1SelfTest.FindGameRoot())?.FullName;
 
+        int nextDuelBlock = -1;
         Parallel.ForEachAsync(Enumerable.Range(0, workerPools.Length),
             new ParallelOptions { MaxDegreeOfParallelism = workerPools.Length }, async (w, cancellation) =>
         {
             var rt = workerPools[w];
             var vw = views[w];
-            for (int i = w; i < pairCount; i += workerPools.Length)
+            int i;
+            while ((i = Interlocked.Increment(ref nextDuelBlock)) < pairCount)
             {
                 var fixture = schedule[i];
                 var restored = journal?.Restore(fixture);

@@ -27,9 +27,11 @@ class HeldoutGradientContracts(unittest.TestCase):
     def test_absent_card_has_zero_semantic_and_belief_gradient_only_when_isolated(self):
         for heldout, isolated in ((None, False), (torch.tensor([False, True, False]), True)):
             model, ast, full, args = fixture()
-            output = model(*args, training_mode=True, zero_shot_mask=heldout, precomputed_tables=(ast, full))
+            output = model(*args, training_mode=True, apply_id_dropout=False, zero_shot_mask=heldout, precomputed_tables=(ast, full))
+            bel_cands = model.belief_candidates(args[5], args[4], zero_shot_mask=heldout)
             loss = (F.cross_entropy(output[0], torch.tensor([0])) + F.cross_entropy(output[1], torch.tensor([2]))
-                    + F.cross_entropy(output[5][:, 3], torch.tensor([0])))
+                    + F.cross_entropy(output[5][:, 3], torch.tensor([0]))
+                    + model.belief_deck_loss(output[3], torch.zeros_like(args[4]), args[4], bel_cands))
             loss.backward()
             for gradient in (ast.grad[1], full.grad[1], model.bel_deck.weight.grad[1]):
                 if isolated:
@@ -47,7 +49,9 @@ class HeldoutGradientContracts(unittest.TestCase):
         altered_ast[1].fill_(100)
         altered_full[1].fill_(-100)
         for training in (False, True):
+            torch.manual_seed(777)
             original = model(*args, training_mode=training, zero_shot_mask=heldout, precomputed_tables=(ast, full))
+            torch.manual_seed(777)
             altered = model(*args, training_mode=training, zero_shot_mask=heldout,
                             precomputed_tables=(altered_ast, altered_full))
             for index in (0, 1, 2, 4, 5):

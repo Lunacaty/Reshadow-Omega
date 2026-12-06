@@ -145,6 +145,13 @@ class TestAudit229Regressions(unittest.TestCase):
             stats = ppo_train_epoch(model, ema, opt, ds2["tensors"], adv, ret, device, batch_size=4)
             self.assertTrue(np.isfinite(stats["loss"]))
 
+            duplicate = _make_v5_record(8, decision_id=99, page_index=0, page_count=1,
+                                        action_count=1, chosen_local=-1, is_online=0)
+            write_otraj005_records(path, 8, np.concatenate([both, duplicate]), fingerprint="FP_P65",
+                                   sampling_temperature=temp, run_id=11)
+            with self.assertRaisesRegex(ValueError, "incomplete or inconsistent pages for decision 99"):
+                load_otraj004_dataset([path], 8, expected_fingerprint="FP_P65")
+
     def test_p1_2_zero_shot_exposure_audit_and_zero_grad(self):
         ast = _tiny_ast_bank(8)
         device = torch.device("cpu")
@@ -264,7 +271,7 @@ class TestAudit229Regressions(unittest.TestCase):
             f_a = os.path.join(td, "shard_a.otraj")
             f_b = os.path.join(td, "shard_renamed.otraj")
             with open(f_a, "wb") as f:
-                f.write(b"OTRAJ003")
+                f.write(b"OTRAJ008")
                 for ep in range(40):
                     row = np.zeros(2, dtype=dt)
                     row["phase_flag"] = 4
@@ -362,7 +369,7 @@ class TestAudit229Regressions(unittest.TestCase):
             dt = build_traj_dtype(4)
             f_one = os.path.join(td, "one_val.otraj")
             with open(f_one, "wb") as f:
-                f.write(b"OTRAJ003")
+                f.write(b"OTRAJ008")
                 for ep in range(2):
                     row = np.zeros(1, dtype=dt)
                     row["phase_flag"] = 4

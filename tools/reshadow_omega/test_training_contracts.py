@@ -1,14 +1,16 @@
 """Focused regressions for trajectory compatibility and partial supervision."""
+import os
 import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
 from train_omega import build_traj_dtype, load_trajectory_splits, terminal_head_losses, policy_target_loss
-from training_columns import DecisionPages, split_episode_frames
+from training_columns import DecisionPages, OnlineColumnarView, split_episode_frames
 from training_state import atomic_save, capture_rng, load_training_state, restore_rng
 
 
@@ -56,7 +58,8 @@ class TrainingContracts(unittest.TestCase):
 
     def write_episodes(self, directory, version, flags):
         path = Path(directory) / "fixture.otraj"
-        rows = np.zeros(1, dtype=build_traj_dtype(4))
+        from training_columns import episode_wire_dtype
+        rows = np.zeros(1, dtype=episode_wire_dtype(build_traj_dtype(4), version))
         rows["phase_flag"] = flags
         rows["wdl"] = 2
         with path.open("wb") as output:
@@ -70,7 +73,7 @@ class TrainingContracts(unittest.TestCase):
     def test_reserialized_episode_cannot_cross_partitions(self):
         with tempfile.TemporaryDirectory() as directory:
             dtype = build_traj_dtype(4)
-            first = self.write_episodes(directory, b"OTRAJ003", 4)
+            first = self.write_episodes(directory, b"OTRAJ008", 4)
             second = Path(directory) / "renumbered.otraj"
             copied = bytearray(first.read_bytes())
             struct.pack_into("<q", copied, 8, 999)
@@ -92,8 +95,8 @@ class TrainingContracts(unittest.TestCase):
             rows["target_pol"][1:, 0] = 1.
             rows["act_kind"][1, 0] = 9
             rows["feats"][2, 0, 0] = 1.
-            first.write_bytes(b"OTRAJ003" + struct.pack("<qi", 91, 2) + rows[:2].tobytes())
-            second.write_bytes(b"OTRAJ003" + struct.pack("<qi", 92, 1) + rows[2:].tobytes())
+            first.write_bytes(b"OTRAJ008" + struct.pack("<qi", 91, 2) + rows[:2].tobytes())
+            second.write_bytes(b"OTRAJ008" + struct.pack("<qi", 92, 1) + rows[2:].tobytes())
             a, b, _, _ = load_trajectory_splits([first, second], dtype)
             ca, cb, _, _ = load_trajectory_splits([second, first], dtype, directory / "cache")
             self.assertEqual((a.tobytes(), b.tobytes()), (ca[:].tobytes(), cb.tobytes()))
@@ -116,7 +119,7 @@ class TrainingContracts(unittest.TestCase):
             rows = np.zeros(1, dtype=dtype)
             rows["phase_flag"] = 4
             with path.open("wb") as stream:
-                stream.write(b"OTRAJ003")
+                stream.write(b"OTRAJ008")
                 for i in range(8):
                     rows["feats"][0, 0, 0] = i
                     stream.write(struct.pack("<qi", i, 1) + rows.tobytes())
@@ -142,10 +145,10 @@ class TrainingContracts(unittest.TestCase):
 
     def test_new_frames_require_explicit_validity(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = self.write_episodes(directory, b"OTRAJ003", 0)
+            path = self.write_episodes(directory, b"OTRAJ008", 0)
             with self.assertRaisesRegex(ValueError, "missing target validity"):
                 load_trajectory_splits([str(path)], build_traj_dtype(4))
-            path = self.write_episodes(directory, b"OTRAJ003", 12)
+            path = self.write_episodes(directory, b"OTRAJ008", 12)
             train, validation, _, _ = load_trajectory_splits([str(path)], build_traj_dtype(4))
             self.assertEqual(len(train) + len(validation), 2)
 
@@ -160,16 +163,34 @@ class TrainingContracts(unittest.TestCase):
             self.assertEqual(expected_train.tobytes(), train[:].tobytes())
             self.assertEqual(expected_val.tobytes(), validation.tobytes())
             self.assertEqual(expected_train[[0]].tobytes(), train[np.array([True])].tobytes())
-            train_again, _, _, _ = load_trajectory_splits([str(path)], dtype, str(Path(directory) / "columns"))
+            with patch("training_columns.file_digest", side_effect=AssertionError("Cache hit rehashed data")):
+                train_again, _, _, _ = load_trajectory_splits([str(path)], dtype, str(Path(directory) / "columns"))
             self.assertEqual(expected_train.tobytes(), train_again[:].tobytes())
             train.close()
             train_again.close()
             column = next((Path(directory) / "columns").glob("*/0/wdl.npy"))
+            original = column.stat()
             with column.open("r+b") as output:
                 output.seek(-1, 2)
                 output.write(b"\xff")
             with self.assertRaisesRegex(ValueError, "checksum mismatch"):
                 load_trajectory_splits([str(path)], dtype, str(Path(directory) / "columns"))
+            os.utime(column, ns=(original.st_atime_ns, original.st_mtime_ns))
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                load_trajectory_splits([str(path)], dtype, str(Path(directory) / "columns"), verify_cache=True)
+
+    def test_online_cache_closes_after_final_view_with_retained_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            column = Path(directory) / "rows.npy"
+            np.save(column, np.arange(6).reshape(3, 2))
+            view = OnlineColumnarView({"rows": np.load(column, mmap_mode="r")})
+            subset = view.select([0, 1])
+            row = view.fetch_rows("rows", 1)
+            view.close()
+            torch.testing.assert_close(subset["rows"], torch.tensor([[0, 1], [2, 3]]))
+            subset.close()
+            column.unlink()
+            torch.testing.assert_close(row, torch.tensor([2, 3]))
 
     def test_masked_terminal_heads_have_zero_gradient(self):
         logits = torch.zeros((2, 3), requires_grad=True)

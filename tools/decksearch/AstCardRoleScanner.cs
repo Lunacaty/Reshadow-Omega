@@ -417,6 +417,8 @@ internal static class AstCardRoleScanner
         bool hasBossRefill = bossCopies >= 1 && refillCopies >= 1;
 
         // 归一化二维行为特征描述符 [0, 1]^2，供 MAP-Elites / CMA-MAE 生态位归档使用
+        // 注意（255 号文档）：以下静态 PaceIndex / SynergyBurstIndex 仅保留供历史脚本与兼容测试使用，
+        // 正式生态位归档与代理模型行为标签已全面切换为对局实测 ObservedPace / ObservedBurst。
         double paceIdx = Math.Clamp((avgCost - 1.8) / 4.2, 0.0, 1.0);
         double nonFollowerRatio = totalCards > 0 ? 1.0 - (double)followerCopies / totalCards : 0.0;
         double burstIdx = Math.Clamp(nonFollowerRatio * 0.85

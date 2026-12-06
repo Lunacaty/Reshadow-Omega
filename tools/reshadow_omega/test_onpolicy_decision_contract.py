@@ -1,3 +1,4 @@
+import json
 import math
 from pathlib import Path
 import struct
@@ -11,7 +12,10 @@ from omega_core import ACT_FEAT_DIM, FEAT_DIM
 from test_audit_229_regressions import _make_v5_record
 from train_policy_ppo import (
     OTRAJ006_MAGIC,
+    OTRAJ009_MAGIC,
     _step_dtype_v6,
+    _step_dtype_v9,
+    file_sha256,
     audit_zero_shot_exposure,
     compute_gae_advantages,
     decision_action_support,
@@ -108,6 +112,56 @@ class OnPolicyDecisionContracts(unittest.TestCase):
                 load_otraj004_dataset([first, second], 8)
             data = load_otraj004_dataset([first, second], 8, strict_fingerprint=False)
             self.assertEqual(data["online_steps"], 2)
+            cache = Path(directory) / "cache"
+            for reused in (False, True):
+                dataset = load_otraj004_dataset([first, second], 8, strict_fingerprint=False, columnar_cache_dir=cache)
+                try:
+                    self.assertEqual(dataset["columnarCache"]["reused"], reused)
+                finally:
+                    dataset["tensors"].close()
+            with self.assertRaisesRegex(ValueError, "Mixed behavior"):
+                load_otraj004_dataset([first, second], 8, columnar_cache_dir=cache)
+            with self.assertRaisesRegex(ValueError, "contract mismatch"):
+                load_otraj004_dataset([first, second], 9, strict_fingerprint=False, columnar_cache_dir=cache)
+
+    def test_column_cache_revalidates_changed_match_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.otraj"
+            cache = Path(directory) / "cache"
+            row = _make_v5_record(8)
+            write_otraj005_records(path, 8, row, "A", run_id=1)
+            sidecar = Path(str(path) + ".matches.json")
+            evidence = {"protocol": "omega-onpolicy-match-evidence-v1",
+                        "trajectorySha256": file_sha256(path),
+                        "matches": [{"episode": int(row["episode_id"][0]), "lineage": 17}]}
+            sidecar.write_text(json.dumps(evidence), encoding="utf-8")
+            first = load_otraj004_dataset([path], 8, columnar_cache_dir=cache)
+            try:
+                self.assertEqual(first["tensors"]["lineage_id"].tolist(), [17])
+            finally:
+                first["tensors"].close()
+
+            evidence["protocol"] = "corrupted"
+            sidecar.write_text(json.dumps(evidence), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid match evidence fingerprint"):
+                load_otraj004_dataset([path], 8, columnar_cache_dir=cache)
+
+    def test_otraj009_rejects_conflicting_outcome_rewards(self):
+        v5 = _make_v5_record(8)
+        row = np.zeros(1, dtype=_step_dtype_v9(8))
+        for field in v5.dtype.names:
+            row[field] = v5[field]
+        row["true_slot_cards"] = -1
+        header = OTRAJ009_MAGIC + struct.pack("<iiii", 8, FEAT_DIM, ACT_FEAT_DIM, len(row))
+        header += b"A".ljust(64, b"\x00") + struct.pack("<fq", 1.0, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.otraj"
+            path.write_bytes(header + row.tobytes())
+            self.assertEqual(load_otraj004_dataset([path], 8)["online_steps"], 1)
+            row["terminal_reward"] = 0.0
+            path.write_bytes(header + row.tobytes())
+            with self.assertRaisesRegex(ValueError, "terminal reward disagrees with WDL"):
+                load_otraj004_dataset([path], 8)
 
     def test_turn_trace_preserves_credit_across_same_turn_actions(self):
         episode, players = torch.zeros(3, dtype=torch.long), torch.zeros(3, dtype=torch.long)

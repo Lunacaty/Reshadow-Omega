@@ -70,7 +70,11 @@ internal static class OmegaTeacherCorpus
         using var stream = File.OpenRead(path);
         Span<byte> header = stackalloc byte[12];
         stream.ReadExactly(header[..8]);
-        if (!header[..8].SequenceEqual("OTRAJ003"u8)) throw new InvalidDataException("Teacher corpus requires OTRAJ003.");
+        if (header[..8].SequenceEqual("OTRAJ003"u8))
+            width = 20 + 3 * cards + OmegaEncoder.MaxEntityTokens * (5 + 4 * OmegaEncoder.LegacyEntityFeatureDim) +
+                OmegaEncoder.MaxActions * (8 + 4 * OmegaEncoder.LegacyActionFeatureDim);
+        else if (!header[..8].SequenceEqual("OTRAJ008"u8))
+            throw new InvalidDataException("Teacher corpus requires OTRAJ003 or OTRAJ008.");
         var episodes = new HashSet<int>();
         int rows = 0;
         while (stream.Position < stream.Length)

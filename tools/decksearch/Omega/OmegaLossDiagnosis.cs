@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Threading.Tasks;
 using ShadowverseFan.KernelV3.Battle;
 using ShadowverseFan.KernelV3.Core;
 using ShadowverseFan.KernelV3.Packs;
@@ -24,11 +25,18 @@ namespace ShadowverseFan.DeckSearch.Omega;
 /// </summary>
 internal static class OmegaLossDiagnosis
 {
-    public static int Run(CardPoolRuntime pool, string rnetPath, string outJsonPath, int games = 24, int seed = 20261203, int simulations = 8)
+    private sealed record MatchDiagnosis(int? Winner, int ModelSeat, int MainDecisions, int Disagreements,
+        int WorstDropTurn, float WorstDrop, int Drawn, int Playable, int Played, Dictionary<string, int> Reasons, object Loss);
+
+    public static int Run(CardPoolRuntime pool, string rnetPath, string outJsonPath, int games = 24,
+        int seed = 20261203, int simulations = 8, int workers = 0)
     {
         if (!File.Exists(rnetPath))
             throw new FileNotFoundException($"RNET not found: {rnetPath}");
 
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(games);
+        ArgumentOutOfRangeException.ThrowIfNegative(simulations);
+        int parallelism = Math.Clamp(workers > 0 ? workers : Environment.ProcessorCount / 2, 1, 8);
         var encoder = new OmegaEncoder(pool);
         var sharedProfiles = new Dictionary<int, CardSemanticProfile>(encoder.SemanticProfiles);
         using var inferencer = new NativeSimdInferencer(rnetPath);
@@ -52,15 +60,23 @@ internal static class OmegaLossDiagnosis
         int totalV2MainDecisionsInLosses = 0, totalDisagreementsInLosses = 0;
         int heldOutDrawn = 0, heldOutPlayable = 0, heldOutPlayed = 0;
 
-        for (int g = 0; g < games; g++)
+        var completed = new MatchDiagnosis[games];
+        var setupLock = new object();
+        Parallel.For(0, games, new ParallelOptions { MaxDegreeOfParallelism = parallelism },
+            g => completed[g] = Play(g));
+
+        MatchDiagnosis Play(int g)
         {
+            int drawn = 0, playable = 0, played = 0;
             var d0 = decks[g % decks.Length];
             var d1 = decks[(g + 1) % decks.Length];
             int v2Seat = g % 2;
             int teacherSeat = 1 - v2Seat;
             int matchSeed = Seeds.Combine(seed, g * 97 + 13);
 
-            var state = pool.CreateBattleState(matchSeed, vw, loadInstalledContent: false, captureBattleLogs: false);
+            BattleState state;
+            lock (setupLock)
+                state = pool.CreateBattleState(matchSeed, vw, loadInstalledContent: false, captureBattleLogs: false);
             var runner = new MatchRunner(state);
             var prof0 = DeckRuleResolver.ResolveAndValidate(d0, vw);
             var prof1 = DeckRuleResolver.ResolveAndValidate(d1, vw);
@@ -143,9 +159,9 @@ internal static class OmegaLossDiagnosis
                 {
                     foreach (var hc in state.Players[v2Seat].Hand)
                         if (hc.Def != null && heldOutIds.Contains(hc.Def.CardId) && seenHeldOutInHand.Add(hc.EntityId))
-                            heldOutDrawn++;
+                            drawn++;
                     bool anyHeldOutPlayable = acts.Any(a => a.Kind == PlayerActionKind.PlayCard && a.Subject?.Def != null && heldOutIds.Contains(a.Subject.Def.CardId));
-                    if (anyHeldOutPlayable) heldOutPlayable++;
+                    if (anyHeldOutPlayable) playable++;
 
                     var obs = encoder.EncodeMainPhase(runner, acts, v2Seat, trackers[v2Seat]);
                     var pred = inferencer.Evaluate(obs);
@@ -155,7 +171,7 @@ internal static class OmegaLossDiagnosis
 
                     chosenIdx = Math.Clamp(v2Pilot.ChooseActionIndex(runner, acts, Seeds.Combine(matchSeed, guard * 19), trackers[v2Seat]), 0, acts.Count - 1);
                     if (acts[chosenIdx].Kind == PlayerActionKind.PlayCard && acts[chosenIdx].Subject?.Def != null && heldOutIds.Contains(acts[chosenIdx].Subject.Def.CardId))
-                        heldOutPlayed++;
+                        played++;
 
                     if (acts.Count > 1)
                     {
@@ -189,32 +205,42 @@ internal static class OmegaLossDiagnosis
                 if (!runner.Execute(acts[chosenIdx])) break;
             }
 
-            if (runner.Phase != MatchPhase.Finished) { invalid++; continue; }
-            int winner = state.Winner();
-            if (winner == v2Seat) wins++;
-            else if (winner == teacherSeat)
+            int? winner = runner.Phase == MatchPhase.Finished ? state.Winner() : null;
+            object loss = winner == teacherSeat ? new
+            {
+                game = g,
+                v2Clan = v2Deck.LeaderClan,
+                teacherClan = tDeck.LeaderClan,
+                finalTurn = state.TurnNumber,
+                worstDropTurn,
+                worstDrop = Math.Round(worstDrop, 3),
+                disagreements = gameDisagree,
+                decisions = gameMainDec,
+                reasons = gameReasons,
+            } : null;
+            return new(winner, v2Seat, gameMainDec, gameDisagree, worstDropTurn, worstDrop,
+                drawn, playable, played, gameReasons, loss);
+        }
+
+        foreach (var match in completed)
+        {
+            heldOutDrawn += match.Drawn;
+            heldOutPlayable += match.Playable;
+            heldOutPlayed += match.Played;
+            if (match.Winner == match.ModelSeat) wins++;
+            else if (match.Winner == -2) draws++;
+            else if (match.Winner == 1 - match.ModelSeat)
             {
                 losses++;
-                totalV2MainDecisionsInLosses += gameMainDec;
-                totalDisagreementsInLosses += gameDisagree;
-                foreach (var kv in gameReasons)
-                    reasonCounts[kv.Key] = reasonCounts.GetValueOrDefault(kv.Key) + kv.Value;
-                if (worstDropTurn > 0 && worstDrop >= 0.20f)
-                    collapseTurnHist[worstDropTurn] = collapseTurnHist.GetValueOrDefault(worstDropTurn) + 1;
-                lossSummaries.Add(new
-                {
-                    game = g,
-                    v2Clan = v2Deck.LeaderClan,
-                    teacherClan = tDeck.LeaderClan,
-                    finalTurn = state.TurnNumber,
-                    worstDropTurn,
-                    worstDrop = Math.Round(worstDrop, 3),
-                    disagreements = gameDisagree,
-                    decisions = gameMainDec,
-                    reasons = gameReasons,
-                });
+                totalV2MainDecisionsInLosses += match.MainDecisions;
+                totalDisagreementsInLosses += match.Disagreements;
+                foreach (var (reason, count) in match.Reasons)
+                    reasonCounts[reason] += count;
+                if (match.WorstDropTurn > 0 && match.WorstDrop >= 0.20f)
+                    collapseTurnHist[match.WorstDropTurn] = collapseTurnHist.GetValueOrDefault(match.WorstDropTurn) + 1;
+                lossSummaries.Add(match.Loss);
             }
-            else draws++;
+            else invalid++;
         }
 
         int validGames = wins + losses + draws;
@@ -231,6 +257,7 @@ internal static class OmegaLossDiagnosis
             invalid,
             scoreRate = Math.Round(scoreRate, 4),
             simulations,
+            workers = parallelism,
             disagreementRateInLosses = totalV2MainDecisionsInLosses > 0
                 ? Math.Round((double)totalDisagreementsInLosses / totalV2MainDecisionsInLosses, 4) : 0.0,
             reasonCounts = reasonCounts.OrderByDescending(kv => kv.Value).ToDictionary(kv => kv.Key, kv => kv.Value),
@@ -240,7 +267,7 @@ internal static class OmegaLossDiagnosis
         };
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outJsonPath))!);
-        File.WriteAllText(outJsonPath, JsonSerializer.Serialize(report, SearchSettings.JsonOptions));
+        OmegaResearchRun.WriteJson(outJsonPath, report);
         Console.WriteLine($"[loss-diag] score={scoreRate:P1} ({wins}W/{losses}L/{draws}D) disagree={report.disagreementRateInLosses:P1} topReasons={JsonSerializer.Serialize(report.reasonCounts)} -> {outJsonPath}");
         return 0;
     }

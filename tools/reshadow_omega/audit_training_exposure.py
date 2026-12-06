@@ -9,6 +9,8 @@ import torch
 
 from run_generation_study import atomic_json, digest
 from train_omega import build_traj_dtype
+from omega_core import CEMETERY_FEATURE_START
+from training_columns import CURRENT_EPISODE, episode_wire_dtype
 
 
 def gradient_isolation(states, heldout_indices, verified_core_sha):
@@ -38,6 +40,7 @@ def core_exposure_rows(data, card_ids, combinations):
     # Unattributed choice candidates remain conservatively visible to both
     # sides; they cannot certify an unobserved combination.
     unknown = owner == 0
+    cemetery = data["feats"][:, 0, CEMETERY_FEATURE_START:]
     result = []
     for core in combinations:
         if len(set(core)) < 2 or any(int(card) not in indices for card in core):
@@ -46,9 +49,10 @@ def core_exposure_rows(data, card_ids, combinations):
         for card in core:
             index = indices[int(card)]
             matches = (decoded == index) & visible
-            ours.append((data["own_bag"][:, index] > 0) | (matches & ((owner > 0) | unknown)).any(axis=1))
+            ours.append((data["own_bag"][:, index] > 0) | (matches & ((owner > 0) | unknown)).any(axis=1)
+                | (cemetery[:, :2] == index + 1).any(axis=1))
             foe.append((data["opp_bag"][:, index] > 0) | (data["true_opp_hid_bag"][:, index] > 0)
-                | (data["true_slot_cards"] == index).any(axis=1)
+                | (data["true_slot_cards"] == index).any(axis=1) | (cemetery[:, 2:] == index + 1).any(axis=1)
                 | (matches & ((owner < 0) | unknown | (data["feats"][:, :, 0] == 5))).any(axis=1))
         result.append(np.logical_and.reduce(ours) | np.logical_and.reduce(foe))
     return result
@@ -60,8 +64,10 @@ def trajectory_exposure(path, dtype, card_ids, combinations=()):
     core_episodes = [0] * len(combinations)
     episodes, rows, unique = 0, 0, set()
     with Path(path).open("rb") as source:
-        if source.read(8) != b"OTRAJ003":
+        version = source.read(8)
+        if version not in (b"OTRAJ003", CURRENT_EPISODE):
             raise ValueError("Exposure audit requires explicit target validity and complete episodes")
+        encoding = episode_wire_dtype(dtype, version)
         while header := source.read(12):
             if len(header) != 12:
                 raise ValueError("Incomplete episode header")
@@ -69,10 +75,10 @@ def trajectory_exposure(path, dtype, card_ids, combinations=()):
             if episode in unique or not 1 <= count <= 100000:
                 raise ValueError("Duplicate or invalid exposure episode")
             unique.add(episode)
-            raw = source.read(count * dtype.itemsize)
-            if len(raw) != count * dtype.itemsize:
+            raw = source.read(count * encoding.itemsize)
+            if len(raw) != count * encoding.itemsize:
                 raise ValueError("Incomplete exposure episode")
-            data = np.frombuffer(raw, dtype=dtype)
+            data = np.frombuffer(raw, dtype=encoding)
             if np.any((data["phase_flag"] & 4) == 0):
                 raise ValueError("Exposure row lacks target validity")
             for values in (data["card_idx"][data["pad_mask"] == 0], data["true_slot_cards"].ravel()):
@@ -83,6 +89,12 @@ def trajectory_exposure(path, dtype, card_ids, combinations=()):
                 exposed[np.unique(valid)] = True
             for field in ("own_bag", "opp_bag", "true_opp_hid_bag"):
                 exposed |= data[field].any(axis=0)
+            if version == CURRENT_EPISODE:
+                cemetery = data["feats"][:, 0, CEMETERY_FEATURE_START:]
+                if (np.any(~np.isfinite(cemetery)) or np.any(cemetery != np.floor(cemetery))
+                        or np.any(cemetery < 0) or np.any(cemetery > len(card_ids))):
+                    raise ValueError("Invalid cemetery summary card index")
+                exposed[np.unique(cemetery[cemetery > 0].astype(np.int64) - 1)] = True
             for index, matches in enumerate(core_exposure_rows(data, card_ids, combinations)):
                 core_rows[index] += int(matches.sum())
                 core_episodes[index] += int(matches.any())

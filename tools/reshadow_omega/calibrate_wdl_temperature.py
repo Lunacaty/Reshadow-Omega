@@ -8,6 +8,7 @@ Reshadow-Omega V2 WDL 价值头温度校准模块（直击诊断发现的 ECE=0.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from typing import List, Optional, Tuple
@@ -40,6 +41,14 @@ def load_disjoint_val_partition(
     """
     if partition not in ("fit", "test", "all"):
         raise ValueError(f"Unsupported partition: {partition}")
+    versions = set()
+    for path in paths:
+        with open(path, "rb") as source:
+            versions.add(source.read(8))
+    if versions & {b"OTRAJ006", b"OTRAJ007", b"OTRAJ009"}:
+        if versions - {b"OTRAJ006", b"OTRAJ007", b"OTRAJ009"}:
+            raise ValueError("Use separate online and course calibration panels")
+        return load_online_calibration_partition(paths, dtype, partition)
     _, val_eps = split_episode_frames(paths, dtype)
 
     if partition == "all":
@@ -59,6 +68,34 @@ def load_disjoint_val_partition(
         len(chosen),
         [e[0].hex() for e in chosen],
     )
+
+
+def load_online_calibration_partition(paths, dtype, partition):
+    """Split a dedicated, unused-by-training online calibration panel by match lineage."""
+    from train_policy_ppo import load_otraj004_dataset
+
+    num_cards = dtype["own_bag"].shape[0]
+    data = load_otraj004_dataset(paths, num_cards, strict=True)["tensors"]
+    if not data:
+        raise ValueError("Online calibration panel is empty")
+    valid = data["is_online"].numpy() & data["outcome_valid"].numpy()
+    lineages = data["lineage_id"].numpy()
+    groups = np.unique(lineages[valid])
+    if len(groups) < 2:
+        raise ValueError("Online calibration requires two completed match lineages")
+    ordered = sorted(groups.tolist(), key=lambda value: hashlib.sha256(value.to_bytes(8, "little", signed=True)).digest())
+    chosen = ordered if partition == "all" else ordered[0 if partition == "fit" else 1::2]
+    rows = np.flatnonzero(valid & np.isin(lineages, chosen))
+    panel = np.zeros(len(rows), dtype=dtype)
+    for target, source in {
+        "wdl": "wdl_label", "card_idx": "card_indices", "pad_mask": "pad_mask", "feats": "entity_feats",
+        "own_bag": "own_deck_bag", "opp_bag": "obs_opp_bag", "opp_clan": "opp_clan_idx",
+        "act_kind": "act_kinds", "act_src": "act_src", "act_dst": "act_dst", "act_feats": "act_feats",
+        "legal_mask": "legal_mask", "true_opp_hid_bag": "true_opp_hid_bag", "true_slot_cards": "true_slot_cards",
+    }.items():
+        panel[target] = data[source].numpy()[rows]
+    panel["phase_flag"] = (data["phase_flag"].numpy()[rows] << 4) | 4
+    return panel, len(np.unique(data["episode_id"].numpy()[rows])), [str(value) for value in chosen]
 
 
 @torch.no_grad()
@@ -164,6 +201,7 @@ def calibrate_checkpoint_file(
 
     traj_paths = [traj_path] if isinstance(traj_path, str) else list(traj_path)
     val_data, val_ep_cnt, _ = load_disjoint_val_partition(traj_paths, build_traj_dtype(model.num_cards), partition=partition)
+    card_tables = model.ast_enc.compute_card_tables(training_mode=False, zero_shot_mask=zero_shot_mask)
     if len(val_data) > max_samples:
         # 235.md 维度4 修复：等距分层抽样替代前截断 [:max_samples]，均匀覆盖多代轨迹与各局前中后期
         stride_idx = np.linspace(0, len(val_data) - 1, max_samples, dtype=np.int64)
@@ -183,14 +221,9 @@ def calibrate_checkpoint_file(
         own_b = torch.from_numpy(vb["own_bag"].astype(np.float32)).to(device)
         opp_b = torch.from_numpy(vb["opp_bag"].astype(np.float32)).to(device)
         clan = torch.from_numpy(vb["opp_clan"].astype(np.int64)).to(device)
-        a_knd = torch.from_numpy(vb["act_kind"].astype(np.int64)).to(device)
-        a_src = torch.from_numpy(vb["act_src"].astype(np.int64)).to(device)
-        a_dst = torch.from_numpy(vb["act_dst"].astype(np.int64)).to(device)
-        a_fts = torch.from_numpy(vb["act_feats"].copy()).to(device)
-        l_msk = torch.from_numpy(vb["legal_mask"] != 0).to(device)
-        _, wdl_l, _, _, _, _, _ = model(
-            c_idx, p_msk, e_fts, own_b, opp_b, clan, a_knd, a_src, a_dst, a_fts, l_msk,
-            training_mode=False, zero_shot_mask=zero_shot_mask,
+        _, wdl_l, _, _, _, _, _ = model.encode_state(
+            c_idx, p_msk, e_fts, own_b, opp_b, clan,
+            training_mode=False, zero_shot_mask=zero_shot_mask, output_mode=1, precomputed_tables=card_tables,
         )
         all_logits.append(wdl_l.float().cpu())
         all_targets.append(torch.from_numpy(vb["wdl"].astype(np.int64)))

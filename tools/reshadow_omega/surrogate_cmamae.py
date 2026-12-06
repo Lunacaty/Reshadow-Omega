@@ -112,8 +112,9 @@ def build_static_card_features(ast_bank: dict, device: torch.device) -> torch.Te
         mat[i, 11] = c["baseCost"] / 10.0
         mat[i, 12] = c["baseAtk"] / 10.0
         mat[i, 13] = c["baseLife"] / 10.0
-        mat[i, 14] = c.get("paceRole", 0.5)
-        mat[i, 15] = c.get("burstRole", 0.0)
+        # 255 号文档：移除对静态 paceRole / burstRole 启发式的硬依赖，保留基础数值与 AST 特征，由实战遥测监督 beh_head
+        mat[i, 14] = 1.0 if c.get("isToken", False) else 0.0
+        mat[i, 15] = 0.0
         mat[i, 16] = min(len(c["tokens"]), 40) / 40.0
         for tk in c["tokens"]:
             bucket = 17 + (tk["typeId"] % (feat_dim - 17))
@@ -143,8 +144,10 @@ def project_batch_vectors_to_legal_decks(
             avail = int(copy_limits[c_local] - local_counts[p, c_local])
             if avail <= 0:
                 continue
-            # 正向偏好卡允许完整满编 (支持标准 13x3 + 1 构筑)；低权重补位卡适度探索 2 张双编分摊
-            desired = avail if u_pop[p, c_local] >= -0.05 or pos < 13 else min(avail, 2)
+            # 242.md 维度7：连续张数映射支持 1-of/2-of 科技单卡与 3-of 核心卡，不再锁死 13x3+1
+            score_val = float(u_pop[p, c_local])
+            soft_copies = 3.0 / (1.0 + math.exp(-max(-12.0, min(12.0, score_val))))
+            desired = min(avail, max(1, int(round(soft_copies))))
             take = min(desired, rem)
             local_counts[p, c_local] += take
             rem -= take
@@ -227,6 +230,7 @@ def run_surrogate_cmamae(args):
     pairs_np = np.zeros(n_rec, dtype=np.int32)
     weights_np = np.zeros(n_rec, dtype=np.float32)
     beh_a_np = np.zeros((n_rec, 2), dtype=np.float32)
+    beh_w_np = np.ones(n_rec, dtype=np.float32)
 
     for i, r in enumerate(records):
         for cid_idx, cnt in r["deckA"]:
@@ -238,6 +242,7 @@ def run_surrogate_cmamae(args):
         weights_np[i] = float(max(1, r["pairs"]))
         beh_a_np[i, 0] = r["paceA"]
         beh_a_np[i, 1] = r["burstA"]
+        beh_w_np[i] = float(r.get("behWeightA", 1.0))
 
     all_keys = [key for key, indices in pair_groups.items() if indices[0] < measured_records]
     deck_keys = sorted({d for pair in all_keys for d in pair})
@@ -272,6 +277,7 @@ def run_surrogate_cmamae(args):
     scores_t = torch.from_numpy(smoothed_scores_np).to(device)
     weights_t = (torch.from_numpy(weights_np).to(device) / max(1.0, float(weights_np[trn_idx].mean())))
     beh_a_t = torch.from_numpy(beh_a_np).to(device)
+    beh_w_t = torch.from_numpy(beh_w_np).to(device)
 
     # 232.md 维度5 修复：按无序对局对 (min(A,B), max(A,B)) 分组做 Bootstrap，避免双向行被独立抽样导致集成不确定度 std_w 系统性低估
     pair_groups: dict = {}
@@ -296,13 +302,13 @@ def run_surrogate_cmamae(args):
             for st in range(0, len(shuf), 64):
                 b_ids = shuf[st:st + 64]
                 da, db = deck_a_t[b_ids], deck_b_t[b_ids]
-                sc, wt, ba = scores_t[b_ids], weights_t[b_ids], beh_a_t[b_ids]
+                sc, wt, ba, bw = scores_t[b_ids], weights_t[b_ids], beh_a_t[b_ids], beh_w_t[b_ids]
 
                 pred_w, pred_beh = net(card_feats, da, db)
                 eps_p = pred_w.clamp(1e-5, 1.0 - 1e-5)
                 bce = -(sc * torch.log(eps_p) + (1.0 - sc) * torch.log(1.0 - eps_p))
                 loss_w = (bce * wt).mean()
-                loss_b = F.mse_loss(pred_beh, ba)
+                loss_b = ((pred_beh - ba).square().mean(dim=-1) * bw).sum() / bw.sum().clamp_min(1e-4)
                 loss = loss_w + 0.20 * loss_b
 
                 opt.zero_grad(set_to_none=True)
@@ -523,7 +529,6 @@ def run_surrogate_cmamae(args):
         all_cells = sorted(grid_best_deck.items(), key=lambda kv: -kv[1][0])
         selected = []
         selected_vecs = []
-        niche_targets = [(0.56, 0.72), (1.60, 1.40), (2.72, 1.68), (3.04, 3.60)]
 
         def try_add_cell(bx: int, by: int, entry, source, min_l1: float = 6.0) -> bool:
             ucb_v, mu_v, std_v, dpairs = entry
@@ -533,7 +538,15 @@ def run_surrogate_cmamae(args):
             if any(np.abs(vec - sv).sum() < min_l1 for sv in selected_vecs):
                 return False
             selected_vecs.append(vec)
+            cards_meta = ast_bank.get("cards", []) if "ast_bank" in locals() and isinstance(ast_bank, dict) else []
+            card_counts = {}
+            for c_i, c_n in dpairs:
+                cid = int(cards_meta[c_i].get("cardId", c_i)) if 0 <= c_i < len(cards_meta) else int(c_i)
+                card_counts[str(cid)] = card_counts.get(str(cid), 0) + int(c_n)
             selected.append({
+                "name": f"cmamae_{clan_name}_{bx}_{by}_{len(selected)}",
+                "clan": clan_name,
+                "cardCounts": card_counts,
                 "cell": [int(bx), int(by)],
                 "ucbScore": round(ucb_v, 4),
                 "predWinRate": round(mu_v, 4),
@@ -554,23 +567,30 @@ def run_surrogate_cmamae(args):
                         used_coords.add(cell)
                         break
 
-        # 先为四个典型生态位象限各挑出局部最优代表，再按全局 UCB 补齐剩余名额
-        for tx, ty in niche_targets:
-            if len(selected) >= args.challengers_per_clan:
-                break
-            best_near = None
+        # 255 号文档：移除写死的 4 个固定象限锚点 niche_targets，改为 Novelty-UCB（最远行为网格 + 最高 UCB）自然探索空白行为区
+        reference_coords = [(float(bx) + 0.5, float(by) + 0.5) for (bx, by) in used_coords]
+        for eb in clan_cfg.get("eliteBehaviors") or ():
+            if isinstance(eb, (list, tuple)) and len(eb) >= 2:
+                reference_coords.append((float(eb[0]) * 4.0, float(eb[1]) * 4.0))
+
+        while len(selected) < args.challengers_per_clan:
+            best_novel = None
             best_obj = -1e9
             for (bx, by), entry in all_cells:
                 if (bx, by) in used_coords:
                     continue
-                dist = abs(bx + 0.5 - tx) + abs(by + 0.5 - ty)
-                if dist <= 2.2:
-                    obj = entry[0] - 0.04 * dist
-                    if obj > best_obj:
-                        best_obj = obj
-                        best_near = ((bx, by), entry)
-            if best_near is not None and try_add_cell(best_near[0][0], best_near[0][1], best_near[1], "behavior-niche"):
-                used_coords.add(best_near[0])
+                cx, cy = float(bx) + 0.5, float(by) + 0.5
+                novelty = min((math.hypot(cx - rx, cy - ry) for (rx, ry) in reference_coords), default=4.0)
+                obj = float(entry[0]) + 0.08 * novelty
+                if obj > best_obj:
+                    best_obj = obj
+                    best_novel = ((bx, by), entry)
+            if best_novel is None:
+                break
+            (bx, by), entry = best_novel
+            used_coords.add((bx, by))
+            if try_add_cell(bx, by, entry, "novelty-ucb"):
+                reference_coords.append((float(bx) + 0.5, float(by) + 0.5))
 
         for (bx, by), entry in all_cells:
             if len(selected) >= args.challengers_per_clan:

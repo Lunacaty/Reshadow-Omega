@@ -1,12 +1,16 @@
 import argparse
+import copy
 import json
 import math
+import mmap
 import os
+import queue
 import socket
 import struct
 import threading
 import time
-from typing import Optional, Tuple
+from collections import OrderedDict
+from typing import NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
@@ -15,19 +19,35 @@ import torch.nn.functional as F
 from gpu_timeslice import gpu_slice
 
 MAX_TOKENS = 64
-# 28 = 原契约（槽 0..27，其中 24..27 是暗牌槽位专用，feats[0,24] 兼作阶段标志）
-# 30 = 第十轮新增：[28] 信仰/纹章面板当前值，[29] 信仰/纹章区分位（1=信仰，0=纹章）
-#      必须追加在 28 之后 —— 24..27 的既有语义不能挪，否则暗牌槽位与阶段判定会静默错位。
-FEAT_DIM = 40
-# 4 维暗牌槽位特征在 FEAT_DIM 中的起始下标（bel_slot_feat 的输入切片）
+LEGACY_FEAT_DIM = 40
+FEAT_DIM = 56
+CEMETERY_FEATURE_START = 52
+SV2_RULE_FEATURE_START = 53
 SLOT_FEAT_START = 24
 MAX_ACTIONS = 64
-ACT_FEAT_DIM = 20
+ACT_FEAT_DIM = 28
+MATERIAL_MASK_START = 24
 
-DEFAULT_D_MODEL = 192
-DEFAULT_N_HEADS = 6
-DEFAULT_N_LAYERS = 4
-DEFAULT_ARCH_VERSION = 2
+
+class CriticContext(NamedTuple):
+    state_sum: torch.Tensor
+    card_embeddings: torch.Tensor
+    queries: torch.Tensor
+    query_mask: torch.Tensor
+    pub_wdl_logits: torch.Tensor
+    slot_feats: Optional[torch.Tensor] = None
+
+DEFAULT_D_MODEL = 256
+DEFAULT_N_HEADS = 8
+DEFAULT_N_LAYERS = 6
+DEFAULT_ARCH_VERSION = 5
+RNET_V5_MAGIC = b"RNETv220"
+ACTION_REL_BITS = 5
+
+
+def cuda_amp_dtype(device=None):
+    # Older CUDA cards can emulate BF16 but cannot accelerate it with tensor cores.
+    return torch.bfloat16 if torch.cuda.get_device_capability(device)[0] >= 8 else torch.float16
 
 
 class OrderedRuleEncoder(nn.Module):
@@ -65,12 +85,38 @@ class OrderedRuleEncoder(nn.Module):
         return self.project(torch.cat([mean, ordered], dim=-1))
 
 
+class AstTransformerLayer(nn.Module):
+    """V5 AST 编码器原生 SDPA 层：Pre-RMSNorm + QK-Norm + SDPA + GELU FFN，替代私有 _sa_block。"""
+    def __init__(self, d_model: int, n_heads: int):
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.norm1 = RMSNorm(d_model, eps=1e-5)
+        self.qkv = nn.Linear(d_model, 3 * d_model)
+        self.q_norm = RMSNorm(self.head_dim, eps=1e-5)
+        self.k_norm = RMSNorm(self.head_dim, eps=1e-5)
+        self.wo = nn.Linear(d_model, d_model)
+        self.norm2 = RMSNorm(d_model, eps=1e-5)
+        self.ff1 = nn.Linear(d_model, d_model * 2)
+        self.ff2 = nn.Linear(d_model * 2, d_model)
+
+    def forward(self, h: torch.Tensor, attn_mask: torch.Tensor) -> torch.Tensor:
+        bsz, seq_len, d = h.shape
+        q, k, v = self.qkv(self.norm1(h)).chunk(3, dim=-1)
+        q = self.q_norm(q.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2))
+        k = self.k_norm(k.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2))
+        v = v.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask.to(q.dtype))
+        out = out.transpose(1, 2).reshape(bsz, seq_len, d)
+        h = h + self.wo(out)
+        return h + self.ff2(F.gelu(self.ff1(self.norm2(h))))
+
+
 class SymbolicAstEncoder(nn.Module):
     """
-    支柱 I：可执行符号 AST 序列树编码器 + Card-ID Dropout (p=0.30)
-    支持对留出零样本测试卡完全冻结并清零 ID 残差，确保 100% 严格的未见新卡 AST 泛化。
+    支柱 I（V5）：长度分桶 + 原生 SDPA + QK-Norm 可执行符号 AST 树编码器 + Inverted Card-ID Dropout。
     """
-    def __init__(self, ast_bank: dict, d_model: int = DEFAULT_D_MODEL, id_dropout: float = 0.30):
+    def __init__(self, ast_bank: dict, d_model: int = DEFAULT_D_MODEL, id_dropout: float = 0.25):
         super().__init__()
         self.d_model = d_model
         self.id_dropout = id_dropout
@@ -79,13 +125,14 @@ class SymbolicAstEncoder(nn.Module):
         self.num_cards = len(cards)
 
         max_ast_len = max(max(len(c["tokens"]), 1) for c in cards)
-        tok_ids = torch.zeros((self.num_cards, max_ast_len), dtype=torch.long)
-        depths = torch.zeros((self.num_cards, max_ast_len), dtype=torch.long)
-        # 236.md 1.2 升级：num_vals 改为 [symlog(v), is_nonzero] 两维，card_meta 改为 17 维 one-hot（8 职业 + 5 类型 + 4 标量）
+        tok_dtype = torch.int16 if vocab_size <= 32767 else torch.int32
+        tok_ids = torch.zeros((self.num_cards, max_ast_len), dtype=tok_dtype)
+        depths = torch.zeros((self.num_cards, max_ast_len), dtype=torch.uint8)
         num_vals = torch.zeros((self.num_cards, max_ast_len, 2), dtype=torch.float32)
         ast_pad = torch.ones((self.num_cards, max_ast_len), dtype=torch.bool)
         card_meta = torch.zeros((self.num_cards, 17), dtype=torch.float32)
         self._ast_tokens = [card["tokens"] for card in cards]
+        self._ast_lengths = [len(card["tokens"]) for card in cards]
         self.register_buffer("ast_parent_mode", torch.tensor(0, dtype=torch.uint8))
         for i, c in enumerate(cards):
             c_idx = max(0, min(7, int(c["clanIdx"])))
@@ -114,45 +161,65 @@ class SymbolicAstEncoder(nn.Module):
         self.register_buffer("suppress_rules", None, persistent=False)
         self.configure_ast_parents(bool(ast_bank.get("explicitAstParents", True)))
 
-        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.tok_emb = nn.Embedding(vocab_size, d_model, padding_idx=0)
         self.depth_emb = nn.Embedding(16, d_model)
+        # 265.md §3.1.1：统一嵌入初始化尺度，避免默认 std=1.0 淹没 val_proj；保留 padding_idx=0 为零
+        nn.init.normal_(self.tok_emb.weight, std=0.05)
+        self.tok_emb.weight.data[0].zero_()
+        nn.init.normal_(self.depth_emb.weight, std=0.05)
         self.val_proj = nn.Linear(2, d_model)
         self.meta_proj = nn.Linear(17, d_model)
 
-        # V3.3 有向树结构注意力（5 类有向边：无关/父->子/子->父/左兄弟/右兄弟）+ 4-Query 注意力池化（离线烘焙进 RNET，推理零开销）
+        # V5 有向树结构注意力（6 类有向边：0=无关, 1=父->子, 2=子->父, 3=左兄弟, 4=右兄弟, 5=自环）
         self.ast_nhead = 4 if d_model % 4 == 0 else 2
         self.tree_rel_depth_bias = nn.Embedding(31, self.ast_nhead)
-        self.tree_edge_bias = nn.Embedding(5, self.ast_nhead)
-        self.tree_norm = nn.LayerNorm(d_model)
-        self.tree_qkv = nn.Linear(d_model, 3 * d_model)
-        self.tree_out = nn.Linear(d_model, d_model)
-        self.tree_gate = nn.Parameter(torch.tensor(0.25))
-        self.ast_pool_queries = nn.Parameter(torch.randn(4, d_model) * 0.02)
+        self.tree_edge_bias = nn.Embedding(6, self.ast_nhead)
+        self.tree_rel_position_bias = nn.Embedding(33, self.ast_nhead)
+        nn.init.zeros_(self.tree_rel_depth_bias.weight)
+        nn.init.zeros_(self.tree_edge_bias.weight)
+        nn.init.zeros_(self.tree_rel_position_bias.weight)
+        self.deep_tree_bias_scale = nn.Parameter(torch.ones(2, self.ast_nhead))
+        self.meta_root_bias = nn.Parameter(torch.zeros(2, self.ast_nhead))
+        self.ast_pool_norm = RMSNorm(d_model, eps=1e-5)
+        self.ast_pool_queries = nn.Parameter(torch.randn(4, d_model) * 0.25)
         self.ast_pool_proj = nn.Linear(4 * d_model, d_model)
 
-        ast_layer = nn.TransformerEncoderLayer(
-            d_model=d_model, nhead=self.ast_nhead, dim_feedforward=d_model * 2,
-            dropout=0.0, activation="gelu", batch_first=True, norm_first=True
-        )
-        self.ast_transformer = nn.TransformerEncoder(ast_layer, num_layers=2, enable_nested_tensor=False)
-        self.ast_norm = nn.LayerNorm(d_model)
+        self.ast_layers = nn.ModuleList([AstTransformerLayer(d_model, self.ast_nhead) for _ in range(2)])
+        self.ast_norm = RMSNorm(d_model, eps=1e-5)
         self.id_residual = nn.Parameter(torch.zeros(self.num_cards, d_model))
         nn.init.normal_(self.id_residual, mean=0.0, std=0.02)
-        self.full_norm = nn.LayerNorm(d_model)
+        self.full_norm = RMSNorm(d_model, eps=1e-5)
         mode = ast_bank.get("semanticMode", "legacy")
         self.only_identity = mode == "id"
         self.text = mode == "text"
         self.ordered = OrderedRuleEncoder(cards, d_model, "ruleDescription" if self.text else "orderedRules") \
             if mode in ("text", "ordered") else None
-        if self.only_identity or self.text:
-            self.register_buffer("semantic_mode_id", torch.tensor(1 if self.only_identity else 2))
+        pos = torch.arange(self.depths.shape[1], dtype=torch.long)
+        self.register_buffer("rel_pos_dist", ((pos[:, None] - pos[None, :]).clamp(-16, 16) + 16).to(torch.uint8), persistent=False)
+        self._refresh_pad_cache()
+
+    def _refresh_pad_cache(self):
+        # 静态按 AST 长度分桶：白板卡 (len=0) 完全跳过 Transformer，并预注册设备缓冲消除每步 CPU->GPU 拷贝
+        buckets = []
+        bounds = (16, 32, 64, 10**9)
+        prev = 0
+        dev = self.depths.device
+        for hi in bounds:
+            idxs = [i for i, ln in enumerate(self._ast_lengths) if prev < ln <= hi]
+            if idxs:
+                max_ln = max(self._ast_lengths[i] for i in idxs)
+                buf_name = f"_bucket_idx_{len(buckets)}"
+                self.register_buffer(buf_name, torch.tensor(idxs, dtype=torch.long, device=dev), persistent=False)
+                buckets.append((buf_name, max_ln))
+            prev = hi
+        self._bucket_specs = buckets
 
     def configure_ast_parents(self, explicit):
         if self.tree_edge_type is not None and bool(self.ast_parent_mode.item()) == explicit:
             return
         self.ast_parent_mode.fill_(int(explicit))
         width = self.depths.shape[1]
-        edges = torch.zeros((self.num_cards, width, width), dtype=torch.long)
+        edges = torch.zeros((self.num_cards, width, width), dtype=torch.uint8)
         rel_depth = torch.full_like(edges, 15)
         for card, tokens in enumerate(self._ast_tokens):
             last_at_depth = {}
@@ -162,7 +229,7 @@ class SymbolicAstEncoder(nn.Module):
                 depth = token["depth"] if explicit else min(max(token["depth"], 0), 15)
                 parent = token.get("parentIdx", last_at_depth.get(depth - 1, -1)) if explicit else last_at_depth.get(depth - 1, -1)
                 if parent == index and (depth == 0 or index == 0):
-                    parent = -1  # Legacy AST banks can point a root to itself.
+                    parent = -1
                 if parent < -1 or parent >= index:
                     raise ValueError(f"Invalid AST parent index {parent} for node {index} on card {card}")
                 parents.append(parent)
@@ -173,22 +240,57 @@ class SymbolicAstEncoder(nn.Module):
             indices = torch.arange(len(parents))
             parent_ids = torch.tensor(parents)
             depth_ids = torch.tensor(depths)
-            # 236.md 1.2：5 类有向树边 0=无关, 1=父->子 (j 是 i 的子节点), 2=子->父 (j 是 i 的父节点), 3=左兄弟 (j < i), 4=右兄弟 (j > i)
             p_to_c = parent_ids[None, :] == indices[:, None]
             c_to_p = parent_ids[:, None] == indices[None, :]
-            same_p = (parent_ids[:, None] == parent_ids[None, :]) & (parent_ids[:, None] >= 0)
+            same_p = parent_ids[:, None] == parent_ids[None, :]
             left_sib = same_p & (indices[None, :] < indices[:, None])
             right_sib = same_p & (indices[None, :] > indices[:, None])
+            self_loop = indices[:, None] == indices[None, :]
             size = len(parents)
-            e_mat = torch.zeros((size, size), dtype=torch.long)
+            e_mat = torch.zeros((size, size), dtype=torch.uint8)
             e_mat = torch.where(right_sib, 4, e_mat)
             e_mat = torch.where(left_sib, 3, e_mat)
             e_mat = torch.where(c_to_p, 2, e_mat)
             e_mat = torch.where(p_to_c, 1, e_mat)
+            e_mat = torch.where(self_loop, 5, e_mat)
             edges[card, :size, :size] = e_mat
-            rel_depth[card, :size, :size] = (depth_ids[:, None] - depth_ids + 15).clamp(0, 30)
+            rel_depth[card, :size, :size] = (depth_ids[:, None] - depth_ids + 15).clamp(0, 30).to(torch.uint8)
         self.tree_edge_type = edges.to(self.depths.device)
         self.tree_rel_depth = rel_depth.to(self.depths.device)
+
+    def _encode_ast_bucket(self, idx_t: torch.Tensor, t_len: int, sem_b: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        # 265.md §3.3.10：桶内改用 int32（nn.Embedding 原生支持），在保留 uint8 静态显存压缩的同时砍半临时索引带宽
+        tok_b = self.tok_ids[idx_t, :t_len].int()
+        dep_b = self.depths[idx_t, :t_len].int()
+        val_b = self.num_vals[idx_t, :t_len]
+        pad_b = self.ast_pad[idx_t, :t_len]
+        edge_b = self.tree_edge_type[idx_t, :t_len, :t_len].int()
+        rdep_b = self.tree_rel_depth[idx_t, :t_len, :t_len].int()
+
+        h = self.tok_emb(tok_b) + self.depth_emb(dep_b) + self.val_proj(val_b)
+        c_cnt, _, d_dim = h.shape
+        tree_bias = (self.tree_rel_depth_bias(rdep_b) + self.tree_edge_bias(edge_b)).permute(0, 3, 1, 2)
+        pos_bias = self.tree_rel_position_bias(self.rel_pos_dist[:t_len, :t_len].int()).permute(2, 0, 1)
+        deep_bias = tree_bias + pos_bias
+        full_pad = F.pad(pad_b, (1, 0), value=False)
+        h = torch.cat((sem_b.unsqueeze(1), h), dim=1)
+        for li, layer in enumerate(self.ast_layers):
+            layer_bias = deep_bias * self.deep_tree_bias_scale[li][None, :, None, None]
+            padded_bias = F.pad(layer_bias, (1, 0, 1, 0))
+            padded_bias[:, :, 0, 1:] = padded_bias[:, :, 0, 1:] + self.meta_root_bias[0][None, :, None]
+            padded_bias[:, :, 1:, 0] = padded_bias[:, :, 1:, 0] + self.meta_root_bias[1][None, :, None]
+            padded_bias = padded_bias.masked_fill(full_pad[:, None, None, :], float("-inf"))
+            h = layer(h, padded_bias)
+        meta_out = h[:, 0]
+        h = self.ast_pool_norm(h[:, 1:])
+
+        with torch.amp.autocast(device_type=h.device.type, enabled=False):
+            pool_scores = torch.matmul(self.ast_pool_queries.unsqueeze(0).float(), h.float().transpose(-2, -1)) * (d_dim ** -0.5)
+            pool_scores = pool_scores.masked_fill(pad_b.unsqueeze(1), -1e9)
+            pool_w = F.softmax(pool_scores, dim=-1).masked_fill(pad_b.unsqueeze(1), 0.0).to(h.dtype)
+        pooled_q = torch.matmul(pool_w, h).reshape(c_cnt, 4 * d_dim)
+        rules = self.ast_pool_proj(pooled_q)
+        return meta_out, rules
 
     def compute_card_tables(
         self,
@@ -197,70 +299,55 @@ class SymbolicAstEncoder(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         semantic = self.meta_proj(self.card_meta)
         if not (self.only_identity or self.text):
-            h = self.tok_emb(self.tok_ids) + self.depth_emb(self.depths) + self.val_proj(self.num_vals)
-            # V3 Tree-Aware Structural Attention（注入父子/兄弟边偏置 + 相对深度偏置）
-            c_cnt, t_len, d_dim = h.shape
-            hd = d_dim // self.ast_nhead
-            qkv = self.tree_qkv(self.tree_norm(h)).view(c_cnt, t_len, 3, self.ast_nhead, hd)
-            q = qkv[:, :, 0].transpose(1, 2)
-            k = qkv[:, :, 1].transpose(1, 2)
-            v = qkv[:, :, 2].transpose(1, 2)
-            scores = torch.matmul(q, k.transpose(-2, -1)) * (hd ** -0.5)
-            tree_bias = (self.tree_rel_depth_bias(self.tree_rel_depth) + self.tree_edge_bias(self.tree_edge_type)).permute(0, 3, 1, 2)
-            scores = scores + tree_bias
-            neg_inf = -1e4 if scores.dtype in (torch.float16, torch.bfloat16) else -1e9
-            scores = scores.masked_fill(self.ast_pad.unsqueeze(1).unsqueeze(2), neg_inf)
-            attn = F.softmax(scores, dim=-1).masked_fill(self.ast_pad.unsqueeze(1).unsqueeze(-1), 0.0)
-            tree_ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(c_cnt, t_len, d_dim)
-            h = h + self.tree_gate * self.tree_out(tree_ctx)
-            h = self.ast_transformer(h, src_key_padding_mask=self.ast_pad)
-            # 236.md 1.2：4-Query 注意力池化替代全节点均值，避免 3 节点关键关键词被 35 节点复杂效果稀释
-            pool_scores = torch.matmul(self.ast_pool_queries.unsqueeze(0), h.transpose(-2, -1)) * (d_dim ** -0.5)  # [C, 4, T]
-            pool_scores = pool_scores.masked_fill(self.ast_pad.unsqueeze(1), neg_inf)
-            pool_w = F.softmax(pool_scores, dim=-1).masked_fill(self.ast_pad.unsqueeze(1), 0.0)
-            pooled_q = torch.matmul(pool_w, h).reshape(c_cnt, 4 * d_dim)
-            rules = self.ast_pool_proj(pooled_q)
+            meta_updates = semantic.clone()
+            rules_all = torch.zeros_like(semantic)
+            for buf_name, t_len in self._bucket_specs:
+                idx_t = getattr(self, buf_name)
+                m_out, r_out = self._encode_ast_bucket(idx_t, t_len, semantic[idx_t])
+                meta_updates[idx_t] = m_out.to(meta_updates.dtype)
+                rules_all[idx_t] = r_out.to(rules_all.dtype)
             if self.suppress_rules is not None:
-                rules = rules.masked_fill(self.suppress_rules.unsqueeze(1), 0.)
-            semantic = semantic + rules
+                sup = self.suppress_rules.unsqueeze(1)
+                rules_all = rules_all.masked_fill(sup, 0.0)
+                meta_updates = torch.where(sup, semantic, meta_updates)
+            semantic = meta_updates + rules_all
         if self.ordered is not None:
             rules = self.ordered()
             if self.suppress_rules is not None:
-                rules = rules.masked_fill(self.suppress_rules.unsqueeze(1), 0.)
+                rules = rules.masked_fill(self.suppress_rules.unsqueeze(1), 0.0)
             semantic = semantic + rules
         ast_only = self.ast_norm(semantic)
 
         res = self.id_residual
         if zero_shot_mask is not None:
-            # 掩码必须与参数同设备：调用方可能传 CPU tensor（如从 --zero-shot-indices 解析、
-            # 或在 CPU 环境下构造后模型才 .to(cuda)），直接相乘会抛
-            # "Expected all tensors to be on the same device"。
-            # train_omega.py 自己建在 device 上，但 daemon/adapt/外部调用方不一定，
-            # 这里统一对齐，避免把设备问题留到训练启动后才暴露。
             zs = zero_shot_mask.to(device=res.device)
-            res = res * (~zs).float().unsqueeze(-1)
+            res = res * (~zs).to(res.dtype).unsqueeze(-1)
         if training_mode and self.id_dropout > 0:
-            keep_mask = (torch.rand((self.num_cards, 1), device=ast_only.device) >= self.id_dropout).float()
-            res = res * keep_mask
+            keep_mask = (torch.rand((self.num_cards, 1), device=ast_only.device) >= self.id_dropout).to(res.dtype)
+            res = res * (keep_mask / (1.0 - self.id_dropout))
         full_emb = self.full_norm(ast_only + res)
         return ast_only, full_emb
 
 
 class RMSNorm(nn.Module):
-    """V2 均方根归一化，与 C# NativeSimdInferencer 逐算子对齐。"""
+    """V5 融合均方根归一化（优先走 PyTorch 原生融合 F.rms_norm，与 C# NativeSimdInferencer 逐算子对齐）。"""
     def __init__(self, d_model: int, eps: float = 1e-5):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(d_model))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return x * rms * self.weight
+        if hasattr(F, "rms_norm"):
+            w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+            return F.rms_norm(x, (x.shape[-1],), w, self.eps)
+        x_f = x.float()
+        rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x_f * rms * self.weight.float()).to(x.dtype)
 
 
 class V2TransformerBlock(nn.Module):
     """V3 现代化主干块：Conditioned Pre-RMSNorm (AdaLN) + Attention QK-Norm + SwiGLU FFN。"""
-    def __init__(self, d_model: int, n_heads: int):
+    def __init__(self, d_model: int, n_heads: int, n_layers: int = DEFAULT_N_LAYERS):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
@@ -275,12 +362,17 @@ class V2TransformerBlock(nn.Module):
         self.ffn_gate = nn.Linear(d_model, self.ffn_dim)
         self.ffn_up = nn.Linear(d_model, self.ffn_dim)
         self.ffn_down = nn.Linear(self.ffn_dim, d_model)
+        res_scale = (2.0 * max(1, int(n_layers))) ** -0.5
+        with torch.no_grad():
+            self.wo.weight.mul_(res_scale)
+            self.ffn_down.weight.mul_(res_scale)
         # 234.md P0-1：零初始化 Conditioned RMSNorm（按职业 + 阶段调制 ln1/ln2 仿射缩放，推理零逐 token 开销）
         self.ada_proj = nn.Linear(d_model, 2 * d_model)
         nn.init.zeros_(self.ada_proj.weight)
         nn.init.zeros_(self.ada_proj.bias)
 
-    def forward(self, x: torch.Tensor, pad_mask: torch.Tensor, cond: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, pad_mask: torch.Tensor, cond: Optional[torch.Tensor] = None,
+                relation_bias: Optional[torch.Tensor] = None) -> torch.Tensor:
         bsz, seq_len, d = x.shape
         if cond is not None:
             dg1, dg2 = self.ada_proj(cond).chunk(2, dim=-1)
@@ -294,12 +386,12 @@ class V2TransformerBlock(nn.Module):
         k = self.k_norm(k.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2))
         v = v.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        neg_inf = -1e4 if scores.dtype in (torch.float16, torch.bfloat16) else -1e9
-        scores = scores.masked_fill(pad_mask.unsqueeze(1).unsqueeze(2), neg_inf)
-        attn = F.softmax(scores, dim=-1)
-        attn = attn.masked_fill(pad_mask.unsqueeze(1).unsqueeze(-1), 0.0)
-        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, seq_len, d)
+        valid = ~pad_mask[:, None, None, :]
+        attn_mask = valid if relation_bias is None else (
+            relation_bias if relation_bias.dtype == q.dtype else relation_bias.to(q.dtype)
+        )
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        out = out.masked_fill(pad_mask[:, None, :, None], 0.0).transpose(1, 2).reshape(bsz, seq_len, d)
         x = x + self.wo(out)
 
         n2 = self.ln2(x)
@@ -311,26 +403,33 @@ class V2TransformerBlock(nn.Module):
 
 class DeckAttentionPool(nn.Module):
     """多头查询注意力池化卡组编码器：突出终端/检索/核心组件，避免简单平均池化稀释关键牌。"""
-    def __init__(self, d_model: int, n_queries: int = 4):
+    def __init__(self, d_model: int, n_queries: int = 4, state_conditioned: bool = False):
         super().__init__()
         self.n_queries = n_queries
         self.queries = nn.Parameter(torch.randn(n_queries, d_model) * 0.02)
+        self.q_cond = nn.Linear(FEAT_DIM, n_queries * d_model, bias=False) if state_conditioned else None
+        if self.q_cond is not None:
+            nn.init.normal_(self.q_cond.weight, std=0.02)
         self.out_proj = nn.Linear(n_queries * d_model, d_model)
 
-    def forward(self, own_deck_bag: torch.Tensor, card_emb: torch.Tensor) -> torch.Tensor:
+    def forward(self, own_deck_bag: torch.Tensor, card_emb: torch.Tensor, cls_feat=None) -> torch.Tensor:
         # own_deck_bag: [B, C] copies, card_emb: [C, D]
         present = own_deck_bag > 0.0
         has_any = present.any(dim=-1, keepdim=True)
         # [Q, C]
-        logits = torch.matmul(self.queries, card_emb.t()) / math.sqrt(card_emb.shape[-1])
+        if self.q_cond is None:
+            logits = (self.queries @ card_emb.t()).unsqueeze(0)
+        else:
+            queries = self.queries + self.q_cond(cls_feat).reshape(-1, self.n_queries, card_emb.shape[-1])
+            logits = queries @ card_emb.t()
+        logits = logits / math.sqrt(card_emb.shape[-1])
         # [B, Q, C]
         copy_bias = torch.log1p(own_deck_bag.clamp_min(0.0)).unsqueeze(1)
-        scores = logits.unsqueeze(0) + copy_bias
-        neg_inf = -1e4 if scores.dtype in (torch.float16, torch.bfloat16) else -1e9
-        scores = scores.masked_fill(~present.unsqueeze(1), neg_inf)
-        weights = F.softmax(scores, dim=-1)
-        weights = weights.masked_fill(~present.unsqueeze(1), 0.0)
-        pooled = torch.matmul(weights, card_emb)  # [B, Q, D]
+        with torch.amp.autocast(device_type=own_deck_bag.device.type, enabled=False):
+            scores = logits.float() + copy_bias.float()
+            scores = scores.masked_fill(~present.unsqueeze(1), -1e9)
+            weights = F.softmax(scores, dim=-1).masked_fill(~present.unsqueeze(1), 0.0)
+        pooled = torch.matmul(weights.to(card_emb.dtype), card_emb)  # [B, Q, D]
         out = self.out_proj(pooled.reshape(own_deck_bag.shape[0], -1))
         return torch.where(has_any, out, torch.zeros_like(out))
 
@@ -347,76 +446,136 @@ class ActionSetAttention(nn.Module):
         self.q_norm = RMSNorm(self.head_dim, eps=1e-5)
         self.k_norm = RMSNorm(self.head_dim, eps=1e-5)
         self.wo = nn.Linear(d_model, d_model)
-        self.gate = nn.Parameter(torch.tensor(0.1))
+        with torch.no_grad():
+            self.wo.weight.mul_(0.5)
+        self.gate = nn.Parameter(torch.tensor(1.0))
 
-    def forward(self, h: torch.Tensor, legal_mask: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        h: torch.Tensor,
+        legal_mask: torch.Tensor,
+        attn_bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         bsz, act_len, d = h.shape
         n = self.norm(h)
         q, k, v = self.qkv(n).chunk(3, dim=-1)
         q = self.q_norm(q.view(bsz, act_len, self.n_heads, self.head_dim).transpose(1, 2))
         k = self.k_norm(k.view(bsz, act_len, self.n_heads, self.head_dim).transpose(1, 2))
         v = v.view(bsz, act_len, self.n_heads, self.head_dim).transpose(1, 2)
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        neg_inf = -1e4 if scores.dtype in (torch.float16, torch.bfloat16) else -1e9
-        scores = scores.masked_fill((~legal_mask).unsqueeze(1).unsqueeze(2), neg_inf)
-        attn = F.softmax(scores, dim=-1)
-        attn = attn.masked_fill((~legal_mask).unsqueeze(1).unsqueeze(-1), 0.0)
-        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, act_len, d)
+        has_legal = legal_mask.any(dim=-1, keepdim=True)
+        safe_mask = torch.where(has_legal, legal_mask, torch.ones_like(legal_mask))
+        if attn_bias is not None:
+            attn_mask = attn_bias.to(q.dtype).masked_fill(~safe_mask[:, None, None, :], float("-inf"))
+        else:
+            attn_mask = safe_mask[:, None, None, :]
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        out = out.masked_fill(~legal_mask[:, None, :, None], 0.0).transpose(1, 2).reshape(bsz, act_len, d)
         return h + self.gate * self.wo(out)
 
 
+class ActionSetBlock(ActionSetAttention):
+    """V5 动作集合注意力块：宽 FFN (D) + 5-bit (32项 LUT) 双向动作关系偏置 + 硬空指针。"""
+    def __init__(self, d_model: int, with_null_pointers: bool = True):
+        super().__init__(d_model)
+        width = d_model
+        self.null_src = nn.Parameter(torch.zeros(d_model)) if with_null_pointers else None
+        self.null_dst = nn.Parameter(torch.zeros(d_model)) if with_null_pointers else None
+        self.action_rel_bias = nn.Parameter(torch.zeros(ACTION_REL_BITS, self.n_heads))
+        bits = torch.tensor([[(i >> b) & 1 for b in range(ACTION_REL_BITS)] for i in range(1 << ACTION_REL_BITS)], dtype=torch.float32)
+        self.register_buffer("_action_rel_bits", bits, persistent=False)
+        self.ffn_norm = RMSNorm(d_model, eps=1e-5)
+        self.ffn_gate = nn.Linear(d_model, width)
+        self.ffn_up = nn.Linear(d_model, width)
+        self.ffn_down = nn.Linear(width, d_model)
+        with torch.no_grad():
+            self.ffn_down.weight.mul_(0.5)
+        self.ffn_scale = nn.Parameter(torch.tensor(1.0))
+
+    def pointers(self, source, destination, source_index, destination_index, hard_null=True, explicit_destination=None):
+        missing_src = (source_index == 0).unsqueeze(-1)
+        missing_dst = destination_index == 0
+        if explicit_destination is not None:
+            missing_dst = missing_dst & ~explicit_destination
+        missing_dst = missing_dst.unsqueeze(-1)
+        source = torch.where(missing_src, self.null_src.to(source.dtype), source)
+        destination = torch.where(missing_dst, self.null_dst.to(destination.dtype), destination)
+        pair_weight = torch.where(missing_src | missing_dst, source.new_zeros(()), source.new_ones(()))
+        return source, destination, pair_weight
+
+    @staticmethod
+    def compute_relation_key(
+        act_kinds: torch.Tensor,
+        act_src: torch.Tensor,
+        act_dst: torch.Tensor,
+        explicit_dst: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        src_pos = act_src > 0
+        dst_pos = (act_dst > 0) if explicit_dst is None else ((act_dst > 0) | explicit_dst)
+        return (
+            (src_pos[:, :, None] & src_pos[:, None, :] & (act_src[:, :, None] == act_src[:, None, :])).to(torch.uint8)
+            | ((dst_pos[:, :, None] & dst_pos[:, None, :] & (act_dst[:, :, None] == act_dst[:, None, :])).to(torch.uint8) << 1)
+            | ((act_kinds[:, :, None] == act_kinds[:, None, :]).to(torch.uint8) << 2)
+            | ((src_pos[:, :, None] & dst_pos[:, None, :] & (act_src[:, :, None] == act_dst[:, None, :])).to(torch.uint8) << 3)
+            | ((dst_pos[:, :, None] & src_pos[:, None, :] & (act_dst[:, :, None] == act_src[:, None, :])).to(torch.uint8) << 4)
+        )
+
+    def _action_relation_bias(
+        self,
+        rel_key: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        lut = self._action_rel_bits.to(dtype) @ self.action_rel_bias.to(dtype)  # [32, H]
+        key_idx = rel_key if rel_key.dtype in (torch.int32, torch.int64) else rel_key.int()
+        return F.embedding(key_idx, lut).permute(0, 3, 1, 2).contiguous()
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        legal_mask: torch.Tensor,
+        act_kinds: Optional[torch.Tensor] = None,
+        act_src: Optional[torch.Tensor] = None,
+        act_dst: Optional[torch.Tensor] = None,
+        rel_key: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        attn_bias = None
+        if rel_key is not None or (act_kinds is not None and act_src is not None and act_dst is not None):
+            attn_dtype = torch.get_autocast_dtype(h.device.type) if torch.is_autocast_enabled(h.device.type) else h.dtype
+            key = rel_key if rel_key is not None else self.compute_relation_key(act_kinds, act_src, act_dst)
+            attn_bias = self._action_relation_bias(key, attn_dtype)
+        h = super().forward(h, legal_mask, attn_bias=attn_bias)
+        norm = self.ffn_norm(h)
+        return h + self.ffn_scale * self.ffn_down(F.silu(self.ffn_gate(norm)) * self.ffn_up(norm))
+
+
+def smoothed_wdl_cross_entropy(logits, labels):
+    labels = labels.clamp(0, 2).long()
+    logp = F.log_softmax(logits.float(), dim=-1)
+    chosen = logp.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    opposite = logp.gather(-1, (2 - labels).unsqueeze(-1)).squeeze(-1)
+    # 265.md §3.1.4：平局标签（label==1）采用对称平滑 0.98*logp[1] + 0.01*logp[0] + 0.01*logp[2]，保持期望胜率为 0
+    draw_sym = 0.5 * (logp[..., 0] + logp[..., 2])
+    smooth_other = torch.where(labels == 1, draw_sym, opposite)
+    return -(.98 * chosen + .02 * smooth_other)
+
+
 def hl_gauss_targets(values: torch.Tensor, vmin: float = -1.5, vmax: float = 1.5, num_bins: int = 15, sigma_ratio: float = 0.75) -> torch.Tensor:
-    """将连续标量目标映射为 HL-Gauss 软分布目标（用于稳定中盘血差/残局回合辅助监督）。"""
-    edges = torch.linspace(vmin, vmax, num_bins + 1, device=values.device, dtype=values.dtype)
+    """将连续标量目标映射为 HL-Gauss 软分布目标（强制 FP32 避免 FP16 下 1e-7 下溢成 0/0 NaN）。"""
+    v_f = values.float()
+    edges = torch.linspace(vmin, vmax, num_bins + 1, device=v_f.device, dtype=torch.float32)
     sigma = ((vmax - vmin) / num_bins) * sigma_ratio
-    v = values.clamp(vmin, vmax).unsqueeze(-1)
+    v = v_f.clamp(vmin, vmax).unsqueeze(-1)
     cdf = 0.5 * (1.0 + torch.erf((edges.unsqueeze(0) - v) / (sigma * math.sqrt(2.0))))
     probs = (cdf[..., 1:] - cdf[..., :-1]).clamp_min(1e-7)
     return probs / probs.sum(dim=-1, keepdim=True)
 
 
-class PreLnBlock(nn.Module):
-    """与 C# NativeSimdInferencer 逐算子严格对齐的 Pre-LN Transformer 块。"""
-    def __init__(self, d_model: int, n_heads: int):
-        super().__init__()
-        self.d_model = d_model
-        self.n_heads = n_heads
-        self.head_dim = d_model // n_heads
-        self.ln1 = nn.LayerNorm(d_model, eps=1e-5)
-        self.qkv = nn.Linear(d_model, 3 * d_model)
-        self.wo = nn.Linear(d_model, d_model)
-        self.ln2 = nn.LayerNorm(d_model, eps=1e-5)
-        self.ffn1 = nn.Linear(d_model, 2 * d_model)
-        self.ffn2 = nn.Linear(2 * d_model, d_model)
-
-    def forward(self, x: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
-        bsz, seq_len, d = x.shape
-        n1 = self.ln1(x)
-        qkv = self.qkv(n1)
-        q, k, v = qkv.chunk(3, dim=-1)
-        q = q.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
-        k = k.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
-        v = v.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
-
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        neg_inf = -1e4 if scores.dtype in (torch.float16, torch.bfloat16) else -1e9
-        scores = scores.masked_fill(pad_mask.unsqueeze(1).unsqueeze(2), neg_inf)
-        attn = F.softmax(scores, dim=-1)
-        attn = attn.masked_fill(pad_mask.unsqueeze(1).unsqueeze(-1), 0.0)
-        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, seq_len, d)
-        x = x + self.wo(out)
-
-        n2 = self.ln2(x)
-        ffn = self.ffn2(F.gelu(self.ffn1(n2), approximate="tanh"))
-        x = x + ffn
-        return x
-
-
 class ReshadowOmegaModel(nn.Module):
     """
-    统一封装支柱 I (SymbolicAstEncoder) + 支柱 II (OpponentBeliefNet) + 支柱 III (ReshadowNet)：
-    原生同时覆盖主阶段动作、起手换牌 (Mulligan) 与结算期抉择 (PendingChoice + [CHOICE_CANDS])，
-    并配备训练期 KataGo 4维辅助预测头 (aux_head)。
+    Omega V5 (RNETv220) 统一模型：
+    - 支柱 I: 长度分桶 + 原生 SDPA + QK-Norm Deep Tree-Aware SymbolicAstEncoder
+    - 支柱 II: OpponentBeliefNet V5 (低秩原型 + 严格有界梯度 STE 槽位容量投影 + 独立风险特征)
+    - 支柱 III: 6 层 256d AdaLN / 每层独立实体关系偏置 Transformer 主干 + 3-Token 状态读出 (CLS+BEL+DECK)
+    - 支柱 IV: 2 层宽 FFN 双向关系 ActionSetBlock + act_in_norm + 30*tanh 软截断 + 残差化特权 Critic
     """
     def __init__(
         self,
@@ -427,18 +586,27 @@ class ReshadowOmegaModel(nn.Module):
         arch_version: int = DEFAULT_ARCH_VERSION,
     ):
         super().__init__()
+        if arch_version < 2:
+            raise ValueError("Legacy V1 architecture has been removed; ReshadowOmegaModel is V5-only (RNETv220).")
         self.d_model = d_model
         self.n_heads = n_heads
         self.n_layers = n_layers
-        self.arch_version = arch_version
+        self.arch_version = 5
+        self.omega_v4 = True
+        self.omega_v5 = True
+        self.sv2_rule_features = True
+        self.clan_deck_context = True
+        self.slot_capacity = True
+        self.register_buffer("omega_v5_mode", torch.tensor(True))
         self.ast_enc = SymbolicAstEncoder(ast_bank, d_model=d_model)
         num_cards = self.ast_enc.num_cards
         self.num_cards = num_cards
 
         self.feat_proj = nn.Linear(FEAT_DIM, d_model)
-        # 236.md 1.1：16 类实体区位独立 Embedding，彻底消除 zoneCode 1..15 线性幅值畸变（RNETv215）
-        self.zone_emb = nn.Embedding(16, d_model) if arch_version >= 2 else None
+        self.zone_emb = nn.Embedding(16, d_model)
         self.clan_emb = nn.Embedding(8, d_model)
+        nn.init.normal_(self.zone_emb.weight, std=0.05)
+        nn.init.normal_(self.clan_emb.weight, std=0.05)
 
         card_is_token = torch.zeros(num_cards, dtype=torch.bool)
         card_clan_idx = torch.zeros(num_cards, dtype=torch.long)
@@ -448,109 +616,253 @@ class ReshadowOmegaModel(nn.Module):
         self.register_buffer("card_is_token", card_is_token, persistent=False)
         self.register_buffer("card_clan_idx", card_clan_idx, persistent=False)
 
-        # OpponentBeliefNet B_phi (+ V2 AST semantic pooling & global context)
+        # OpponentBeliefNet V5
         self.bel_obs = nn.Linear(num_cards, d_model)
         self.bel_hid = nn.Linear(2 * d_model, d_model)
         self.bel_deck = nn.Linear(d_model, num_cards)
-        self.slot_feat_dim = FEAT_DIM - SLOT_FEAT_START
+        nn.init.constant_(self.bel_deck.bias, -2.30)
+        proj_mask = torch.ones((1, MAX_TOKENS, FEAT_DIM), dtype=torch.float32)
+        proj_mask[:, 0, CEMETERY_FEATURE_START:] = 0.0
+        self.register_buffer("_proj_feat_mask", proj_mask, persistent=False)
+        feat_zero_mask = proj_mask.clone()
+        feat_zero_mask[:, :, 0] = 0.0
+        self.register_buffer("_feat_input_mask", feat_zero_mask, persistent=False)
+        tok_seq = torch.arange(MAX_TOKENS, dtype=torch.long)
+        self.register_buffer("_mat_word_idx", tok_seq // 22, persistent=False)
+        self.register_buffer("_mat_bit_idx", tok_seq % 22, persistent=False)
+        prototypes = 8 * 4
+        self.bel_prototype_gate = nn.Linear(d_model, prototypes)
+        self.bel_prototypes = nn.Linear(prototypes, num_cards, bias=False)
+        self.bel_slot_risk = nn.Linear(3, d_model)
+        self.bel_ctx_out = nn.Linear(d_model, d_model, bias=False)
+        nn.init.normal_(self.bel_ctx_out.weight, std=0.02)
+        # 263.md 3.2：仅在前 2 层注入连续布局 [rel_layers, B, H, S, S] 实体关系偏置，后 4 层走纯布尔 FlashAttention2
+        self.rel_layers = min(2, n_layers)
+        self.entity_relation = nn.Embedding(16, self.rel_layers * n_heads)
+        nn.init.zeros_(self.entity_relation.weight)
+        self.register_buffer("entity_eye", torch.eye(MAX_TOKENS, dtype=torch.bool), persistent=False)
+        threat_ids = {tid for key, tid in ast_bank["tokenVocab"].items()
+                      if key.lower() in ("kw_storm", "act_kw_grant_storm")
+                      or key.lower().startswith(("act_damage_opponent_", "act_damage_any_all", "act_move_banished_"))
+                      or (key.lower().startswith("act_move_") and key.lower().endswith("_true"))}
+        threat = [any(token["typeId"] in threat_ids for token in card["tokens"]) for card in ast_bank["cards"]]
+        self.register_buffer("card_threat", torch.tensor(threat, dtype=torch.float32), persistent=False)
+        self.bel_history_proj = nn.Linear(d_model, d_model, bias=False)
+        nn.init.normal_(self.bel_history_proj.weight, std=0.02)
+        self.bel_card_query = nn.Linear(d_model, d_model, bias=False)
+        nn.init.normal_(self.bel_card_query.weight, std=0.02)
+        self.slot_feat_dim = LEGACY_FEAT_DIM - SLOT_FEAT_START
         self.bel_slot_feat = nn.Linear(self.slot_feat_dim, d_model)
-        if arch_version >= 2:
-            self.bel_sem_proj = nn.Linear(d_model, d_model)
-            self.bel_ctx_proj = nn.Linear(FEAT_DIM, d_model)
-            self.cond_proj = nn.Linear(FEAT_DIM, d_model)
-            self.deck_pool = DeckAttentionPool(d_model, n_queries=4)
-            self.blocks = nn.ModuleList([V2TransformerBlock(d_model, n_heads) for _ in range(n_layers)])
-            self.final_ln = RMSNorm(d_model, eps=1e-5)
-            self.action_attn = ActionSetAttention(d_model, n_heads=4)
-        else:
-            self.bel_sem_proj = None
-            self.bel_ctx_proj = None
-            self.cond_proj = None
-            self.deck_pool = None
-            self.blocks = nn.ModuleList([PreLnBlock(d_model, n_heads) for _ in range(n_layers)])
-            self.final_ln = nn.LayerNorm(d_model, eps=1e-5)
-            self.action_attn = None
+        self.bel_slot_query = nn.Linear(d_model, d_model)
+        self.bel_sem_proj = nn.Linear(d_model, d_model)
+        self.bel_ctx_proj = nn.Linear(FEAT_DIM, d_model)
+        self.cond_proj = nn.Linear(FEAT_DIM, d_model)
+        self.deck_pool = DeckAttentionPool(d_model, n_queries=4, state_conditioned=True)
+        self.blocks = nn.ModuleList([V2TransformerBlock(d_model, n_heads, n_layers=n_layers) for _ in range(n_layers)])
+        self.final_ln = RMSNorm(d_model, eps=1e-5)
+        self.action_blocks = nn.ModuleList([
+            ActionSetBlock(d_model, with_null_pointers=True),
+            ActionSetBlock(d_model, with_null_pointers=False),
+        ])
 
-        # Pointer + Tactical Edge Policy Head
+        # Pointer + Tactical Edge Policy Head (V5: 3-token ctx + act_in_norm + 2-layer ActionSetBlock)
         self.src_proj = nn.Linear(d_model, d_model)
         self.dst_proj = nn.Linear(d_model, d_model)
-        self.ctx_proj = nn.Linear(d_model, d_model)
+        self.ctx_proj = nn.Linear(3 * d_model, d_model)
         self.act_feat_proj = nn.Linear(ACT_FEAT_DIM, d_model)
         self.kind_emb = nn.Embedding(16, d_model)
+        nn.init.normal_(self.kind_emb.weight, std=0.05)
+        self.act_in_norm = RMSNorm(d_model, eps=1e-5)
         self.pol_hid = nn.Linear(d_model, d_model // 2)
         self.pol_out = nn.Linear(d_model // 2, 1)
-        # 232.md 维度1：零初始化二阶双线性战术交互缩放（src * dst），强化随从交换/关键词克制表达
-        self.bi_scale = nn.Parameter(torch.zeros(d_model)) if arch_version >= 2 else None
+        self.bi_scale = nn.Parameter(torch.zeros(d_model))
 
-        # WDL Value Head (100% 纯真实胜平负监督)
-        self.wdl_hid = nn.Linear(2 * d_model, d_model)
+        # WDL Value Head (V5: 读出 CLS + OPP_BELIEF_CTX + MY_DECK_CTX = 3*D)
+        self.wdl_hid = nn.Linear(3 * d_model, d_model)
         self.wdl_out = nn.Linear(d_model, 3)
 
-        # KataGo 式辅助监督头（仅训练期启用，推理导出裁剪零开销）
+        # 训练期辅助头（导出 RNETv220 时完全裁剪，推理零开销）
         self.aux_head = nn.Sequential(
-            nn.Linear(2 * d_model, d_model // 2),
+            nn.Linear(3 * d_model, d_model // 2),
             nn.SiLU(),
             nn.Linear(d_model // 2, 4),
         )
         self.transition_head = nn.Sequential(nn.Linear(d_model, d_model // 2), nn.SiLU(), nn.Linear(d_model // 2, 4))
-        # V2/V3 训练期专属头：暗手/牌库分离式 Cross-Attention 特权 Critic + HL-Gauss 分布辅助头（推理期零开销）
+        # V5 残差化特权 Critic：独立 DeckAttentionPool + 动态暗手槽特征投影 + kv_norm + 零初始化残差输出
+        self.priv_deck_pool = DeckAttentionPool(d_model, n_queries=4, state_conditioned=False)
+        self.priv_slot_proj = nn.Linear(self.slot_feat_dim, d_model, bias=False)
+        nn.init.normal_(self.priv_slot_proj.weight, std=0.02)
+        self.priv_kv_norm = RMSNorm(d_model, eps=1e-5)
         self.priv_cross_attn = nn.MultiheadAttention(d_model, num_heads=max(1, min(4, n_heads)), batch_first=True)
+        self.priv_query_pool = nn.Linear(d_model, 1, bias=False)
+        nn.init.zeros_(self.priv_query_pool.weight)
         self.priv_wdl_head = nn.Sequential(
-            nn.Linear(4 * d_model + 2, d_model),
+            nn.Linear(5 * d_model + 2, d_model),
             nn.SiLU(),
             nn.Linear(d_model, 3),
         )
+        nn.init.zeros_(self.priv_wdl_head[2].weight)
+        nn.init.zeros_(self.priv_wdl_head[2].bias)
         self.hl_gauss_head = nn.Sequential(
-            nn.Linear(2 * d_model, d_model // 2),
+            nn.Linear(3 * d_model, d_model // 2),
             nn.SiLU(),
-            nn.Linear(d_model // 2, 30),  # 15 bins life-margin + 15 bins rem-turns
+            nn.Linear(d_model // 2, 30),
         )
-        self._last_state_sum: Optional[torch.Tensor] = None
-        self._last_full_emb: Optional[torch.Tensor] = None
-        self._last_x_cls: Optional[torch.Tensor] = None
+
+    @property
+    def action_attn(self) -> ActionSetBlock:
+        return self.action_blocks[0]
+
+    def belief_candidates(self, opponent_clan, observed_bag, zero_shot_mask=None):
+        opp = opponent_clan.clamp(0, 7)[:, None]
+        clan = self.card_clan_idx[None, :]
+        allowed = ~self.card_is_token[None, :] & ((opp == 0) | (clan == 0) | (clan == opp))
+        if zero_shot_mask is not None:
+            allowed = allowed & ~zero_shot_mask.to(device=allowed.device, dtype=torch.bool)
+        return allowed & (observed_bag < 3)
+
+    def belief_slot_loss(self, logits, targets, candidates):
+        """V5 根治梯度爆炸：直接在原始 slot logits 上执行 log_softmax 交叉熵，支持紧凑 9 槽元组（省 86% 显存/算力）。"""
+        if logits is None or targets is None:
+            return self.bel_deck.weight.new_zeros((), dtype=torch.float32)
+        if isinstance(logits, tuple):
+            compact_logits, compact_order, compact_active = logits
+            logits_f = compact_logits.float()
+            targets_sel = targets.gather(1, compact_order)
+            safe = targets_sel.clamp(0, self.num_cards - 1)
+            valid = compact_active & (targets_sel >= 0) & (targets_sel < self.num_cards) & candidates.gather(1, safe)
+        else:
+            logits_f = logits[:, :targets.shape[1]].float()
+            safe = targets.clamp(0, self.num_cards - 1)
+            valid = (targets >= 0) & (targets < self.num_cards) & candidates.gather(1, safe)
+        denom = valid.sum().clamp_min(1).float()
+        cand_mask = candidates[:, None, :]
+        has_cand = cand_mask.any(dim=-1, keepdim=True)
+        safe_cand = torch.where(has_cand, cand_mask, torch.ones_like(cand_mask))
+        masked = logits_f.masked_fill(~safe_cand, -1e9)
+        log_p = F.log_softmax(masked, dim=-1)
+        chosen = log_p.gather(-1, safe.unsqueeze(-1)).squeeze(-1)
+        cand_f = cand_mask.float()
+        mean_cand = log_p.masked_fill(~cand_mask, 0.0).sum(dim=-1) / cand_f.sum(dim=-1).clamp_min(1.0)
+        per_slot = -((1.0 - 1e-3) * chosen + 1e-3 * mean_cand)
+        return (per_slot * valid.float()).sum() / denom
+
+    def slot_log_probabilities(self, logits, candidates=None):
+        logits = logits.float()
+        if candidates is not None:
+            has_cand = candidates.any(dim=-1, keepdim=True)
+            safe_cand = torch.where(has_cand, candidates, torch.ones_like(candidates))
+            logits = logits.masked_fill(~safe_cand, -1e9)
+        return F.log_softmax(logits, dim=-1)
+
+    @staticmethod
+    def project_deck_posterior(posterior, max_rem, candidates, total_hidden_cap=None):
+        """Project opponent deck posterior onto the feasible box [0, max_rem] and total remaining deck capacity."""
+        proj = posterior.float().clamp_min(0.0).minimum(max_rem.float()) * candidates.float()
+        if total_hidden_cap is not None:
+            cap = total_hidden_cap.float().clamp_min(0.0).unsqueeze(-1)
+            total = proj.sum(dim=-1, keepdim=True)
+            scale = (cap / total.clamp_min(1e-20)).clamp(max=1.0)
+            proj = proj * scale
+        return proj
+
+    @staticmethod
+    def project_slot_capacity(logits, active_slots, capacities, candidates, total_hidden_cap=None, rounds=3):
+        """3 轮容量水填充分配（前向与 C# SIMD 逐位一致；反向复用单次 FP32 softmax STE，避免重复计算）。"""
+        need_grad = torch.is_grad_enabled() and logits.requires_grad
+        active_cand = active_slots[:, :, None] & candidates[:, None, :]
+        if need_grad:
+            has_c = candidates[:, None, :].any(dim=-1, keepdim=True)
+            safe_c = torch.where(has_c, candidates[:, None, :], torch.ones_like(candidates[:, None, :]))
+            base_probs = F.softmax(logits.float().masked_fill(~safe_c, -1e9), dim=-1).masked_fill(~active_cand, 0.0)
+        with torch.no_grad():
+            eff_caps = capacities.float().clamp_min(0.0) * candidates.float()
+            if total_hidden_cap is not None:
+                cap = total_hidden_cap.float().clamp_min(0.0).unsqueeze(-1)
+                eff_caps = eff_caps * (cap / eff_caps.sum(dim=-1, keepdim=True).clamp_min(1e-20)).clamp(max=1.0)
+            if need_grad:
+                probabilities = base_probs.detach()
+            else:
+                masked_no_grad = logits.float().masked_fill(~candidates[:, None, :], -1e9)
+                probabilities = masked_no_grad.softmax(dim=-1).masked_fill(~active_cand, 0.0)
+            projected = torch.zeros_like(probabilities)
+            for step in range(rounds):
+                if step == 0:
+                    caps = eff_caps
+                else:
+                    rem = (eff_caps - projected.sum(dim=1)).clamp_min(0.0)
+                    caps = torch.where(rem > 1e-6, rem, torch.zeros_like(rem))
+                proposed = probabilities
+                if step > 0:
+                    weights = probabilities * (caps[:, None, :] > 1e-6)
+                    denom = weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+                    proposed = (weights / denom) * (1.0 - projected.sum(dim=-1, keepdim=True)).clamp_min(0.0)
+                mass = proposed.sum(dim=1)
+                over_capacity = (mass > caps) & (mass > 1e-12)
+                safe_mass = torch.where(over_capacity, mass.clamp_min(1e-12), 1.0)
+                scale = torch.where(over_capacity, torch.where(caps > 0.0, caps / safe_mass, 0.0), 1.0)
+                projected = projected + proposed * scale[:, None, :]
+        if need_grad:
+            return projected + (base_probs - base_probs.detach())
+        return projected
+
+    @staticmethod
+    def belief_deck_loss(logits, target_bag, observed_bag, candidates):
+        remaining = (3.0 - observed_bag.float()).clamp_min(1.0)
+        fractions = (target_bag.float() / remaining).clamp(0.0, 1.0)
+        loss = F.binary_cross_entropy_with_logits(
+            logits.float(), fractions, reduction="none")
+        return (loss * candidates).sum() / candidates.sum().clamp_min(1)
 
     def compute_privileged_wdl(
         self,
         true_opp_hid_bag: torch.Tensor,
         true_slot_cards: Optional[torch.Tensor] = None,
+        detach_public: bool = False,
+        *,
+        context: CriticContext,
     ) -> torch.Tensor:
-        """训练期分离式特权价值头：将对手真实暗手 Token 与剩余暗牌库分离后做 Cross-Attention，大幅降低 Critic 方差。"""
-        assert self._last_state_sum is not None and self._last_full_emb is not None and self._last_x_cls is not None
-        full_emb = self._last_full_emb.detach()
+        """V5 残差化特权价值头：独立 DeckAttentionPool + kv_norm + Cross-Attention + 残差输出。"""
+        full_emb = context.card_embeddings.detach()
         bag = true_opp_hid_bag.to(dtype=full_emb.dtype, device=full_emb.device)
         bsz = bag.shape[0]
         if true_slot_cards is not None:
             slots = true_slot_cards.to(device=full_emb.device, dtype=torch.long)
             valid_h = (slots >= 0) & (slots < self.num_cards)
             safe_slots = slots.clamp(0, self.num_cards - 1)
-            # 从 true_opp_hid_bag 中扣除真实暗手，得到纯剩余暗牌库
             hand_bag = torch.zeros_like(bag)
             hand_bag.scatter_add_(1, safe_slots, valid_h.to(bag.dtype))
             deck_only_bag = (bag - hand_bag).clamp_min(0.0)
-            hand_cnt = valid_h.float().sum(dim=-1, keepdim=True)
+            hand_cnt = valid_h.to(full_emb.dtype).sum(dim=-1, keepdim=True)
             deck_cnt = deck_only_bag.sum(dim=-1, keepdim=True)
-            deck_sem = torch.matmul(deck_only_bag, full_emb) / deck_cnt.clamp_min(1.0)
-            # 最多取前 12 个有效暗手槽 + 1 个剩余牌库摘要 Token 做 Cross-Attention
+            deck_sem = self.priv_deck_pool(deck_only_bag, full_emb)
             max_h = min(12, slots.shape[1])
-            # 将有效槽排在前面以最小化计算量
-            order_h = valid_h.to(torch.int64).argsort(dim=-1, descending=True)[:, :max_h]
+            order_h = torch.topk(valid_h.to(torch.int8), k=max_h, dim=-1, largest=True, sorted=False).indices
             h_ids = safe_slots.gather(1, order_h)
             h_valid = valid_h.gather(1, order_h)
-            h_toks = full_emb[h_ids]  # [B, max_h, D]
-            kv = torch.cat([deck_sem.unsqueeze(1), h_toks], dim=1)  # [B, 1+max_h, D]
+            h_toks = full_emb[h_ids]
+            if context.slot_feats is not None:
+                h_sf = context.slot_feats.gather(
+                    1, order_h.unsqueeze(-1).expand(-1, -1, self.slot_feat_dim)
+                ).to(h_toks.dtype)
+                h_toks = h_toks + self.priv_slot_proj(h_sf)
+            kv = self.priv_kv_norm(torch.cat([deck_sem.unsqueeze(1), h_toks], dim=1))
             kv_pad = torch.cat([torch.zeros((bsz, 1), dtype=torch.bool, device=full_emb.device), ~h_valid], dim=1)
         else:
             hand_cnt = torch.zeros((bsz, 1), dtype=full_emb.dtype, device=full_emb.device)
             deck_cnt = bag.sum(dim=-1, keepdim=True)
-            deck_sem = torch.matmul(bag, full_emb) / deck_cnt.clamp_min(1.0)
-            kv = deck_sem.unsqueeze(1)
+            deck_sem = self.priv_deck_pool(bag, full_emb)
+            kv = self.priv_kv_norm(deck_sem.unsqueeze(1))
             kv_pad = torch.zeros((bsz, 1), dtype=torch.bool, device=full_emb.device)
 
-        q = self._last_x_cls.detach().to(dtype=full_emb.dtype).unsqueeze(1)  # [B, 1, D]
+        q = context.queries.detach().to(dtype=full_emb.dtype)
         attn_ctx, _ = self.priv_cross_attn(q, kv, kv, key_padding_mask=kv_pad, need_weights=False)
-        attn_ctx = attn_ctx.squeeze(1)
-        # 主干梯度隔离（0.1x）：既允许极轻微共享表征塑形，又不让特权信号扭曲公开策略主干
-        pub_sum = self._last_state_sum.detach() + 0.1 * (self._last_state_sum - self._last_state_sum.detach())
+        scores = self.priv_query_pool(q + attn_ctx).squeeze(-1).float().masked_fill(~context.query_mask, -1e9)
+        weights = scores.softmax(dim=-1).masked_fill(~context.query_mask, 0.0)
+        attn_ctx = (attn_ctx * weights[:, :, None].to(attn_ctx.dtype)).sum(dim=1)
+        pub_sum = context.state_sum.detach()
+        if not detach_public:
+            pub_sum = pub_sum + 0.1 * (context.state_sum - pub_sum)
         priv_in = torch.cat([
             pub_sum,
             attn_ctx,
@@ -558,13 +870,65 @@ class ReshadowOmegaModel(nn.Module):
             (hand_cnt / 9.0).clamp(0.0, 1.5),
             (deck_cnt / 40.0).clamp(0.0, 1.5),
         ], dim=-1)
-        return self.priv_wdl_head(priv_in)
+        return context.pub_wdl_logits.detach().to(priv_in.dtype) + self.priv_wdl_head(priv_in)
 
-    def compute_hl_gauss_logits(self) -> Tuple[torch.Tensor, torch.Tensor]:
+    def compute_hl_gauss_logits(self, context: CriticContext) -> Tuple[torch.Tensor, torch.Tensor]:
         """训练期 HL-Gauss 分布辅助头，返回 (life_margin_logits[B,15], rem_turns_logits[B,15])。"""
-        assert self._last_state_sum is not None
-        out = self.hl_gauss_head(self._last_state_sum)
+        out = self.hl_gauss_head(context.state_sum)
         return out[:, :15], out[:, 15:]
+
+    def _critic_context(self, state_sum, full_emb, x, pad_mask, entity_feats, pub_wdl_logits):
+        valid = ~pad_mask
+        zones = entity_feats[:, :, 0]
+        crests = (zones == 8) | (zones == 9)
+        ex_area = (zones == 10) | (zones == 13)
+        visible = valid & ((zones <= 4) | (zones == 6) | (zones == 7) | crests | ex_area)
+        size = min(x.shape[1], 44)
+        priority = torch.where(visible, torch.where(crests | (zones <= 3), 2, 1), 0).to(torch.int8)
+        indices = torch.topk(priority, k=size, dim=1, largest=True, sorted=False).indices
+        queries = x.gather(1, indices.unsqueeze(-1).expand(-1, -1, x.shape[-1]))
+        slot_feats = entity_feats[:, :, SLOT_FEAT_START:LEGACY_FEAT_DIM].detach()
+        return CriticContext(state_sum, full_emb, queries, visible.gather(1, indices), pub_wdl_logits, slot_feats)
+
+    def _entity_attention_bias(self, feats):
+        owner = feats[:, :, 1]
+        atk = feats[:, :, 4]
+        hp = feats[:, :, 5]
+        is_follower = feats[:, :, 7] > .5
+        super_evo = feats[:, :, 11] > .5
+        ward = (feats[:, :, 12] > .5) & (feats[:, :, 18] <= .5)
+        bane = feats[:, :, 15] > .5
+        barrier = feats[:, :, 16] > .5
+        immune = feats[:, :, 31] > .5
+        cannot_destroy = feats[:, :, 46] > .5
+        board = ((feats[:, :, 0] == 6) | (feats[:, :, 0] == 7)) & is_follower
+        same = owner[:, :, None] == owner[:, None, :]
+        damage = torch.where(feats[:, :, 32] > .5, hp, atk)
+        # 反解 DamageCapFeature (feats[:, :, 54] = ln(cap + 2) / 3.5)，精确截断交战伤害与必杀判定
+        cap_feat = feats[:, :, 54]
+        has_cap = cap_feat > 1e-6
+        cap_val = ((torch.exp(cap_feat.float() * 3.5) - 2.0).clamp_min(0.0) / 10.0).to(damage.dtype)
+        eff_src_dmg = torch.where(has_cap[:, None, :], torch.minimum(damage[:, :, None], cap_val[:, None, :]), damage[:, :, None])
+        eff_tgt_dmg = torch.where(has_cap[:, :, None], torch.minimum(damage[:, None, :], cap_val[:, :, None]), damage[:, None, :])
+        target_protected = barrier | immune
+        # V5 修复：cannot_destroy 只防必杀 (Bane) 与能力破坏，不防战斗伤害减血致死；超进化免伤仅在行动方回合生效
+        viewer_active = (feats[:, 1, 31] > .5).unsqueeze(1)
+        is_active_owner = torch.where(viewer_active, owner > 0, owner < 0)
+        source_protected = barrier | immune | (super_evo & is_active_owner)
+        source_bane_lethal = bane[:, :, None] & (eff_src_dmg > 1e-6) & ~cannot_destroy[:, None, :]
+        can_kill = (((eff_src_dmg + 1e-6 >= hp[:, None, :]) | source_bane_lethal)
+                    & (hp[:, None, :] > 0) & (~target_protected[:, None, :]))
+        target_bane_lethal = bane[:, None, :] & (eff_tgt_dmg > 1e-6) & ~cannot_destroy[:, :, None]
+        survives = ((hp[:, :, None] > eff_tgt_dmg + 1e-6) & (~target_bane_lethal)) | source_protected[:, :, None]
+        board_pair = board[:, :, None] & board[:, None, :]
+        combat = 2 * can_kill.long() + 4 * survives.long() + 8 * ward[:, None, :].long()
+        diagonal = self.entity_eye[:board.shape[1], :board.shape[1]]
+        friendly = torch.where(diagonal, 1, torch.where(ward[:, None, :], 5, 3))
+        keys = torch.where(same, friendly, combat) * board_pair
+        bsz, seq_len = keys.shape[:2]
+        # [B, S, S, rel_layers * H] -> [rel_layers, B, H, S, S] (每层 relation[li] 严格连续，减少 3× 显存)
+        bias = self.entity_relation(keys) * board_pair.unsqueeze(-1).to(self.entity_relation.weight.dtype)
+        return bias.view(bsz, seq_len, seq_len, self.rel_layers, self.n_heads).permute(3, 0, 4, 1, 2).contiguous()
 
     def encode_state(
         self,
@@ -581,11 +945,18 @@ class ReshadowOmegaModel(nn.Module):
         output_mode: int = 0,
         hidden_positions: Optional[torch.Tensor] = None,
         apply_id_dropout: Optional[bool] = None,
+        return_context: bool = False,
+        compute_aux: bool = True,
+        override_deck_posterior: Optional[torch.Tensor] = None,
+        detach_heads: bool = False,
+        compact_slot_output: bool = False,
+        deck_drop_mask: Optional[torch.Tensor] = None,
     ):
-        """运行信念网 + 实体 Transformer 主干 + 价值头，返回可供多前缀/宽动作复用的隐表示 x。"""
-        if output_mode not in (0, 1, 2) or (training_mode and (output_mode or hidden_positions is not None)):
+        """V5 前向：信念网 + 每层关系偏置 Transformer 主干 + 3-Token WDL/Aux 价值头。"""
+        if output_mode not in (0, 1, 2, 3) or (training_mode and (output_mode or hidden_positions is not None)):
             raise ValueError("Conditional inference outputs cannot change the training contract")
         bsz, seq_len, _ = entity_feats.shape
+        projection_feats = entity_feats * self._proj_feat_mask[:, :seq_len]
         use_id_drop = training_mode if apply_id_dropout is None else bool(apply_id_dropout)
         if precomputed_tables is not None:
             ast_only_emb, full_emb = precomputed_tables
@@ -594,150 +965,183 @@ class ReshadowOmegaModel(nn.Module):
                 training_mode=use_id_drop, zero_shot_mask=zero_shot_mask
             )
 
-        # 1. Opponent Belief Net (+ V2 AST semantic pooling & global context)
+        # 1. Opponent Belief Net V5
+        keep_bel = None
+        if use_id_drop and self.ast_enc.id_dropout > 0:
+            keep_bel = torch.rand(self.num_cards, device=obs_opp_bag.device) >= self.ast_enc.id_dropout
         obs_norm = obs_opp_bag / 3.0
+        if keep_bel is not None:
+            obs_norm = obs_norm * (keep_bel.unsqueeze(0).to(obs_norm.dtype) / (1.0 - self.ast_enc.id_dropout))
         bel_obs_v = self.bel_obs(obs_norm)
-        if self.bel_sem_proj is not None and self.bel_ctx_proj is not None:
-            obs_cnt = obs_opp_bag.sum(dim=-1, keepdim=True).clamp_min(1.0)
-            obs_sem = torch.matmul(obs_opp_bag, ast_only_emb) / obs_cnt
-            bel_obs_v = bel_obs_v + self.bel_sem_proj(obs_sem) + self.bel_ctx_proj(entity_feats[:, 0, :])
-        bel_in = torch.cat([self.clan_emb(opp_clan_idx.clamp(0, 7)), bel_obs_v], dim=-1)
+        obs_cnt = obs_opp_bag.sum(dim=-1, keepdim=True).clamp_min(1.0).to(ast_only_emb.dtype)
+        obs_sem = torch.matmul(obs_opp_bag.to(ast_only_emb.dtype), ast_only_emb) / obs_cnt
+        bel_obs_v = bel_obs_v + self.bel_sem_proj(obs_sem) + self.bel_ctx_proj(projection_feats[:, 0, :])
+
+        zone = entity_feats[:, :, 0]
+        on_board = zone == 7
+        in_history = zone == 12
+        public_card = (on_board | in_history) & ~pad_mask & (card_indices != -1)
+        raw_card = torch.where(card_indices >= 0, card_indices, -2 - card_indices)
+        public_ast = ast_only_emb[raw_card.clamp(0, self.num_cards - 1)]
+        recency = (1.25 - entity_feats[:, :, 9] + 0.25 * entity_feats[:, :, 10]).clamp_min(0.0)
+        weights = torch.where(in_history, recency, 1.0) * public_card
+        history = (public_ast * weights[:, :, None]).sum(dim=1) / weights.sum(dim=1, keepdim=True).clamp_min(1.0)
+        bel_obs_v = bel_obs_v + self.bel_history_proj(history)
+
+        clan_vec = self.clan_emb(opp_clan_idx.clamp(0, 7))
+        bel_in = torch.cat([clan_vec, bel_obs_v], dim=-1)
         bel_h = F.silu(self.bel_hid(bel_in))
-        deck_post_logits = self.bel_deck(bel_h)
+        if keep_bel is not None:
+            inv_keep = 1.0 / max(1e-6, 1.0 - self.ast_enc.id_dropout)
+            semantic_weight = (ast_only_emb @ self.bel_card_query.weight) / math.sqrt(self.d_model)
+            weights_b = semantic_weight + self.bel_deck.weight * (keep_bel[:, None].to(self.bel_deck.weight.dtype) * inv_keep)
+            bias_b = torch.where(keep_bel, self.bel_deck.bias, -2.30)
+            deck_post_logits = F.linear(bel_h, weights_b, bias_b)
+        else:
+            deck_post_logits = F.linear(bel_h, self.deck_belief_weight(ast_only_emb), self.bel_deck.bias)
+
+        clan = opp_clan_idx.clamp(0, 7)
+        gate_logits = self.bel_prototype_gate(bel_h).reshape(bsz, 8, 4)[
+            torch.arange(bsz, device=bel_h.device), clan
+        ]
+        mixture = gate_logits.float().softmax(-1).to(bel_h.dtype)
+        # 265.md §3.3.10：按职业切片 bmm，消除 8x 零列稠密矩阵乘
+        proto_w = self.bel_prototypes.weight.to(bel_h.dtype).reshape(self.num_cards, 8, 4).permute(1, 2, 0)[clan]
+        proto_logits = torch.bmm(mixture.unsqueeze(1), proto_w).squeeze(1)
+        if keep_bel is not None:
+            proto_logits = proto_logits * (keep_bel.unsqueeze(0).to(proto_logits.dtype) / max(1e-6, 1.0 - self.ast_enc.id_dropout))
+        deck_post_logits = deck_post_logits + proto_logits
+
         max_rem = (3.0 - obs_opp_bag).clamp(min=0.0)
-        # 合法构筑卡掩码：训练损失只在「非衍生卡且属于敌方职业或中立」的列上回传梯度，
-        # 若前向不同步施加同一掩码，那 ~45 张衍生卡与 6 个外职业卡的 bel_deck 行就是
-        # 零梯度噪声权重（bias≈0 → sigmoid(0)*3 = 1.5，远高于 0.02 阈值），
-        # 会把它们全部混进暗牌槽位的 slot_probs / exp_emb，污染整条主干表征。
-        # 加上掩码后这些列的 deck_posterior 恒为 0 < 0.02，在 valid_c 中自动判 False，
-        # 从而 100% 物理剔除；同时 prior_log 用 +1e-4 保底，不会产生 NaN/Inf。
-        opp_c = opp_clan_idx.clamp(0, 7).unsqueeze(1)                       # [B, 1]
-        card_c = self.card_clan_idx.unsqueeze(0)                            # [1, C]
-        clan_ok = (opp_c == 0) | (card_c == 0) | (card_c == opp_c)          # [B, C]
-        constructible_mask = (~self.card_is_token.unsqueeze(0)) & clan_ok   # [B, C]
-        candidate_holdout = None
+        opp_c = clan.unsqueeze(1)
+        card_c = self.card_clan_idx.unsqueeze(0)
+        clan_ok = (opp_c == 0) | (card_c == 0) | (card_c == opp_c)
+        constructible_mask = (~self.card_is_token.unsqueeze(0)) & clan_ok
         if zero_shot_mask is not None:
             candidate_holdout = zero_shot_mask.to(device=deck_post_logits.device, dtype=torch.bool)
             constructible_mask = constructible_mask & (~candidate_holdout.unsqueeze(0))
-        deck_posterior = (torch.sigmoid(deck_post_logits) * max_rem) * constructible_mask.to(deck_post_logits.dtype)
+        deck_posterior = (torch.sigmoid(deck_post_logits.float()) * max_rem.float()) * constructible_mask.float()
+        if override_deck_posterior is not None:
+            ov = override_deck_posterior.to(device=deck_posterior.device, dtype=torch.float32).clamp_min(0.0)
+            deck_posterior = torch.minimum(ov, max_rem.float()) * constructible_mask.float()
 
-        # 2. Initial Entity Embeddings（V3.3：zone_emb 替代连续标量 zoneCode，进入 feat_proj 前将第 0 维置 0）
-        if self.zone_emb is not None:
-            zone_ids = entity_feats[:, :, 0].round().long().clamp(0, 15)
-            ef_no_zone = entity_feats.clone()
-            ef_no_zone[:, :, 0] = 0.0
-            x = self.feat_proj(ef_no_zone) + self.zone_emb(zone_ids)  # [B, S, D]
-        else:
-            x = self.feat_proj(entity_feats)  # [B, S, D]
+        # 2. Initial Entity Embeddings
+        zone_ids = entity_feats[:, :, 0].round().long().clamp(0, 15)
+        x = self.feat_proj(entity_feats * self._feat_input_mask[:, :seq_len]) + self.zone_emb(zone_ids)
 
-        # Token 2: [MY_DECK_CTX] V2 Multi-Query Attention Pool (or v1 MeanPool)
-        if self.deck_pool is not None:
-            my_deck_vec = self.deck_pool(own_deck_bag, full_emb)
-        else:
-            deck_sum = torch.matmul(own_deck_bag, full_emb)
-            deck_cnt = own_deck_bag.sum(dim=-1, keepdim=True).clamp(min=1.0)
-            my_deck_vec = deck_sum / deck_cnt
-        x = x.clone()
+        my_deck_vec = self.deck_pool(own_deck_bag, full_emb, projection_feats[:, 0])
+        if deck_drop_mask is not None:
+            eligible = entity_feats[:, 0, 24] < 0.1
+            drop_deck = deck_drop_mask.to(device=x.device, dtype=torch.bool) & eligible
+            scale_val = 1.0 / max(1e-6, 1.0 - float(wdl_deck_dropout)) if wdl_deck_dropout > 0.0 else 1.0
+            scale = torch.where(eligible, my_deck_vec.new_tensor(scale_val), my_deck_vec.new_tensor(1.0))
+            my_deck_vec = my_deck_vec.masked_fill(drop_deck[:, None], 0.0) * scale[:, None]
+        elif training_mode and wdl_deck_dropout > 0.0:
+            eligible = entity_feats[:, 0, 24] < 0.1
+            drop_deck = (torch.rand((bsz,), device=x.device) < wdl_deck_dropout) & eligible
+            scale = torch.where(eligible, my_deck_vec.new_tensor(1.0 / max(1e-6, 1.0 - wdl_deck_dropout)), my_deck_vec.new_tensor(1.0))
+            my_deck_vec = my_deck_vec.masked_fill(drop_deck[:, None], 0.0) * scale[:, None]
         x[:, 2, :] = x[:, 2, :] + my_deck_vec
+        ids = entity_feats[:, 0, CEMETERY_FEATURE_START:].long() - 1
+        valid_cem = (ids >= 0) & (ids < self.num_cards)
+        safe_cem = ids.clamp(0, self.num_cards - 1)
+        cemetery_emb = ast_only_emb[safe_cem] * valid_cem[:, :, None]
+        x[:, 2] = x[:, 2] + 0.5 * cemetery_emb[:, :2].sum(dim=1)
+        x[:, 1] = x[:, 1] + 0.5 * cemetery_emb[:, 2:].sum(dim=1) + self.bel_ctx_out(bel_h)
 
-        # Known normal cards (card_indices >= 0)
         norm_mask = (card_indices >= 0) & (~pad_mask)
-        graph_safe = not training_mode and getattr(self, "graph_safe_inference", False)
-        if graph_safe or norm_mask.any():
-            safe_idx = card_indices.clamp(0, self.num_cards - 1)
-            x = torch.where(norm_mask.unsqueeze(-1), x + full_emb[safe_idx], x)
+        safe_idx = card_indices.clamp(0, self.num_cards - 1)
+        x = torch.where(norm_mask.unsqueeze(-1), x + full_emb[safe_idx], x)
 
-        # Zero-shot AST-only cards (card_indices <= -2): 统一经由 full_norm 对齐至主干网络训练期的 res=0 表征空间
         zs_mask = (card_indices <= -2) & (~pad_mask)
-        if graph_safe or zs_mask.any():
-            zs_idx = (-2 - card_indices).clamp(0, self.num_cards - 1)
-            zs_full_ast = self.ast_enc.full_norm(ast_only_emb[zs_idx])
-            x = torch.where(zs_mask.unsqueeze(-1), x + zs_full_ast, x)
+        zs_idx = (-2 - card_indices).clamp(0, self.num_cards - 1)
+        zs_table = getattr(self, "inference_zs_table", None)
+        if zs_table is None:
+            zs_table = self.ast_enc.full_norm(ast_only_emb)
+        x = torch.where(zs_mask.unsqueeze(-1), x + zs_table[zs_idx], x)
 
-        # Hidden opponent hand slots (card_indices == -1 and token_type == 5.0)
+        # Hidden opponent hand slots (V5: 根治梯度爆炸 — 有界 prior_log + STE 投影 + detach 风险统计 + raw logits 监督)
         opp_hid_mask = (card_indices == -1) & (~pad_mask) & ((entity_feats[:, :, 0] - 5.0).abs() < 0.1)
         slot_logits_all = None
-        if graph_safe or opp_hid_mask.any():
-            if hidden_positions is None:
-                slot_f4 = entity_feats[:, :, SLOT_FEAT_START:FEAT_DIM]
+        compact_order = None
+        compact_active = None
+        if hidden_positions is None:
+            k_hid = min(9, seq_len)
+            compact_order = torch.topk(opp_hid_mask.to(torch.int8), k=k_hid, dim=1, largest=True, sorted=False).indices
+            compact_active = opp_hid_mask.gather(1, compact_order)
+        if seq_len > 0:
+            if hidden_positions is not None:
+                slot_f4 = entity_feats[:, :, SLOT_FEAT_START:LEGACY_FEAT_DIM].gather(
+                    1, hidden_positions.clamp_min(0).unsqueeze(-1).expand(-1, -1, self.slot_feat_dim))
             else:
-                slot_f4 = entity_feats.gather(1, hidden_positions.clamp_min(0).unsqueeze(-1).expand(-1, -1, FEAT_DIM))[:, :, SLOT_FEAT_START:FEAT_DIM]
-            slot_q = F.silu(self.bel_slot_feat(slot_f4)) + bel_h.unsqueeze(1)  # [B, S, D]
+                slot_f4 = entity_feats[:, :, SLOT_FEAT_START:LEGACY_FEAT_DIM].gather(
+                    1, compact_order.unsqueeze(-1).expand(-1, -1, self.slot_feat_dim))
+            slot_q = self.bel_slot_query(F.silu(self.bel_slot_feat(slot_f4)) + bel_h.unsqueeze(1))
             raw_dots = torch.matmul(slot_q, ast_only_emb.t()) / math.sqrt(self.d_model)
-            prior_log = torch.log(deck_posterior.unsqueeze(1) + 1e-4)
-            unmasked_slot_logits = raw_dots + prior_log
-            valid_c = (deck_posterior >= 0.02).unsqueeze(1)
-            neg_inf_s = -1e4 if raw_dots.dtype in (torch.float16, torch.bfloat16) else -1e9
-            if candidate_holdout is not None:
-                # Held-out semantics must not enter a negative slot class or
-                # the expected hidden-card embedding, even with no positive
-                # occurrences in any trajectory. Keep inference unmasked when
-                # no training holdout is supplied.
-                unmasked_slot_logits = unmasked_slot_logits.masked_fill(candidate_holdout.view(1, 1, -1), neg_inf_s)
-            masked_slot_logits = unmasked_slot_logits.masked_fill(~valid_c, neg_inf_s)
-            slot_probs = F.softmax(masked_slot_logits, dim=-1)
-            slot_probs = slot_probs.masked_fill(~valid_c, 0.0)
-            # 训练期返回未截断对数似然，防止后验 <0.02 的真实暗牌槽位因 -1e4 硬掩码与 clamp 陷入零梯度死区
-            if output_mode == 0:
-                if hidden_positions is None:
-                    slot_logits_all = unmasked_slot_logits if training_mode else masked_slot_logits
+            # 265.md §3.1.3：平滑加性 1e-3 替代硬 clamp_min(1e-3)，消除 <1e-3 梯度死区并保持 1e3 梯度上界（与 C# SIMD 同步）
+            prior_log = torch.log(deck_posterior + 1e-3).unsqueeze(1)
+            unmasked_slot_logits = (raw_dots.float() + prior_log).clamp(-30.0, 30.0)
+            active = (hidden_positions >= 0) if hidden_positions is not None else compact_active
+            base_candidates = constructible_mask & (max_rem > 0)
+            candidates = base_candidates & (deck_posterior > 0.0)
+            slot_probs = self.project_slot_capacity(unmasked_slot_logits, active, deck_posterior, candidates, rounds=3)
+            if output_mode == 0 and hidden_positions is None and not compact_slot_output:
+                # 264.md P0-7a：推理/覆写期保留 260 deck_posterior > 0.0 对齐，训练期放宽至 base_candidates 杜绝 1e9 零梯度尖峰
+                report_candidates = candidates if (not training_mode or override_deck_posterior is not None) else base_candidates
+                reported_slot_logits = unmasked_slot_logits.masked_fill(~report_candidates[:, None, :], -1e9)
+                if training_mode:
+                    slot_logits_all = (reported_slot_logits, compact_order, compact_active)
                 else:
-                    slot_logits_all = torch.zeros((bsz, seq_len, self.num_cards), device=x.device, dtype=masked_slot_logits.dtype)
-                    slot_logits_all.scatter_add_(1, hidden_positions.clamp_min(0).unsqueeze(-1).expand(-1, -1, self.num_cards),
-                        masked_slot_logits.masked_fill((hidden_positions < 0).unsqueeze(-1), 0))
-            exp_emb = torch.matmul(slot_probs, full_emb)
-            if hidden_positions is None:
-                x = torch.where(opp_hid_mask.unsqueeze(-1), x + exp_emb, x)
-            else:
+                    slot_logits_all = reported_slot_logits.new_full((bsz, seq_len, self.num_cards), -1e9)
+                    slot_logits_all = slot_logits_all.scatter(
+                        1, compact_order.unsqueeze(-1).expand(-1, -1, self.num_cards),
+                        reported_slot_logits.masked_fill(~compact_active.unsqueeze(-1), -1e9),
+                    )
+            slot_probs_d = slot_probs.to(full_emb.dtype)
+            exp_emb = torch.matmul(slot_probs_d, full_emb)
+            # 风险统计量使用 detach 后的概率，彻底消除 xlogy(0, 1e-7) 与 max 次梯度尖峰
+            sp_det = slot_probs.detach()
+            unknown = (1.0 - sp_det.sum(dim=-1)).clamp_min(0.0)
+            entropy = -(torch.special.xlogy(sp_det, sp_det.clamp_min(1e-7)).sum(dim=-1)
+                        + torch.special.xlogy(unknown, unknown.clamp_min(1e-7))) / math.log(self.num_cards + 1)
+            top_prob, top_id = sp_det.max(dim=-1)
+            threat_mass = sp_det.to(full_emb.dtype) @ self.card_threat.to(full_emb.dtype)
+            risk = self.bel_slot_risk(torch.stack((entropy.to(full_emb.dtype), top_prob.to(full_emb.dtype), threat_mass), dim=-1))
+            mix = (0.5 * top_prob).to(full_emb.dtype).unsqueeze(-1)
+            hard = full_emb[top_id]
+            if torch.is_grad_enabled():
+                hard = hard.detach() + exp_emb - exp_emb.detach()
+            exp_emb = exp_emb * (1.0 - mix) + hard * mix + risk
+            if output_mode == 0 and hidden_positions is not None:
+                slot_logits_all = (top_prob, top_id)
+            elif output_mode == 0 and compact_slot_output:
+                slot_logits_all = (top_prob, top_id, compact_order, compact_active)
+            if hidden_positions is not None:
                 x.scatter_add_(1, hidden_positions.clamp_min(0).unsqueeze(-1).expand(-1, -1, self.d_model),
                     exp_emb.masked_fill((hidden_positions < 0).unsqueeze(-1), 0).to(x.dtype))
+            else:
+                x = x.scatter_add(1, compact_order.unsqueeze(-1).expand(-1, -1, self.d_model),
+                    exp_emb.masked_fill(~compact_active.unsqueeze(-1), 0).to(x.dtype))
 
-        # 3. Pre-LN Transformer Backbone (训练期若对主阶段样本触发 wdl_deck_dropout，同步在注意力掩码中隔离 Token 2 [MY_DECK_CTX] 以物理阻断 [CLS_GLOBAL] 偷记牌表签名)
-        drop_deck_mask = None
-        backbone_pad = pad_mask
-        if training_mode and wdl_deck_dropout > 0.0:
-            is_main_phase = entity_feats[:, 0, 24] < 0.1
-            drop_deck_mask = (torch.rand((bsz,), device=x.device) < wdl_deck_dropout) & is_main_phase
-            if drop_deck_mask.any():
-                backbone_pad = pad_mask.clone()
-                backbone_pad[drop_deck_mask, 2] = True
-
-        cond_vec = (
-            F.silu(self.cond_proj(entity_feats[:, 0, :]) + self.clan_emb(opp_clan_idx.clamp(0, 7)))
-            if self.arch_version >= 2 and self.cond_proj is not None
-            else None
-        )
-        for blk in self.blocks:
-            x = blk(x, backbone_pad, cond_vec) if cond_vec is not None else blk(x, backbone_pad)
+        # 3. Pre-LN Transformer Backbone (263.md 3.2: 前 2 层连续关系偏置，后 4 层纯布尔 FlashAttention2；循环外单次全 pad 保护)
+        cond_vec = F.silu(self.cond_proj(projection_feats[:, 0, :]) + clan_vec)
+        all_pad_row = pad_mask.all(dim=-1, keepdim=True)
+        safe_pad_mask = pad_mask & (~all_pad_row)
+        relation_dtype = torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
+        relation = self._entity_attention_bias(entity_feats).masked_fill(safe_pad_mask[None, :, None, None, :], float("-inf")).to(relation_dtype)
+        for li, blk in enumerate(self.blocks):
+            x = blk(x, safe_pad_mask, cond_vec, relation[li] if li < self.rel_layers else None)
         x = self.final_ln(x)
 
-        # 4. WDL Value Head & KataGo Aux Head
-        #
-        # 这里是**整颗 Token 的模态丢弃**（drop_deck_mask 形状 [B]），不是 nn.Dropout 的逐神经元丢弃。
-        # 因此绝不能乘 1/(1-p)：那套 Inverted Dropout 缩放的前提是「同一向量的每个分量被独立置零，
-        # 保留下来的分量需要放大以恢复条件期望」。而这里未命中的样本 deck_ctx_h 是 100% 完整激活的，
-        # 尺度本来就与推理期完全一致，再乘 1.5385 会让 wdl_hid+SiLU 在整个训练期只见过
-        # 「0」和「1.5385x」，从未见过推理/验证期实际喂入的 1.0x —— 价值头校准直接偏移。
-        # 正确做法：命中的样本置零，未命中的保持 1.0x 原尺度。
-        deck_ctx_h = x[:, 2, :]
-        if drop_deck_mask is not None:
-            eff_deck_ctx = deck_ctx_h.masked_fill(drop_deck_mask.unsqueeze(-1), 0.0)
-            wdl_state_sum = torch.cat([x[:, 0, :], eff_deck_ctx], dim=-1)
-        else:
-            wdl_state_sum = torch.cat([x[:, 0, :], deck_ctx_h], dim=-1)
-        wdl_logits = self.wdl_out(F.silu(self.wdl_hid(wdl_state_sum)))  # [B, 3]
-        wdl_probs = F.softmax(wdl_logits, dim=-1)
-        state_sum = wdl_state_sum
-        if training_mode:
-            self._last_state_sum = state_sum
-            self._last_full_emb = full_emb
-            self._last_x_cls = x[:, 0, :]
-        else:
-            self._last_state_sum = None
-            self._last_full_emb = None
-            self._last_x_cls = None
-        aux_preds = self.aux_head(state_sum) if training_mode else None
-        return x, wdl_logits, wdl_probs, deck_post_logits, deck_posterior, slot_logits_all, aux_preds
+        # 4. WDL Value Head & KataGo Aux Head (V5: 完整读出 x[:,0], x[:,1], x[:,2])
+        hx = x.detach() if detach_heads else x
+        state_sum = torch.cat([hx[:, 0], hx[:, 1], hx[:, 2]], dim=-1)
+        wdl_logits = self.wdl_out(F.silu(self.wdl_hid(state_sum)))
+        # 265.md §3.1.2：输出头保持 FP32，消除无意义 BF16/FP16 回降量化误差
+        wdl_probs = F.softmax(wdl_logits.float(), dim=-1)
+        aux_preds = self.aux_head(state_sum) if (training_mode and compute_aux) else None
+        result = (x, wdl_logits, wdl_probs, deck_post_logits, deck_posterior, slot_logits_all, aux_preds)
+        return (*result, self._critic_context(state_sum, full_emb, hx, pad_mask, entity_feats, wdl_logits)) if return_context else result
 
     def forward(
         self,
@@ -760,13 +1164,24 @@ class ReshadowOmegaModel(nn.Module):
         output_mode: int = 0,
         hidden_positions: Optional[torch.Tensor] = None,
         apply_id_dropout: Optional[bool] = None,
+        return_context: bool = False,
+        compute_aux: bool = True,
+        override_deck_posterior: Optional[torch.Tensor] = None,
+        detach_heads: bool = False,
+        compact_slot_output: bool = False,
+        deck_drop_mask: Optional[torch.Tensor] = None,
     ):
-        x, wdl_logits, wdl_probs, deck_post_logits, deck_posterior, slot_logits_all, aux_preds = self.encode_state(
+        encoded = self.encode_state(
             card_indices, pad_mask, entity_feats, own_deck_bag, obs_opp_bag, opp_clan_idx,
             training_mode=training_mode, zero_shot_mask=zero_shot_mask,
             precomputed_tables=precomputed_tables, wdl_deck_dropout=wdl_deck_dropout,
             output_mode=output_mode, hidden_positions=hidden_positions, apply_id_dropout=apply_id_dropout,
+            return_context=return_context, compute_aux=compute_aux and transition_action is None,
+            override_deck_posterior=override_deck_posterior,
+            detach_heads=detach_heads, compact_slot_output=compact_slot_output,
+            deck_drop_mask=deck_drop_mask,
         )
+        x, wdl_logits, wdl_probs, deck_post_logits, deck_posterior, slot_logits_all, aux_preds = encoded[:7]
         if output_mode == 1:
             return None, wdl_logits, wdl_probs, None, None, None, None
 
@@ -775,7 +1190,8 @@ class ReshadowOmegaModel(nn.Module):
             x, act_kinds, act_src, act_dst, act_feats, legal_mask,
             transition_action=transition_action, existing_aux_preds=aux_preds,
         )
-        return pol_logits, wdl_logits, wdl_probs, deck_post_logits, deck_posterior, slot_logits_all, aux_preds
+        result = (pol_logits, wdl_logits, wdl_probs, deck_post_logits, deck_posterior, slot_logits_all, aux_preds)
+        return (*result, encoded[7]) if return_context else result
 
     def score_actions(
         self,
@@ -788,35 +1204,75 @@ class ReshadowOmegaModel(nn.Module):
         transition_action: Optional[torch.Tensor] = None,
         existing_aux_preds: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """在已编码的实体隐表示 x[B, S, D] 上对任意长度 K 的合法动作集合做全量 ActionSetAttention 与指针打分。"""
+        """V5 解耦动态 K 策略头：3-Token ctx + act_in_norm + 2 层双向关系 ActionSetBlock + 30*tanh 软截断。"""
         bsz, seq_len, _ = x.shape
         src_all = self.src_proj(x)
         dst_all = self.dst_proj(x)
-        ctx_vec = self.ctx_proj(x[:, 0, :]).unsqueeze(1)
+        ctx_vec = self.ctx_proj(torch.cat([x[:, 0, :], x[:, 1, :], x[:, 2, :]], dim=-1)).unsqueeze(1)
 
         b_idx = torch.arange(bsz, device=x.device).unsqueeze(-1)
         s_h = src_all[b_idx, act_src.clamp(0, seq_len - 1)]
         d_h = dst_all[b_idx, act_dst.clamp(0, seq_len - 1)]
+        explicit_leader_dst = act_feats[:, :, 19] > 0.5
+        # 无条件执行融合素材池化，消除 has_materials.any().item() GPU-CPU 同步停顿
+        fragments = act_feats[:, :, MATERIAL_MASK_START:MATERIAL_MASK_START + 3].long()
+        mask = ((fragments[:, :, self._mat_word_idx[:seq_len]] >> self._mat_bit_idx[:seq_len]) & 1).bool()
+        has_materials = mask.any(dim=-1)
+        materials = mask.to(dst_all.dtype)
+        average = (materials @ dst_all) / materials.sum(dim=-1, keepdim=True).clamp_min(1)
+        d_h = torch.where(has_materials.unsqueeze(-1), average, d_h)
+        explicit_destination = explicit_leader_dst | has_materials
+
+        mode = (act_kinds == 9) & (act_feats[:, :, 27] > .5)
+        play = act_kinds == 0
+        main = act_kinds < 8
+        expanded_role = (act_kinds == 8) | (act_kinds == 9)
+        clean = act_feats.clone()
+        clean[:, :, 5] = clean[:, :, 5].masked_fill(main, 0.)
+        clean[:, :, 6] = torch.where(play, clean[:, :, 21], clean[:, :, 6].masked_fill(main, 0.))
+        clean[:, :, 7] = torch.where(expanded_role, 0., clean[:, :, 7])
+        clean[:, :, :2] = clean[:, :, :2].masked_fill(mode[:, :, None], 0.)
+        clean[:, :, MATERIAL_MASK_START:MATERIAL_MASK_START + 3] = 0.
         k_h = self.kind_emb(act_kinds.clamp(0, 15))
-        a_h = self.act_feat_proj(act_feats)
-        if self.bi_scale is not None:
-            joint = F.silu(s_h + d_h + (s_h * d_h) * self.bi_scale + k_h + a_h + ctx_vec)
-        else:
-            joint = F.silu(s_h + d_h + k_h + a_h + ctx_vec)
-        if self.action_attn is not None:
-            joint = self.action_attn(joint, legal_mask)
+        a_h = self.act_feat_proj(clean)
+        s_h, d_h, pair_weight = self.action_blocks[0].pointers(
+            s_h, d_h, act_src, act_dst, explicit_destination=explicit_destination)
+        bilinear = (s_h * d_h) * self.bi_scale * pair_weight
+        joint = self.act_in_norm(s_h + d_h + bilinear + k_h + a_h + ctx_vec)
+        rel_key = ActionSetBlock.compute_relation_key(act_kinds, act_src, act_dst, explicit_dst=explicit_leader_dst).int()
+        for ablk in self.action_blocks:
+            joint = ablk(joint, legal_mask, rel_key=rel_key)
         aux_preds = existing_aux_preds
         if transition_action is not None:
             aux_preds = self.transition_head(joint[torch.arange(bsz, device=x.device), transition_action])
         pol_logits = self.pol_out(F.silu(self.pol_hid(joint))).squeeze(-1)
-        neg_inf_p = -1e4 if pol_logits.dtype in (torch.float16, torch.bfloat16) else -1e9
-        pol_logits = pol_logits.masked_fill(~legal_mask, neg_inf_p)
+        # 265.md §3.1.2：策略 logits 保持 FP32 + -1e9 掩码
+        pol_logits = 30.0 * torch.tanh(pol_logits.float() / 30.0)
+        pol_logits = pol_logits.masked_fill(~legal_mask, -1e9)
         return pol_logits, aux_preds
+
+    def deck_belief_weight(self, ast_only):
+        if self.bel_card_query is None:
+            return self.bel_deck.weight
+        query = self.bel_card_query.weight.to(device=ast_only.device)
+        residual = self.bel_deck.weight.to(device=ast_only.device)
+        return residual + (ast_only @ query) / math.sqrt(self.d_model)
 
     @torch.no_grad()
     def export_rnet(self, out_path: str, zero_shot_mask: Optional[torch.Tensor] = None):
-        self.eval()
-        ast_only, full_emb = self.ast_enc.compute_card_tables(training_mode=False, zero_shot_mask=zero_shot_mask)
+        was_training = [(module, module.training) for module in self.modules()]
+        try:
+            self.eval()
+            self._export_rnet(out_path, zero_shot_mask)
+        finally:
+            for module, training in was_training:
+                module.training = training
+
+    def _export_rnet(self, out_path, zero_shot_mask):
+        # RNET is consumed by the CPU actor, including the wide fallback of
+        # the CUDA collector. Bake tables using its reference device.
+        encoder = self.ast_enc if self.ast_enc.id_residual.device.type == "cpu" else copy.deepcopy(self.ast_enc).cpu()
+        ast_only, full_emb = encoder.compute_card_tables(training_mode=False, zero_shot_mask=zero_shot_mask)
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
 
         def write_t(f, t: torch.Tensor):
@@ -824,31 +1280,24 @@ class ReshadowOmegaModel(nn.Module):
             f.write(arr.tobytes())
 
         with open(out_path, "wb") as f:
-            if self.arch_version >= 2:
-                # RNETv215：V3.3 权重头（zone_emb(16,D) + AdaLN + Bilinear src*dst + QK-Norm + SwiGLU + DeckAttentionPool + SemanticBeliefV2 + ActionSetAttention）
-                f.write(b"RNETv215")
-                ffn_dim = self.blocks[0].ffn_dim if len(self.blocks) > 0 else ((self.d_model * 8 // 3 + 31) // 32) * 32
-                act_heads = self.action_attn.n_heads if self.action_attn is not None else 4
-                deck_q = self.deck_pool.n_queries if self.deck_pool is not None else 4
-                f.write(struct.pack(
-                    "<iiiiiiiiii",
-                    self.num_cards, self.d_model, self.n_heads, self.n_layers,
-                    FEAT_DIM, ACT_FEAT_DIM, self.slot_feat_dim,
-                    ffn_dim, act_heads, deck_q,
-                ))
-            else:
-                f.write(b"RNETv211")
-                f.write(struct.pack(
-                    "<iiiiiii",
-                    self.num_cards, self.d_model, self.n_heads, self.n_layers,
-                    FEAT_DIM, ACT_FEAT_DIM, self.slot_feat_dim,
-                ))
+            f.write(RNET_V5_MAGIC)
+            ffn_dim = self.blocks[0].ffn_dim if len(self.blocks) > 0 else ((self.d_model * 8 // 3 + 31) // 32) * 32
+            act_heads = self.action_blocks[0].n_heads
+            deck_q = self.deck_pool.n_queries
+            num_act_blocks = len(self.action_blocks)
+            f.write(struct.pack(
+                "<iiiiiiiiiii",
+                self.num_cards, self.d_model, self.n_heads, self.n_layers,
+                FEAT_DIM, ACT_FEAT_DIM, self.slot_feat_dim,
+                ffn_dim, act_heads, deck_q, num_act_blocks,
+            ))
             meta = bytearray(self.num_cards)
             clan_np = self.card_clan_idx.detach().cpu().numpy()
             tok_np = self.card_is_token.detach().cpu().numpy()
+            zs_np = zero_shot_mask.detach().cpu().numpy() if zero_shot_mask is not None else None
             for c_i in range(self.num_cards):
                 b = int(clan_np[c_i]) & 0x0F
-                if bool(tok_np[c_i]):
+                if bool(tok_np[c_i]) or (zs_np is not None and bool(zs_np[c_i])):
                     b |= 0x80
                 meta[c_i] = b
             f.write(bytes(meta))
@@ -857,63 +1306,66 @@ class ReshadowOmegaModel(nn.Module):
             write_t(f, self.feat_proj.weight)
             write_t(f, self.feat_proj.bias)
             write_t(f, self.clan_emb.weight)
+            write_t(f, self.zone_emb.weight)
 
-            if self.arch_version >= 2:
-                for blk in self.blocks:
-                    write_t(f, blk.ln1.weight)
-                    write_t(f, blk.qkv.weight); write_t(f, blk.qkv.bias)
-                    write_t(f, blk.q_norm.weight); write_t(f, blk.k_norm.weight)
-                    write_t(f, blk.wo.weight); write_t(f, blk.wo.bias)
-                    write_t(f, blk.ln2.weight)
-                    write_t(f, blk.ffn_gate.weight); write_t(f, blk.ffn_gate.bias)
-                    write_t(f, blk.ffn_up.weight); write_t(f, blk.ffn_up.bias)
-                    write_t(f, blk.ffn_down.weight); write_t(f, blk.ffn_down.bias)
-                write_t(f, self.final_ln.weight)
-            else:
-                for blk in self.blocks:
-                    write_t(f, blk.ln1.weight); write_t(f, blk.ln1.bias)
-                    write_t(f, blk.qkv.weight); write_t(f, blk.qkv.bias)
-                    write_t(f, blk.wo.weight); write_t(f, blk.wo.bias)
-                    write_t(f, blk.ln2.weight); write_t(f, blk.ln2.bias)
-                    write_t(f, blk.ffn1.weight); write_t(f, blk.ffn1.bias)
-                    write_t(f, blk.ffn2.weight); write_t(f, blk.ffn2.bias)
-                write_t(f, self.final_ln.weight); write_t(f, self.final_ln.bias)
+            for blk in self.blocks:
+                write_t(f, blk.ln1.weight)
+                write_t(f, blk.qkv.weight); write_t(f, blk.qkv.bias)
+                write_t(f, blk.q_norm.weight); write_t(f, blk.k_norm.weight)
+                write_t(f, blk.wo.weight); write_t(f, blk.wo.bias)
+                write_t(f, blk.ln2.weight)
+                write_t(f, blk.ffn_gate.weight); write_t(f, blk.ffn_gate.bias)
+                write_t(f, blk.ffn_up.weight); write_t(f, blk.ffn_up.bias)
+                write_t(f, blk.ffn_down.weight); write_t(f, blk.ffn_down.bias)
+                write_t(f, blk.ada_proj.weight); write_t(f, blk.ada_proj.bias)
+            write_t(f, self.final_ln.weight)
+            write_t(f, self.cond_proj.weight); write_t(f, self.cond_proj.bias)
+            write_t(f, self.entity_relation.weight)  # [16, n_layers * n_heads]
 
             write_t(f, self.src_proj.weight); write_t(f, self.src_proj.bias)
             write_t(f, self.dst_proj.weight); write_t(f, self.dst_proj.bias)
-            write_t(f, self.ctx_proj.weight); write_t(f, self.ctx_proj.bias)
+            write_t(f, self.ctx_proj.weight); write_t(f, self.ctx_proj.bias)  # [D, 3*D]
             write_t(f, self.act_feat_proj.weight); write_t(f, self.act_feat_proj.bias)
             write_t(f, self.kind_emb.weight)
+            write_t(f, self.bi_scale)
+            write_t(f, self.act_in_norm.weight)
+            write_t(f, self.action_blocks[0].null_src); write_t(f, self.action_blocks[0].null_dst)
+            for ablk in self.action_blocks:
+                write_t(f, ablk.norm.weight)
+                write_t(f, ablk.qkv.weight); write_t(f, ablk.qkv.bias)
+                write_t(f, ablk.q_norm.weight); write_t(f, ablk.k_norm.weight)
+                write_t(f, ablk.wo.weight); write_t(f, ablk.wo.bias)
+                write_t(f, ablk.gate.view(1))
+                write_t(f, ablk.ffn_norm.weight)
+                write_t(f, ablk.ffn_gate.weight); write_t(f, ablk.ffn_gate.bias)
+                write_t(f, ablk.ffn_up.weight); write_t(f, ablk.ffn_up.bias)
+                write_t(f, ablk.ffn_down.weight); write_t(f, ablk.ffn_down.bias)
+                write_t(f, ablk.ffn_scale.view(1))
+                write_t(f, ablk.action_rel_bias)  # [5, act_heads]
             write_t(f, self.pol_hid.weight); write_t(f, self.pol_hid.bias)
             write_t(f, self.pol_out.weight.view(-1))
             write_t(f, self.pol_out.bias.view(1))
 
-            write_t(f, self.wdl_hid.weight); write_t(f, self.wdl_hid.bias)
+            write_t(f, self.wdl_hid.weight); write_t(f, self.wdl_hid.bias)  # [D, 3*D]
             write_t(f, self.wdl_out.weight); write_t(f, self.wdl_out.bias)
 
             write_t(f, self.bel_obs.weight); write_t(f, self.bel_obs.bias)
             write_t(f, self.bel_hid.weight); write_t(f, self.bel_hid.bias)
-            write_t(f, self.bel_deck.weight); write_t(f, self.bel_deck.bias)
+            write_t(f, self.deck_belief_weight(ast_only)); write_t(f, self.bel_deck.bias)
             write_t(f, self.bel_slot_feat.weight); write_t(f, self.bel_slot_feat.bias)
-            write_t(f, self.ast_enc.full_norm(ast_only))
-
-            if self.arch_version >= 2:
-                # V2 扩展块：SemanticBeliefV2 + DeckAttentionPool + ActionSetAttention
-                write_t(f, self.bel_sem_proj.weight); write_t(f, self.bel_sem_proj.bias)
-                write_t(f, self.bel_ctx_proj.weight); write_t(f, self.bel_ctx_proj.bias)
-                write_t(f, self.deck_pool.queries)
-                write_t(f, self.deck_pool.out_proj.weight); write_t(f, self.deck_pool.out_proj.bias)
-                write_t(f, self.action_attn.norm.weight)
-                write_t(f, self.action_attn.qkv.weight); write_t(f, self.action_attn.qkv.bias)
-                write_t(f, self.action_attn.q_norm.weight); write_t(f, self.action_attn.k_norm.weight)
-                write_t(f, self.action_attn.wo.weight); write_t(f, self.action_attn.wo.bias)
-                write_t(f, self.action_attn.gate.view(1))
-                # V3 AdaLN Conditioned RMSNorm + V3.2 Bilinear src*dst + V3.3 zone_emb 扩展块
-                write_t(f, self.cond_proj.weight); write_t(f, self.cond_proj.bias)
-                for blk in self.blocks:
-                    write_t(f, blk.ada_proj.weight); write_t(f, blk.ada_proj.bias)
-                write_t(f, self.bi_scale)
-                write_t(f, self.zone_emb.weight)
+            write_t(f, self.bel_slot_query.weight); write_t(f, self.bel_slot_query.bias)
+            write_t(f, encoder.full_norm(ast_only))
+            write_t(f, self.bel_sem_proj.weight); write_t(f, self.bel_sem_proj.bias)
+            write_t(f, self.bel_ctx_proj.weight); write_t(f, self.bel_ctx_proj.bias)
+            write_t(f, self.bel_history_proj.weight)
+            write_t(f, self.bel_ctx_out.weight)
+            write_t(f, self.bel_prototype_gate.weight); write_t(f, self.bel_prototype_gate.bias)
+            write_t(f, self.bel_prototypes.weight)
+            write_t(f, self.bel_slot_risk.weight); write_t(f, self.bel_slot_risk.bias)
+            write_t(f, self.card_threat)
+            write_t(f, self.deck_pool.queries)
+            write_t(f, self.deck_pool.q_cond.weight)
+            write_t(f, self.deck_pool.out_proj.weight); write_t(f, self.deck_pool.out_proj.bias)
 
 
 def recv_exact(conn: socket.socket, n: int) -> Optional[bytes]:
@@ -945,7 +1397,7 @@ def load_compatible_state_dict(
     """
     state_dict = torch.load(ckpt_path, map_location=device, weights_only=True)
     marker = "ast_enc.ast_parent_mode"
-    explicit = bool(state_dict[marker].item()) if marker in state_dict else False
+    explicit = bool(state_dict[marker].item()) if marker in state_dict else True
     model.ast_enc.configure_ast_parents(explicit)
     state_dict.setdefault(marker, model.ast_enc.ast_parent_mode.detach().clone())
     if base_vocab_path is None:
@@ -993,7 +1445,10 @@ def load_compatible_state_dict(
     feature_dims_match = (
         _shape_ok("feat_proj.weight", FEAT_DIM)
         and _shape_ok("act_feat_proj.weight", ACT_FEAT_DIM)
-        and _shape_ok("bel_slot_feat.weight", FEAT_DIM - SLOT_FEAT_START)
+        and _shape_ok("bel_slot_feat.weight", model.slot_feat_dim)
+        and ("bel_ctx_proj.weight" not in model.state_dict() or _shape_ok("bel_ctx_proj.weight", FEAT_DIM))
+        and ("cond_proj.weight" not in model.state_dict() or _shape_ok("cond_proj.weight", FEAT_DIM))
+        and ("deck_pool.q_cond.weight" not in model.state_dict() or _shape_ok("deck_pool.q_cond.weight", FEAT_DIM))
     )
     exact_same_pool = (
         len(target_card_ids) == old_n
@@ -1010,7 +1465,11 @@ def load_compatible_state_dict(
     )
     weight_keys = set(model.state_dict())
     unavailable = weight_keys - state_dict.keys()
-    if exact_same_pool and state_dict.keys() <= weight_keys and all(k.startswith("transition_head.") for k in unavailable):
+    if exact_same_pool and state_dict.keys() <= weight_keys and all(
+        k.startswith("transition_head.") or k == "bel_ctx_out.weight" for k in unavailable
+    ) and all(
+        model.state_dict()[key].shape == value.shape for key, value in state_dict.items()
+    ):
         model.load_state_dict(state_dict, strict=not unavailable)
         return False
 
@@ -1038,6 +1497,7 @@ def load_compatible_state_dict(
                 "bel_obs.weight",
                 "bel_deck.weight",
                 "bel_deck.bias",
+                "bel_prototypes.weight",
             ):
                 new_sd[k] = v_old
             elif k == "feat_proj.weight":
@@ -1056,9 +1516,8 @@ def load_compatible_state_dict(
                 copy_cols = min(v_old.shape[1], v_new.shape[1])
                 w[:, :copy_cols] = v_old[:, :copy_cols]
                 new_sd[k] = w
-            elif k == "bel_slot_feat.weight":
-                # 同理：暗牌槽位头的输入维度随 FEAT_DIM - SLOT_FEAT_START 变化，
-                # 旧的 4 维原样保留在新矩阵的前几列，多出来的列置 0。
+            elif k in ("bel_slot_feat.weight", "bel_ctx_proj.weight", "cond_proj.weight", "deck_pool.q_cond.weight"):
+                # 实体特征扩维时原样保留前 copy_cols 列，新增特征列置 0
                 w = torch.zeros_like(v_new)
                 copy_cols = min(v_old.shape[1], v_new.shape[1])
                 w[:, :copy_cols] = v_old[:, :copy_cols]
@@ -1092,7 +1551,12 @@ def load_compatible_state_dict(
                     if 0 <= old_i < old_n:
                         w[:, new_i] = v_old[:, old_i]
                 new_sd[k] = w
-            elif k == "bel_deck.weight":
+            elif k.startswith("bel_prototype_gate.") and model.clan_deck_context and v_old.shape[0] == 8:
+                paired = v_old.reshape(4, 2, *v_old.shape[1:]).mean(dim=1)
+                new_sd[k] = paired.repeat(8, *([1] * (v_old.ndim - 1)))
+            elif k in ("bel_deck.weight", "bel_prototypes.weight"):
+                if k == "bel_prototypes.weight" and model.clan_deck_context and v_old.shape[1] == 8:
+                    v_old = v_old.reshape(-1, 4, 2).mean(dim=2).repeat(1, 8)
                 w = torch.zeros_like(v_new)
                 for new_i, cid in enumerate(target_card_ids):
                     old_i = old_id_to_idx.get(cid, -1)
@@ -1146,7 +1610,7 @@ def infer_model_config_from_checkpoint(ckpt_path: Optional[str]) -> Tuple[int, i
     d_model = int(sd["feat_proj.weight"].shape[0]) if "feat_proj.weight" in sd else DEFAULT_D_MODEL
     block_ids = [int(k.split(".")[1]) for k in sd.keys() if k.startswith("blocks.") and k.split(".")[1].isdigit()]
     n_layers = (max(block_ids) + 1) if block_ids else DEFAULT_N_LAYERS
-    arch_version = 2 if "blocks.0.q_norm.weight" in sd else 1
+    arch_version = 5 if "omega_v5_mode" in sd else (2 if "blocks.0.q_norm.weight" in sd else 1)
     if arch_version >= 2 and "blocks.0.q_norm.weight" in sd:
         head_dim = int(sd["blocks.0.q_norm.weight"].shape[0])
         n_heads = max(1, d_model // max(1, head_dim))
@@ -1177,8 +1641,9 @@ def configure_rule_ablation(model, bank, indices, mode):
     # Only copy the encoding inputs. Learned parameters and metadata stay frozen.
     replacement = SymbolicAstEncoder(dict(bank, cards=shuffled, explicitAstParents=bool(encoder.ast_parent_mode.item())),
                                      d_model=model.d_model).to(encoder.depths.device)
-    for field in ("tok_ids", "depths", "num_vals", "ast_pad", "tree_edge_type", "tree_rel_depth"):
+    for field in ("tok_ids", "depths", "num_vals", "ast_pad", "tree_edge_type", "tree_rel_depth", "_ast_lengths"):
         setattr(encoder, field, getattr(replacement, field))
+    encoder._refresh_pad_cache()
     if encoder.ordered is not None:
         encoder.ordered.ids = replacement.ordered.ids
 
@@ -1190,6 +1655,20 @@ def use_checkpoint_semantics(bank, checkpoint):
         marker = weights.get("ast_enc.semantic_mode_id")
         bank["semanticMode"] = modes[int(marker)] if marker is not None else (
             "ordered" if "ast_enc.ordered.embedding.weight" in weights else "legacy")
+        bank["deepAstAttention"] = "ast_enc.tree_rel_position_bias.weight" in weights
+        bank["astMetaRootOutput"] = bool(weights.get("ast_enc.meta_root_output_mode", False))
+        ast_flags = weights.get("ast_enc.ast_flags_buf")
+        if ast_flags is not None and len(ast_flags) == 3:
+            bank["astTreeBias"] = bool(int(ast_flags[0]))
+            bank["astMetaRoot"] = bool(int(ast_flags[1]))
+            bank["astRelPos"] = bool(int(ast_flags[2]))
+        bank["semanticDeckBelief"] = "bel_card_query.weight" in weights
+        bank["actionSetBlock"] = "action_attn.ffn_gate.weight" in weights
+        bank["slotCapacity"] = "slot_capacity_mode" in weights
+        bank["historyBelief"] = "bel_history_proj.weight" in weights
+        bank["omegaV4"] = ("omega_v5_mode" in weights) or ("omega_v4_mode" in weights)
+        bank["sv2RuleFeatures"] = "sv2_rule_feature_mode" in weights
+        bank["clanDeckContext"] = "deck_pool.q_cond.weight" in weights
 
 
 def _start_parent_watchdog():
@@ -1222,8 +1701,8 @@ def fixed_batch_forward(inputs, size, forward):
     """Run independent rows with one declared physical shape, preserving order."""
     if size == 0:
         return forward(inputs)
-    if not 1 <= size <= 128 or not inputs or not inputs[0].shape[0]:
-        raise ValueError("Fixed policy batch must be in [1,128] with nonempty inputs")
+    if not 1 <= size <= 256 or not inputs or not inputs[0].shape[0]:
+        raise ValueError("Fixed policy batch must be in [1,256] with nonempty inputs")
     count = inputs[0].shape[0]
     if any(value.shape[0] != count for value in inputs):
         raise ValueError("Policy input batch dimensions differ")
@@ -1241,102 +1720,179 @@ def fixed_batch_forward(inputs, size, forward):
 
 class CudaInferenceGraphs:
     """Fixed-shape inference graphs owned by one frozen model and serialized consumer."""
-    def __init__(self, forward, limit=16):
+    def __init__(self, forward, limit=32, pool=None, *, autocast_dtype=None):
         self.forward = forward
         self.limit = limit
-        self.entries = {}
+        self.pool = pool
+        self.autocast_dtype = autocast_dtype
+        self.entries = OrderedDict()
         self.hits = self.captures = self.eager_fallbacks = 0
 
-    def __call__(self, inputs):
-        key = tuple((tuple(t.shape), t.dtype) for t in inputs)
+    def __call__(self, inputs, physical_batch=0):
+        count = inputs[0].shape[0]
+        size = physical_batch or count
+        key = tuple(((size, *t.shape[1:]), t.dtype) for t in inputs)
+        device = torch.cuda.current_device()
+
+        def stage(destinations, pad_tail: bool):
+            for target, source in zip(destinations, inputs):
+                target[:count].copy_(source, non_blocking=True)
+                if pad_tail and count < size:
+                    target[count:].copy_(target[:1].expand(size - count, *target.shape[1:]))
         if key not in self.entries:
             if len(self.entries) >= self.limit:
-                self.eager_fallbacks += 1
-                return self.forward(*inputs)
-            static_inputs = tuple(t.clone() for t in inputs)
+                torch.cuda.synchronize(device)
+                self.entries.popitem(last=False)
+            static_inputs = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in key)
+            stage(static_inputs, pad_tail=True)
             warmup = torch.cuda.Stream()
             warmup.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(warmup):
+            amp = self.autocast_dtype is not None
+            with torch.cuda.stream(warmup), torch.autocast("cuda", dtype=self.autocast_dtype, enabled=amp, cache_enabled=False):
                 for _ in range(3):
                     self.forward(*static_inputs)
             torch.cuda.current_stream().wait_stream(warmup)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                output = self.forward(*static_inputs)
+            # cuBLAS can initialize its workspace per stream. Capture on the stream
+            # that performed warmup and leave independent workers on other GPUs free.
+            with torch.cuda.graph(graph, pool=self.pool, stream=warmup, capture_error_mode="thread_local"):
+                with torch.autocast("cuda", dtype=self.autocast_dtype, enabled=amp, cache_enabled=False):
+                    output = self.forward(*static_inputs)
             self.entries[key] = (graph, static_inputs, output)
             self.captures += 1
+            graph.replay()
+            return output[:count]
         else:
+            self.entries.move_to_end(key)
             self.hits += 1
-        graph, static_inputs, output = self.entries[key]
-        for target, source in zip(static_inputs, inputs):
-            target.copy_(source)
-        graph.replay()
-        return output
+            graph, static_inputs, output = self.entries[key]
+            # 261.md 5.1 修复：缓存命中时 static_inputs[count:] 已含上次合法非 NaN 行，跳过 11–12 次冗余 D2D 填充拷贝
+            stage(static_inputs, pad_tail=False)
+            graph.replay()
+            return output[:count]
 
 
-def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_path: Optional[str], port: int, fp16: bool = False):
+def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_path: Optional[str], port: int,
+                      fp16: bool = False, zero_shot_indices=(), opponent_checkpoints=(), shared_directory=None):
     if not torch.cuda.is_available():
         raise SystemExit(
             "CUDA 不可用：拒绝以 CPU 模式冒充 CUDA 推理守护进程。"
             "请检查 OMEGA_PYTHON 指向的解释器是否安装了 CUDA 版 torch，或设置 OMEGA_USE_CUDA=0 显式使用纯 C# SIMD。"
         )
     _start_parent_watchdog()
+    # Default TF32 enabled on CUDA for Tensor Core throughput while staying well within PPO ratio_tol (1e-2).
+    allow_tf32 = fp16 or os.environ.get("OMEGA_DAEMON_TF32", "1") != "0"
+    torch.set_float32_matmul_precision("high" if allow_tf32 else "highest")
+    torch.backends.cudnn.allow_tf32 = allow_tf32
+    use_bf16_daemon = os.environ.get("OMEGA_DAEMON_BF16", "1") != "0"
+    use_graph_buckets = os.environ.get("OMEGA_GRAPH_BUCKETS", "1") != "0"
+    graph_buckets = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256)
     with open(ast_bank_path, "r", encoding="utf-8") as f:
         ast_bank = json.load(f)
 
-    use_checkpoint_semantics(ast_bank, ckpt_path)
     d_model, n_heads, n_layers, arch_version = infer_model_config_from_checkpoint(ckpt_path)
+    models = []
+    for checkpoint in (ckpt_path, *opponent_checkpoints):
+        bank = dict(ast_bank)
+        use_checkpoint_semantics(bank, checkpoint)
+        models.append((checkpoint, bank, infer_model_config_from_checkpoint(checkpoint)))
     use_graphs = os.environ.get("OMEGA_CUDA_GRAPHS", "1") != "0"
     multi_gpu = os.environ.get("OMEGA_MULTI_GPU", "1") != "0"
     gpu_count = torch.cuda.device_count() if multi_gpu else 1
     devices = [torch.device(f"cuda:{i}") for i in range(max(1, gpu_count))]
 
-    workers = []
-    for idx, dev in enumerate(devices):
+    def load_worker_model(dev, checkpoint, bank, config, export, graph_pool=None):
         torch.manual_seed(20260417)
-        m = ReshadowOmegaModel(ast_bank, d_model=d_model, n_heads=n_heads, n_layers=n_layers, arch_version=arch_version).to(dev)
-        if ckpt_path and os.path.exists(ckpt_path):
-            load_compatible_state_dict(m, ckpt_path, ast_bank, dev)
+        width, heads, layers, version = config
+        m = ReshadowOmegaModel(bank, d_model=width, n_heads=heads, n_layers=layers, arch_version=version).to(dev)
+        if checkpoint and os.path.exists(checkpoint):
+            load_compatible_state_dict(m, checkpoint, bank, dev)
         m.eval()
-        m.graph_safe_inference = use_graphs
-        if idx == 0 and export_rnet_path:
-            m.export_rnet(export_rnet_path)
-        ast_only_t, full_t = m.ast_enc.compute_card_tables(training_mode=False)
+        holdout = None
+        if zero_shot_indices:
+            if any(i < 0 or i >= m.num_cards for i in zero_shot_indices):
+                raise ValueError("CUDA holdout card index is outside the AST bank")
+            holdout = torch.zeros(m.num_cards, dtype=torch.bool, device=dev)
+            holdout[list(zero_shot_indices)] = True
+        if export and export_rnet_path:
+            m.export_rnet(export_rnet_path, zero_shot_mask=holdout)
+        with torch.no_grad():
+            ast_only_t, full_t = m.ast_enc.compute_card_tables(training_mode=False, zero_shot_mask=holdout)
+            m.inference_zs_table = m.ast_enc.full_norm(ast_only_t)
+        # 263.md 6.2：预计算卡表后剥离推理期无用的 AST 编码器与训练专属头，释放守护进程 VRAM
+        for _unused in ("ast_enc", "priv_deck_pool", "priv_slot_proj", "priv_kv_norm",
+                        "priv_cross_attn", "priv_query_pool", "priv_wdl_head",
+                        "aux_head", "transition_head", "hl_gauss_head"):
+            if hasattr(m, _unused):
+                delattr(m, _unused)
+        dev_amp_dtype = cuda_amp_dtype(dev) if fp16 and use_bf16_daemon else torch.float16
+        if fp16:
+            # 261.md 5.1 修复：F.rms_norm 内部已在 FP32 累加方差，推理期保持 RMSNorm 在 dev_amp_dtype 消除 34 次/步冗余 cast
+            m.to(dtype=dev_amp_dtype)
+            ast_only_t = ast_only_t.to(dev_amp_dtype)
+            full_t = full_t.to(dev_amp_dtype)
+            m.inference_zs_table = m.inference_zs_table.to(dev_amp_dtype)
 
-        def make_forward(model_ref, ast_t, full_table_ref):
-            def _fwd(c_idx, p_msk, e_fts, own_b, opp_b, clan, a_knd, a_src, a_dst, a_fts, l_msk, hidden_positions=None, output_mode=0):
-                pol, _, wdl_p, _, deck_post, slot_logits_all, _ = model_ref(
-                    c_idx, p_msk, e_fts, own_b, opp_b, clan, a_knd, a_src, a_dst, a_fts, l_msk,
-                    training_mode=False, precomputed_tables=(ast_t, full_table_ref),
-                    output_mode=output_mode, hidden_positions=hidden_positions)
+        def make_forward(model_ref, ast_t, full_table_ref, holdout_mask):
+            def _fwd(*inputs, output_mode=0, override_deck_posterior=None):
+                c_idx = inputs[0].long()
+                p_msk = inputs[1]
+                e_fts = inputs[2]
+                own_b = inputs[3].float()
+                opp_b = inputs[4].float()
+                clan = inputs[5].long()
+                state = (c_idx, p_msk, e_fts, own_b, opp_b, clan)
                 if output_mode == 1:
-                    return wdl_p.float()
+                    return model_ref.encode_state(
+                        *state, precomputed_tables=(ast_t, full_table_ref), zero_shot_mask=holdout_mask,
+                        output_mode=1, override_deck_posterior=override_deck_posterior)[2].float()
+                act_inputs = (inputs[6].long(), inputs[7].long(), inputs[8].long(), inputs[9], inputs[10])
+                x_enc, _, wdl_p, _, deck_post, slots, _ = model_ref.encode_state(
+                    *state, training_mode=False, precomputed_tables=(ast_t, full_table_ref),
+                    zero_shot_mask=holdout_mask, output_mode=output_mode,
+                    override_deck_posterior=override_deck_posterior,
+                    compact_slot_output=(output_mode == 0))
+                pol, _ = model_ref.score_actions(x_enc, *act_inputs)
                 if output_mode == 2:
                     return pol.float()
-                opp_hid_mask = (c_idx == -1) & (~p_msk) & ((e_fts[:, :, 0] - 5.0).abs() < 0.1)
-                if slot_logits_all is not None:
-                    valid_c = (deck_post.float() >= 0.02).unsqueeze(1)
-                    s_logits = slot_logits_all.float().masked_fill(~valid_c, -1e9)
-                    s_probs = F.softmax(s_logits, dim=-1).masked_fill(~valid_c, 0.0)
-                    has_valid = valid_c.any(dim=-1) & opp_hid_mask
-                    top_p, top_i = s_probs.max(dim=-1)
-                    slot_scores = torch.where(has_valid, top_p, torch.zeros_like(top_p))
-                    slot_indices = torch.where(has_valid, top_i.float(), torch.full_like(top_p, -1.0))
+                if output_mode == 3:
+                    return torch.cat([wdl_p.float(), pol.float()], dim=-1)
+                if slots is not None:
+                    top_p, top_i, compact_order, compact_active = slots
+                    active = compact_active & (top_p > 0)
+                    slot_scores = torch.zeros_like(c_idx, dtype=torch.float32).scatter_add(1, compact_order, top_p.float() * active)
+                    slot_indices = torch.zeros_like(c_idx, dtype=torch.float32).scatter_add(1, compact_order, (top_i + 1).float() * active) - 1
                 else:
                     slot_scores = torch.zeros_like(c_idx, dtype=torch.float32)
                     slot_indices = torch.full_like(c_idx, -1, dtype=torch.float32)
                 return torch.cat([wdl_p.float(), pol.float(), deck_post.float(), slot_scores, slot_indices], dim=-1)
             return _fwd
 
-        fwd_fn = make_forward(m, ast_only_t, full_t)
-        fwds = {mode: (lambda *inputs, f=fwd_fn, mode=mode: f(*inputs, output_mode=mode)) for mode in (0, 1, 2)}
-        grps = {mode: CudaInferenceGraphs(forward, limit=8) for mode, forward in fwds.items()} if use_graphs else {}
-        workers.append({"device": dev, "model": m, "forwards": fwds, "graphs": grps, "lock": threading.Lock()})
+        fwd_fn = make_forward(m, ast_only_t, full_t, holdout)
+        fwds = {}
+        for mode in (0, 1, 2, 3):
+            fwds[(mode, False)] = (lambda *inputs, f=fwd_fn, mode=mode: f(*inputs, output_mode=mode, override_deck_posterior=None))
+            # 263.md 6.2：OMG8 (override_deck_posterior) 接入独立 CUDA Graph 路由，不再退回 Eager
+            fwds[(mode, True)] = (lambda *inputs, f=fwd_fn, mode=mode: f(*inputs[:-1], output_mode=mode, override_deck_posterior=inputs[-1]))
+        grps = {key: CudaInferenceGraphs(forward, limit=32, pool=graph_pool, autocast_dtype=dev_amp_dtype if fp16 else None)
+                for key, forward in fwds.items()} if use_graphs else {}
+        return m.num_cards, fwds, grps, dev_amp_dtype
 
+    workers = []
+    for idx, dev in enumerate(devices):
+        forwards, graphs = {}, {}
+        with torch.cuda.device(dev):
+            graph_pool = torch.cuda.graph_pool_handle() if use_graphs else None
+        dev_amp = torch.float16
+        for model_id, (checkpoint, bank, config) in enumerate(models):
+            card_count, model_forwards, model_graphs, dev_amp = load_worker_model(
+                dev, checkpoint, bank, config, idx == model_id == 0, graph_pool=graph_pool)
+            if card_count != len(ast_bank["cards"]):
+                raise ValueError("CUDA opponents must share the actor vocabulary")
+            forwards.update({(model_id, mode, has_ov): forward for (mode, has_ov), forward in model_forwards.items()})
+            graphs.update({(model_id, mode, has_ov): graph for (mode, has_ov), graph in model_graphs.items()})
+        workers.append({"device": dev, "amp_dtype": dev_amp, "forwards": forwards, "graphs": graphs, "lock": threading.Lock()})
     device = devices[0]
-    model = workers[0]["model"]
-    graphs = workers[0]["graphs"]
-    compact_slots = os.environ.get("OMEGA_COMPACT_HIDDEN_SLOTS", "0") == "1"
     fixed_policy_batch = int(os.environ.get("OMEGA_POLICY_FIXED_BATCH", "0"))
     fixed_inference_batch = int(os.environ.get("OMEGA_INFERENCE_FIXED_BATCH", "0"))
     if not 0 <= fixed_policy_batch <= 128:
@@ -1344,7 +1900,7 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
     if not 0 <= fixed_inference_batch <= 128:
         raise ValueError("OMEGA_INFERENCE_FIXED_BATCH must be in [0,128]")
 
-    num_cards = model.num_cards
+    num_cards = len(ast_bank["cards"])
     item_bytes = (
         MAX_TOKENS * 2
         + MAX_TOKENS * 1
@@ -1372,12 +1928,51 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
         ("legal_mask", "u1", (MAX_ACTIONS,)),
     ])
     assert dt_item.itemsize == item_bytes, f"{dt_item.itemsize} != {item_bytes}"
+    dt_state = np.dtype(dt_item.descr[:6])
+    wide_dtypes = {
+        width: np.dtype(dt_state.descr + [
+            ("act_kind", "u1", (width,)), ("act_src", "u1", (width,)), ("act_dst", "u1", (width,)),
+            ("act_feats", "<f4", (width, ACT_FEAT_DIM)), ("legal_mask", "u1", (width,)),
+        ]) for width in (128, 256, 512, 1024, 2048, 4096)
+    }
+    request_modes = {
+        0x4F4D4732: 0, 0x4F4D4733: 1, 0x4F4D4734: 2,
+        0x4F4D4735: 0, 0x4F4D4736: 1, 0x4F4D4737: 0, 0x4F4D4738: 0,
+        0x4F4D4739: 3,  # OMG9: 64-action PolicyValue (3 + 64 floats)
+    }
+    staging_capacity = graph_buckets[-1]
+    host_columns = (
+        ("card_idx", torch.int16), ("pad_mask", torch.bool), ("feats", torch.float32),
+        ("own_bag", torch.uint8), ("opp_bag", torch.uint8), ("opp_clan", torch.int16),
+        ("act_kind", torch.uint8), ("act_src", torch.uint8), ("act_dst", torch.uint8),
+        ("act_feats", torch.float32), ("legal_mask", torch.bool),
+    )
+    for worker in workers:
+        staging_slots = queue.LifoQueue(maxsize=4)
+        for _ in range(staging_slots.maxsize):
+            # 265.md §3.3.11：dt_item 动作容量 staging_capacity*64=16384 已覆盖全部 action_width<=512 的 batch_cap，单卡立省 ~51MB 锁页内存
+            staging = [
+                (name, torch.empty((staging_capacity, *dt_item.fields[name][0].shape),
+                                   dtype=dtype, pin_memory=True))
+                for name, dtype in host_columns
+            ]
+            wide_staging = [
+                (name, torch.empty((2, *wide_dtypes[4096].fields[name][0].shape), dtype=dtype, pin_memory=True))
+                for name, dtype in host_columns[6:]
+            ]
+            override_staging = torch.empty((staging_capacity, num_cards), dtype=torch.float32, pin_memory=True)
+            output = torch.empty((staging_capacity, 3 + 4096 + num_cards + 2 * MAX_TOKENS),
+                                 dtype=torch.float32, pin_memory=True)
+            with torch.cuda.device(worker["device"]):
+                done_event = torch.cuda.Event()
+            staging_slots.put((staging, wide_staging, override_staging, output, done_event))
+        worker["staging_slots"] = staging_slots
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
     srv.listen(32)
-    print(f"READY port={port} device={device} gpus={len(workers)} arch=v{arch_version} d={d_model} L={n_layers} cards={num_cards} cuda_graphs={use_graphs} fixed_batch={fixed_inference_batch} fixed_policy_batch={fixed_policy_batch}", flush=True)
+    print(f"READY port={port} device={device} gpus={len(workers)} models={len(models)} arch=v{arch_version} d={d_model} L={n_layers} cards={num_cards} cuda_graphs={use_graphs} fixed_batch={fixed_inference_batch} fixed_policy_batch={fixed_policy_batch}", flush=True)
 
     gpu_lock = threading.Lock()
     capture_root = os.environ.get("OMEGA_DAEMON_CAPTURE_DIR")
@@ -1401,10 +1996,13 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
     stats_lock = threading.Lock()
     stats = {"batches": 0, "items": 0, "physical_items": 0, "gpu_s": 0.0, "h2d_s": 0.0, "wait_s": 0.0}
 
-    def record_stats(n_items, physical_items, wait_s, h2d_s, gpu_s):
+    device_items = [0] * len(workers)
+
+    def record_stats(device_index, n_items, physical_items, wait_s, h2d_s, gpu_s):
         with stats_lock:
             stats["batches"] += 1
             stats["items"] += n_items
+            device_items[device_index] += n_items
             stats["physical_items"] += physical_items
             stats["wait_s"] += wait_s
             stats["h2d_s"] += h2d_s
@@ -1415,9 +2013,10 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
             i = stats["items"]
             line = (
                 f"batches={b} items={i} physical_items={stats['physical_items']} avg_batch={i / b:.1f} "
-                f"graph_hits={sum(g.hits for g in graphs.values())} "
-                f"graph_captures={sum(g.captures for g in graphs.values())} "
-                f"eager_fallbacks={sum(g.eager_fallbacks for g in graphs.values())} "
+                f"items_by_device={','.join(map(str, device_items))} "
+                f"graph_hits={sum(g.hits for wk in workers for g in wk['graphs'].values())} "
+                f"graph_captures={sum(g.captures for wk in workers for g in wk['graphs'].values())} "
+                f"eager_fallbacks={sum(g.eager_fallbacks for wk in workers for g in wk['graphs'].values())} "
                 f"gpu_ms_per_batch={stats['gpu_s'] / b * 1e3:.2f} "
                 f"h2d_ms_per_batch={stats['h2d_s'] / b * 1e3:.2f} "
                 f"lockwait_ms_per_batch={stats['wait_s'] / b * 1e3:.2f} "
@@ -1432,81 +2031,231 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
             except OSError:
                 pass
 
+    worker_rr = 0
+
+    def pick_worker(preferred_slot: int):
+        nonlocal worker_rr
+        if len(workers) == 1:
+            return workers[0]
+        for idx in range(len(workers)):
+            cand = workers[(preferred_slot + idx) % len(workers)]
+            if not cand["lock"].locked():
+                return cand
+        with stats_lock:
+            chosen = workers[worker_rr % len(workers)]
+            worker_rr += 1
+        return chosen
+
     def handle_client(conn: socket.socket, worker_slot: int):
         nonlocal captured_items
-        w = workers[worker_slot % len(workers)]
-        w_dev = w["device"]
-        w_lock = w["lock"]
-        w_forwards = w["forwards"]
-        w_graphs = w["graphs"]
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        shared = None
+        shared_path = None
+        payload = None
         try:
             while True:
                 hdr = recv_exact(conn, 12)
-                if not hdr:
+                if not hdr or len(hdr) != 12:
                     break
                 magic, bsz, c_cnt = struct.unpack("<iii", hdr)
+                if magic == 0x4F4D5348:
+                    if shared is not None or not shared_directory or not 0 < bsz <= 128 * 1024 * 1024:
+                        break
+                    identifier = recv_exact(conn, 32)
+                    if not identifier or len(identifier) != 32 or any(ch not in b"0123456789abcdef" for ch in identifier):
+                        break
+                    path = os.path.join(shared_directory, identifier.decode("ascii") + ".ipc")
+                    with open(path, "r+b") as mapping_file:
+                        if os.fstat(mapping_file.fileno()).st_size != bsz:
+                            break
+                        shared = mmap.mmap(mapping_file.fileno(), bsz, access=mmap.ACCESS_WRITE)
+                        shared_path = path
+                    conn.sendall(struct.pack("<i", magic))
+                    continue
                 if magic == 0x51554954:  # 'QUIT'
                     conn.close()
                     os._exit(0)
-                if magic not in (0x4F4D4732, 0x4F4D4733, 0x4F4D4734) or c_cnt != num_cards or not 1 <= bsz <= 4096:
+                if magic not in request_modes or c_cnt != num_cards or not 1 <= bsz <= 4096:
                     break
-                output_mode = {0x4F4D4732: 0, 0x4F4D4733: 1, 0x4F4D4734: 2}[magic]
-                payload = recv_exact(conn, bsz * item_bytes)
-                if not payload or len(payload) < bsz * item_bytes:
+                output_mode = request_modes[magic]
+                action_width = MAX_ACTIONS
+                model_id = 0
+                has_override_post = magic == 0x4F4D4738
+                if magic in (0x4F4D4735, 0x4F4D4737, 0x4F4D4738):
+                    extension_size = 8 if magic == 0x4F4D4735 else 9
+                    extra = recv_exact(conn, extension_size)
+                    if not extra or len(extra) != extension_size:
+                        break
+                    action_width, output_mode = struct.unpack_from("<ii", extra)
+                    if magic in (0x4F4D4737, 0x4F4D4738):
+                        model_id = extra[8]
+                        if (magic == 0x4F4D4737 and not 0 < model_id < len(models)) or (
+                            magic == 0x4F4D4738 and not 0 <= model_id < len(models)
+                        ):
+                            break
+                        if output_mode == 1 and action_width == MAX_ACTIONS:
+                            wire_dtype = dt_state
+                        elif output_mode in (0, 2, 3) and action_width == MAX_ACTIONS:
+                            wire_dtype = dt_item
+                        elif output_mode in (0, 2, 3) and action_width in wide_dtypes:
+                            wire_dtype = wide_dtypes[action_width]
+                        else:
+                            break
+                    else:
+                        if action_width not in wide_dtypes or output_mode not in (0, 2, 3):
+                            break
+                        wire_dtype = wide_dtypes[action_width]
+                else:
+                    wire_dtype = dt_state if magic == 0x4F4D4736 else dt_item
+                items_bytes = bsz * wire_dtype.itemsize
+                override_bytes = bsz * num_cards * 4 if has_override_post else 0
+                payload_size = items_bytes + override_bytes
+                payload = memoryview(shared)[:payload_size] if shared is not None else recv_exact(conn, payload_size)
+                if not payload or len(payload) < payload_size:
                     break
 
-                # 在获取 GPU 锁之前先完成 CPU 侧解包与显式 .copy()，避免阻塞 GPU 计算管线
-                arr = np.frombuffer(bytearray(payload), dtype=dt_item, count=bsz)
-                e_fts_np = arr["feats"].copy()
-                a_fts_np = arr["act_feats"].copy()
-                t_wait0 = time.perf_counter()
-                with w_lock, torch.cuda.device(w_dev), torch.no_grad(), gpu_slice("inference", lambda: torch.cuda.synchronize(w_dev)):
-                    if capture_directory and captured_items < 256:
-                        destination = os.path.join(capture_directory, f"{captured_items:06d}.bin")
-                        with open(destination + ".tmp", "wb") as capture:
-                            capture.write(hdr + payload)
-                            capture.flush()
-                            os.fsync(capture.fileno())
-                        os.replace(destination + ".tmp", destination)
-                        captured_items += bsz
-                    t_wait1 = time.perf_counter()
-                    c_idx = torch.from_numpy(arr["card_idx"]).to(device=w_dev, dtype=torch.long, non_blocking=True)
-                    p_msk = torch.from_numpy(arr["pad_mask"]).to(device=w_dev, non_blocking=True).ne(0)
-                    e_fts = torch.from_numpy(e_fts_np).to(device=w_dev, non_blocking=True)
-                    own_b = torch.from_numpy(arr["own_bag"]).to(device=w_dev, dtype=torch.float32, non_blocking=True)
-                    opp_b = torch.from_numpy(arr["opp_bag"]).to(device=w_dev, dtype=torch.float32, non_blocking=True)
-                    clan = torch.from_numpy(arr["opp_clan"]).to(device=w_dev, dtype=torch.long, non_blocking=True)
-                    a_knd = torch.from_numpy(arr["act_kind"]).to(device=w_dev, dtype=torch.long, non_blocking=True)
-                    a_src = torch.from_numpy(arr["act_src"]).to(device=w_dev, dtype=torch.long, non_blocking=True)
-                    a_dst = torch.from_numpy(arr["act_dst"]).to(device=w_dev, dtype=torch.long, non_blocking=True)
-                    a_fts = torch.from_numpy(a_fts_np).to(device=w_dev, non_blocking=True)
-                    l_msk = torch.from_numpy(arr["legal_mask"]).to(device=w_dev, non_blocking=True).ne(0)
-                    t_h2d = time.perf_counter()
+                arr = np.frombuffer(payload, dtype=wire_dtype, count=bsz)
+                override_arr = (
+                    np.frombuffer(payload, dtype="<f4", count=bsz * num_cards, offset=items_bytes).reshape(bsz, num_cards)
+                    if has_override_post else None
+                )
+                batch_cap = (staging_capacity if action_width == MAX_ACTIONS
+                             else max(1, min(32, (8 * 512 ** 2) // action_width ** 2)))
+                base_fixed_batch = fixed_policy_batch if output_mode == 2 and fixed_policy_batch else fixed_inference_batch
+                physical_batch = base_fixed_batch
+                if use_graphs and not physical_batch and use_graph_buckets:
+                    physical_batch = next(b for b in graph_buckets if b >= min(bsz, batch_cap))
+                physical_batch = min(physical_batch, batch_cap)
 
-                    inputs = (c_idx, p_msk, e_fts, own_b, opp_b, clan, a_knd, a_src, a_dst, a_fts, l_msk)
-                    physical_batch = fixed_policy_batch if output_mode == 2 and fixed_policy_batch else fixed_inference_batch
-                    if compact_slots and not physical_batch:
-                        hidden = (arr["card_idx"] == -1) & (arr["pad_mask"] == 0) & (np.abs(e_fts_np[:, :, 0] - 5) < .1)
-                        count = int(hidden.sum(axis=1).max())
-                        width = next(size for size in (1, 4, 8, 16, 32, MAX_TOKENS) if size >= count)
-                        positions = np.full((bsz, width), -1, dtype=np.int64)
-                        for row in range(bsz):
-                            indices = np.flatnonzero(hidden[row])
-                            positions[row, :len(indices)] = indices
-                        inputs += (torch.from_numpy(positions).to(w_dev),)
-                    with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=fp16, cache_enabled=not use_graphs):
-                        forward = w_graphs[output_mode] if use_graphs else lambda values: w_forwards[output_mode](*values)
-                        prediction = fixed_batch_forward(inputs, physical_batch, forward)
-                    out_mat = prediction.cpu().numpy().astype(np.float32)
-                    if stats_on:
-                        t_done = time.perf_counter()
-                        physical_items = ((bsz + physical_batch - 1) // physical_batch * physical_batch) if physical_batch else bsz
-                        record_stats(bsz, physical_items, t_wait1 - t_wait0, t_h2d - t_wait1, t_done - t_h2d)
-
-                resp = struct.pack("<i", bsz) + out_mat.tobytes()
-                conn.sendall(resp)
+                if capture_directory and model_id == 0 and wire_dtype == dt_item:
+                    with gpu_lock:
+                        if captured_items < 256:
+                            destination = os.path.join(capture_directory, f"{captured_items:06d}.bin")
+                            with open(destination + ".tmp", "wb") as capture:
+                                capture.write(hdr)
+                                capture.write(payload)
+                                capture.flush()
+                                os.fsync(capture.fileno())
+                            os.replace(destination + ".tmp", destination)
+                            captured_items += bsz
+                w = pick_worker(worker_slot)
+                w_dev = w["device"]
+                w_lock = w["lock"]
+                w_forwards = w["forwards"]
+                w_graphs = w["graphs"]
+                route = (model_id, output_mode, has_override_post)
+                forward = w_graphs[route] if use_graphs else w_forwards[route]
+                w_amp_dtype = w["amp_dtype"]
+                chunk_size = physical_batch or batch_cap
+                responses = None if shared is not None else [struct.pack("<i", bsz)]
+                out_chunks = [] if shared is not None else None
+                wait_s = h2d_s = gpu_s = physical_items = 0
+                for start in range(0, bsz, chunk_size):
+                    rows = arr[start:start + chunk_size]
+                    count = len(rows)
+                    chunk_physical = (
+                        min(base_fixed_batch, batch_cap)
+                        if base_fixed_batch
+                        else (min(next(b for b in graph_buckets if b >= count), batch_cap)
+                              if use_graphs and use_graph_buckets else 0)
+                    )
+                    slots = w["staging_slots"]
+                    buffers = slots.get()
+                    try:
+                        t_stage0 = time.perf_counter()
+                        staging, wide_staging, override_staging, output_buffer, done = buffers
+                        if output_mode == 1:
+                            staging = staging[:6]
+                        elif action_width > 512:
+                            staging = staging[:6] + wide_staging
+                        host_tensors = tuple(
+                            tensor.view(-1)[:count * action_width * math.prod(tensor.shape[2:])].view(
+                                count, action_width, *tensor.shape[2:]
+                            ) if column >= 6 else tensor[:count]
+                            for column, (_, tensor) in enumerate(staging)
+                        )
+                        for (name, _), target in zip(staging, host_tensors):
+                            np.copyto(target.numpy(), rows[name], casting="unsafe")
+                        if has_override_post:
+                            host_ov = override_staging[:count]
+                            np.copyto(host_ov.numpy(), override_arr[start:start + count], casting="unsafe")
+                            host_tensors += (host_ov,)
+                        t_wait0 = time.perf_counter()
+                        h2d_s += t_wait0 - t_stage0
+                        with w_lock, torch.cuda.device(w_dev), torch.no_grad():
+                            with gpu_slice("inference", lambda: torch.cuda.synchronize(w_dev)):
+                                t_wait1 = time.perf_counter()
+                                if use_graphs:
+                                    prediction = forward(host_tensors, chunk_physical)
+                                else:
+                                    with torch.autocast(device_type="cuda", dtype=w_amp_dtype, enabled=fp16):
+                                        inputs = tuple(t.to(w_dev, non_blocking=True) for t in host_tensors)
+                                        prediction = fixed_batch_forward(inputs, chunk_physical, lambda batch: forward(*batch))
+                                out_cols = prediction.shape[1]
+                                host_output = output_buffer.view(-1)[:count * out_cols].view(count, out_cols)
+                                host_output.copy_(prediction, non_blocking=True)
+                                done.record()
+                        done.synchronize()
+                        if shared is None:
+                            responses.append(host_output.numpy().tobytes())
+                        elif bsz <= chunk_size:
+                            raw_view = host_output.numpy().view(np.uint8).ravel()
+                            total_bytes = 4 + raw_view.size
+                            if total_bytes > len(shared):
+                                out_chunks = None
+                                break
+                            rows = arr = override_arr = None
+                            payload.release()
+                            payload = None
+                            shared[:4] = struct.pack("<i", bsz)
+                            shared[4:total_bytes] = raw_view
+                            out_chunks = total_bytes
+                        else:
+                            out_chunks.append(host_output.numpy().copy(order="C"))
+                        if stats_on:
+                            wait_s += t_wait1 - t_wait0
+                            gpu_s += time.perf_counter() - t_wait1
+                            physical_items += chunk_physical or count
+                    except Exception:
+                        # A failed submission can still own a DMA read of the host buffers.
+                        with w_lock:
+                            torch.cuda.synchronize(w_dev)
+                        raise
+                    finally:
+                        slots.put(buffers)
+                if stats_on:
+                    record_stats(w_dev.index, bsz, physical_items, wait_s, h2d_s, gpu_s)
+                if shared is None:
+                    conn.sendall(b"".join(responses))
+                elif isinstance(out_chunks, int):
+                    conn.sendall(struct.pack("<i", out_chunks))
+                elif out_chunks is None:
+                    break
+                else:
+                    total_bytes = 4 + sum(chunk.nbytes for chunk in out_chunks)
+                    if total_bytes > len(shared):
+                        break
+                    rows = arr = override_arr = None
+                    payload.release()
+                    payload = None
+                    shared[:4] = struct.pack("<i", bsz)
+                    cursor = 4
+                    for chunk in out_chunks:
+                        raw_view = chunk.view(np.uint8).ravel()
+                        end = cursor + raw_view.size
+                        shared[cursor:end] = raw_view
+                        cursor = end
+                    conn.sendall(struct.pack("<i", total_bytes))
         finally:
+            if shared is not None:
+                rows = arr = override_arr = None
+                if isinstance(payload, memoryview):
+                    payload.release()
+                shared.close()
+                try:
+                    os.unlink(shared_path)
+                except (FileNotFoundError, PermissionError):
+                    pass
             conn.close()
 
     client_seq = 0
@@ -1529,12 +2278,20 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=13879)
     parser.add_argument("--fp16", action="store_true")
     parser.add_argument("--zero-shot-indices", nargs="*", type=int, default=None)
+    parser.add_argument("--opponent-checkpoint", action="append", default=[])
+    parser.add_argument("--shared-memory")
+    parser.add_argument("--omega-v4", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--sv2-rule-features", action=argparse.BooleanOptionalAction, default=None,
+                        help="Override the public Extra PP and follower feature contract in init/adapt")
     args = parser.parse_args()
 
     if args.mode == "init":
         torch.manual_seed(20260417)
         with open(args.ast_bank, "r", encoding="utf-8") as f:
             bank = json.load(f)
+        bank["omegaV4"] = True
+        if args.sv2_rule_features is not None:
+            bank["sv2RuleFeatures"] = args.sv2_rule_features
         m = ReshadowOmegaModel(bank)
         if args.ckpt:
             os.makedirs(os.path.dirname(os.path.abspath(args.ckpt)), exist_ok=True)
@@ -1550,6 +2307,8 @@ if __name__ == "__main__":
             bank = json.load(f)
         torch.manual_seed(20260417)
         use_checkpoint_semantics(bank, args.ckpt)
+        if args.sv2_rule_features is not None:
+            bank["sv2RuleFeatures"] = args.sv2_rule_features
         dm, nh, nl, av = infer_model_config_from_checkpoint(args.ckpt)
         m = ReshadowOmegaModel(bank, d_model=dm, n_heads=nh, n_layers=nl, arch_version=av).to(dev)
         adapted = load_compatible_state_dict(m, args.ckpt, bank, dev)
@@ -1573,4 +2332,7 @@ if __name__ == "__main__":
             m.export_rnet(args.rnet, zero_shot_mask=None if args.unseen_id_only else zs_mask)
         print(f"ADAPT_OK cards={m.num_cards} adapted={adapted}")
     elif args.mode == "daemon":
-        serve_cuda_daemon(args.ast_bank, args.ckpt, args.rnet, args.port, fp16=args.fp16)
+        serve_cuda_daemon(args.ast_bank, args.ckpt, args.rnet, args.port, fp16=args.fp16,
+                          opponent_checkpoints=args.opponent_checkpoint,
+                          shared_directory=args.shared_memory,
+                          zero_shot_indices=args.zero_shot_indices)

@@ -29,11 +29,11 @@ class GpuTimesliceContracts(unittest.TestCase):
                 with gpu_slice("learning", lambda: completed.append(True), directory):
                     with gpu_slice("learning", lambda: self.fail("Nested work acquired a second lease"), directory):
                         raise RuntimeError("kernel error")
-            self.assertEqual(completed, [True])
+            self.assertEqual(completed, [])
             with gpu_slice("inference", directory=directory):
                 pass
-            log = [json.loads(line) for line in (Path(directory) / "service.jsonl").read_text().splitlines()]
-            self.assertEqual([row["role"] for row in log], ["learning", "inference"])
+            state = json.loads((Path(directory) / "state.json").read_text())
+            self.assertEqual(state, {"role": "inference", "batches": 1})
             self.assertEqual(list(Path(directory).glob("*.pending")), [])
 
     @unittest.skipUnless(os.name == "posix", "Remote Linux microbatch arbitration")

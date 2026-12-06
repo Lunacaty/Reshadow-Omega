@@ -318,15 +318,264 @@ internal static class OmegaEcologyLab
     private static readonly string[] SevenClans =
         ["精灵", "皇家护卫", "巫师", "龙族", "梦魇", "主教", "超越者"];
 
-    // 7 职业 × 4 行为生态位 = 28 代表流派（严格对齐 209 规范 M = 28）
-    private static readonly (string Name, double Pace, double Burst)[] FourNiches =
-    [
-        ("快攻抢血", 0.14, 0.18),
-        ("节奏铺场", 0.40, 0.35),
-        ("中速控制", 0.68, 0.42),
-        ("协同组合技", 0.76, 0.90),
-    ];
+    // 255 号文档：保留每职业 4 个代表席位（7×4=28 矩阵规模），但彻底取消固定象限硬编码，改由实测行为与克制关系自然涌现
+    internal const int SlotsPerClan = 4;
 
+    internal sealed class DeckBehaviorAccumulator
+    {
+        private readonly object _lock = new();
+        public int WinGames { get; private set; }
+        public double WinTurnsSum { get; private set; }
+        public double WinBurstSum { get; private set; }
+        public int AllGames { get; private set; }
+        public double AllTurnsSum { get; private set; }
+
+        public DeckBehaviorAccumulator() { }
+
+        public DeckBehaviorAccumulator(int winGames, double winTurnsSum, double winBurstSum, int allGames, double allTurnsSum)
+        {
+            WinGames = winGames;
+            WinTurnsSum = winTurnsSum;
+            WinBurstSum = winBurstSum;
+            AllGames = allGames;
+            AllTurnsSum = allTurnsSum;
+        }
+
+        public void RecordGame(bool won, OmegaMatchBehavior beh)
+        {
+            if (beh == null) return;
+            double turns = Math.Max(1, beh.Turns);
+            double burst = beh.SpecialWin ? 1.0 : Math.Clamp(beh.LethalTurnDamage / 20.0, 0.0, 1.0);
+            lock (_lock)
+            {
+                AllGames++;
+                AllTurnsSum += turns;
+                if (won)
+                {
+                    WinGames++;
+                    WinTurnsSum += turns;
+                    WinBurstSum += burst;
+                }
+            }
+        }
+
+        public (double Pace, double Burst, int Samples, double AvgTurns) GetEstimate(double priorMean = 0.5, double priorStrength = 4.0)
+        {
+            lock (_lock)
+            {
+                int nPace = WinGames > 0 ? WinGames : AllGames;
+                double avgTurns = WinGames > 0 ? WinTurnsSum / WinGames : (AllGames > 0 ? AllTurnsSum / AllGames : 8.0);
+                double rawPace = nPace > 0 ? Math.Clamp((avgTurns - 4.0) / 8.0, 0.0, 1.0) : priorMean;
+                double pace = (nPace * rawPace + priorStrength * priorMean) / (nPace + priorStrength);
+                double rawBurst = WinGames > 0 ? Math.Clamp(WinBurstSum / WinGames, 0.0, 1.0) : priorMean;
+                double burst = (WinGames * rawBurst + priorStrength * priorMean) / (WinGames + priorStrength);
+                return (pace, burst, AllGames, avgTurns);
+            }
+        }
+
+        public SavedBehaviorRecord ToRecord(string deckKey)
+        {
+            lock (_lock)
+                return new SavedBehaviorRecord(deckKey, WinGames, WinTurnsSum, WinBurstSum, AllGames, AllTurnsSum);
+        }
+    }
+
+    internal static void RecordBlockBehaviors(OmegaDuelBlock block, ConcurrentDictionary<string, DeckBehaviorAccumulator> behaviorStats)
+    {
+        if (block?.Behaviors == null || behaviorStats == null) return;
+        var accA = behaviorStats.GetOrAdd(block.DeckA, _ => new DeckBehaviorAccumulator());
+        var accB = behaviorStats.GetOrAdd(block.DeckB, _ => new DeckBehaviorAccumulator());
+        int n = Math.Min(block.Winners.Length, block.Behaviors.Length);
+        for (int i = 0; i < n; i++)
+        {
+            var beh = block.Behaviors[i];
+            if (beh == null) continue;
+            int w = block.Winners[i];
+            accA.RecordGame(w == 0, beh);
+            accB.RecordGame(w == 1, beh);
+        }
+    }
+
+    internal static int DeckL1Distance(ConstructedDeck a, ConstructedDeck b)
+    {
+        var map = new Dictionary<int, int>(a.Cards.Count + b.Cards.Count);
+        foreach (var (cid, cnt) in a.Cards) map[cid] = map.GetValueOrDefault(cid) + cnt;
+        foreach (var (cid, cnt) in b.Cards) map[cid] = map.GetValueOrDefault(cid) - cnt;
+        int sum = 0;
+        foreach (var v in map.Values) sum += Math.Abs(v);
+        return sum;
+    }
+
+    internal static double[] BuildEcologyFeature(
+        Candidate cand,
+        IReadOnlyList<ArchetypeSlot> panel,
+        EcologyEquilibrium eq,
+        ConcurrentDictionary<(string A, string B), List<double>> cache,
+        ConcurrentDictionary<string, DeckBehaviorAccumulator> behaviorStats,
+        double behaviorAlpha = 0.35)
+    {
+        int m = panel.Count;
+        var feat = new double[m + 2];
+        double invSqrtM = m > 0 ? 1.0 / Math.Sqrt(m) : 1.0;
+        for (int i = 0; i < m; i++)
+            feat[i] = LookupMeanScore(cand.Key, panel[i].Candidate.Key, cache) * invSqrtM;
+        var (pace, burst, _, _) = behaviorStats != null && behaviorStats.TryGetValue(cand.Key, out var acc)
+            ? acc.GetEstimate()
+            : (0.5, 0.5, 0, 8.0);
+        feat[m] = behaviorAlpha * pace;
+        feat[m + 1] = behaviorAlpha * burst;
+        return feat;
+    }
+
+    internal static double L2Distance(double[] a, double[] b)
+    {
+        double sum = 0.0;
+        int n = Math.Min(a.Length, b.Length);
+        for (int i = 0; i < n; i++)
+        {
+            double d = a[i] - b[i];
+            sum += d * d;
+        }
+        return Math.Sqrt(sum);
+    }
+
+    internal static void ApplyEmergentGroupArchiving(
+        List<ArchetypeSlot> elites,
+        int groupBase,
+        IReadOnlyList<Candidate> survivors,
+        IReadOnlyList<ArchetypeSlot> metaPanel,
+        EcologyEquilibrium eq,
+        ConcurrentDictionary<(string A, string B), List<double>> pairCache,
+        ConcurrentDictionary<string, DeckBehaviorAccumulator> behaviorStats,
+        double nicheDistThreshold = 0.22,
+        int minSameNicheL1 = 12,
+        int minCloneL1 = 6,
+        double replaceMargin = 0.01)
+    {
+        if (survivors == null || survivors.Count == 0) return;
+        var usedKeys = elites.Skip(groupBase).Take(SlotsPerClan).Select(e => e.Candidate.Key).ToHashSet(StringComparer.Ordinal);
+        var ordered = survivors
+            .Select(c => (Cand: c, Score: WeightedScoreAgainstPanel(c, metaPanel, eq, pairCache)))
+            .OrderByDescending(x => x.Score)
+            .ToArray();
+
+        foreach (var item in ordered)
+        {
+            if (usedKeys.Contains(item.Cand.Key)) continue;
+            var candFeat = BuildEcologyFeature(item.Cand, metaPanel, eq, pairCache, behaviorStats);
+
+            int nearestSlot = -1;
+            double nearestDist = double.MaxValue;
+            int nearestL1 = int.MaxValue;
+            bool tooCloseToOther = false;
+            var slotDists = new double[SlotsPerClan];
+            var slotL1s = new int[SlotsPerClan];
+            for (int n = 0; n < SlotsPerClan; n++)
+            {
+                var inc = elites[groupBase + n];
+                var incFeat = BuildEcologyFeature(inc.Candidate, metaPanel, eq, pairCache, behaviorStats);
+                double d = L2Distance(candFeat, incFeat);
+                int l1 = DeckL1Distance(item.Cand.Deck, inc.Candidate.Deck);
+                slotDists[n] = d;
+                slotL1s[n] = l1;
+                if (d < nearestDist || (Math.Abs(d - nearestDist) < 1e-9 && l1 < nearestL1))
+                {
+                    nearestDist = d;
+                    nearestL1 = l1;
+                    nearestSlot = n;
+                }
+            }
+            if (nearestSlot < 0) continue;
+
+            // 情况 A（同生态位迭代）：L1 < 12 或 生态距离 < tau_niche，只能挑战最近擂主
+            bool sameNiche = nearestL1 < minSameNicheL1 || nearestDist < nicheDistThreshold;
+            int targetLocalSlot;
+            if (sameNiche)
+            {
+                targetLocalSlot = nearestSlot;
+                // 防克隆：替换 nearestSlot 后仍需与其他 3 个席位保持最小牌表差异 >= 6
+                for (int n = 0; n < SlotsPerClan; n++)
+                    if (n != targetLocalSlot && slotL1s[n] < minCloneL1) tooCloseToOther = true;
+                if (tooCloseToOther) continue;
+            }
+            else
+            {
+                // 情况 B（新流派涌现）：与全部 4 擂主均保持足够构筑与生态差异，挑战最弱席位
+                for (int n = 0; n < SlotsPerClan; n++)
+                    if (slotL1s[n] < minCloneL1) tooCloseToOther = true;
+                if (tooCloseToOther) continue;
+                targetLocalSlot = Enumerable.Range(0, SlotsPerClan)
+                    .OrderBy(n => WeightedScoreAgainstPanel(elites[groupBase + n].Candidate, metaPanel, eq, pairCache))
+                    .ThenBy(n => eq?.ArchetypeShares.GetValueOrDefault(elites[groupBase + n].Id, 0.0) ?? 0.0)
+                    .First();
+            }
+
+            int slotIdx = groupBase + targetLocalSlot;
+            var incumbent = elites[slotIdx];
+            double incScore = WeightedScoreAgainstPanel(incumbent.Candidate, metaPanel, eq, pairCache);
+            if (item.Score > incScore + replaceMargin)
+            {
+                usedKeys.Remove(incumbent.Candidate.Key);
+                usedKeys.Add(item.Cand.Key);
+                var (pace, burst, _, _) = behaviorStats != null && behaviorStats.TryGetValue(item.Cand.Key, out var acc)
+                    ? acc.GetEstimate()
+                    : (0.5, 0.5, 0, 8.0);
+                elites[slotIdx] = incumbent with
+                {
+                    PaceIndex = Math.Round(pace, 3),
+                    BurstIndex = Math.Round(burst, 3),
+                    Candidate = item.Cand,
+                };
+            }
+        }
+    }
+
+    internal static void RefreshEmergentNicheLabels(
+        List<ArchetypeSlot> elites,
+        AiSettings[] profiles,
+        ConcurrentDictionary<string, DeckBehaviorAccumulator> behaviorStats)
+    {
+        for (int gIdx = 0; gIdx < profiles.Length; gIdx++)
+        {
+            int groupBase = gIdx * SlotsPerClan;
+            var rawLabels = new string[SlotsPerClan];
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int n = 0; n < SlotsPerClan; n++)
+            {
+                var slot = elites[groupBase + n];
+                var (pace, burst, samples, avgTurns) = behaviorStats != null && behaviorStats.TryGetValue(slot.Candidate.Key, out var acc)
+                    ? acc.GetEstimate()
+                    : (slot.PaceIndex, slot.BurstIndex, 0, 8.0);
+                string label;
+                if (samples <= 0) label = $"待测#{n + 1}";
+                else if (burst >= 0.65) label = $"高爆发(B{burst:F2})";
+                else if (avgTurns <= 6.5) label = $"速攻(T{avgTurns:F1})";
+                else if (avgTurns <= 8.2) label = $"节奏(T{avgTurns:F1})";
+                else if (avgTurns <= 10.0) label = $"中速(T{avgTurns:F1})";
+                else label = $"后期(T{avgTurns:F1})";
+                rawLabels[n] = label;
+                counts[label] = counts.GetValueOrDefault(label) + 1;
+            }
+            var seen = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int n = 0; n < SlotsPerClan; n++)
+            {
+                var slot = elites[groupBase + n];
+                var (pace, burst, _, _) = behaviorStats != null && behaviorStats.TryGetValue(slot.Candidate.Key, out var acc)
+                    ? acc.GetEstimate()
+                    : (slot.PaceIndex, slot.BurstIndex, 0, 8.0);
+                string baseLbl = rawLabels[n];
+                string nicheName = counts[baseLbl] > 1 ? $"{baseLbl}#{seen[baseLbl] = seen.GetValueOrDefault(baseLbl) + 1}" : baseLbl;
+                elites[groupBase + n] = slot with
+                {
+                    NicheName = nicheName,
+                    PaceIndex = Math.Round(pace, 3),
+                    BurstIndex = Math.Round(burst, 3),
+                };
+            }
+        }
+    }
+
+    internal sealed record SavedBehaviorRecord(string DeckKey, int WinGames, double WinTurnsSum, double WinBurstSum, int AllGames, double AllTurnsSum);
     private sealed record SavedDeckRecord(string Clan, int[][] Cards, string ProfileId = null);
     private sealed record SavedPairRecord(SavedDeckRecord DeckA, SavedDeckRecord DeckB, double[] Scores);
     private sealed record SavedEliteSlot(int Index, string Id, string Clan, string NicheName, double PaceIndex, double BurstIndex, SavedDeckRecord Deck);
@@ -340,7 +589,8 @@ internal static class OmegaEcologyLab
         EcologyRoundSnapshot[] RoundSnapshots = null,
         string PoolId = null,
         string[] EnabledPacks = null,
-        int Seed = 0);
+        int Seed = 0,
+        SavedBehaviorRecord[] Behaviors = null);
 
     internal static OmegaMetaReport RunLegendsRiseTabulaRasa(int metaGenerations = 6, bool verbose = true)
     {
@@ -535,35 +785,67 @@ internal static class OmegaEcologyLab
             : profiles.ToDictionary(ai => ai.Id, ai => new DeckFactory(masterPool, masterView, ai));
 
         var rng = new Random(settings.Seed);
-        var elites = new List<ArchetypeSlot>(profiles.Length * FourNiches.Length);
+        // 255 号文档：Gen 0 冷启动改用最大牌表 L1 距离初始化（彻底取消按静态 FourNiches 强凑 4 套）
+        var elites = new List<ArchetypeSlot>(profiles.Length * SlotsPerClan);
         foreach (var ai in profiles)
         {
             var gen = generators[ai.Id];
             var df = ai.SeedDecks?.Length > 0 ? new DeckFactory(masterPool, masterView, ai) : null;
-            var usedKeys = new HashSet<string>();
-            for (int n = 0; n < FourNiches.Length; n++)
+            var poolCands = new List<Candidate>(32);
+            var seenPoolKeys = new HashSet<string>(StringComparer.Ordinal);
+            if (df != null)
             {
-                Candidate cand = null;
-                if (df != null && n < df.SeedDecks.Length)
+                foreach (var sd in df.SeedDecks)
                 {
-                    var seeded = df.SeedDecks[n] with { Key = OmegaEvidence.DeckKey(df.SeedDecks[n].Deck) };
-                    if (usedKeys.Add(seeded.Key)) cand = seeded;
+                    var seeded = sd with { Key = OmegaEvidence.DeckKey(sd.Deck) };
+                    if (seenPoolKeys.Add(seeded.Key)) poolCands.Add(seeded);
                 }
-                for (int tries = 0; cand == null && tries < 64; tries++)
+            }
+            for (int tries = 0; poolCands.Count < 24 && tries < 96; tries++)
+            {
+                double randPace = 0.15 + 0.70 * rng.NextDouble();
+                double randBurst = 0.15 + 0.70 * rng.NextDouble();
+                var p = gen.SampleTabulaRasa(rng, randPace, randBurst);
+                if (p != null && seenPoolKeys.Add(p.Key)) poolCands.Add(p);
+            }
+            var picked = new List<Candidate>(SlotsPerClan);
+            if (poolCands.Count > 0)
+            {
+                picked.Add(poolCands[0]);
+                while (picked.Count < SlotsPerClan && picked.Count < poolCands.Count)
                 {
-                    var p = gen.SampleTabulaRasa(rng, FourNiches[n].Pace, FourNiches[n].Burst);
-                    if (p != null && usedKeys.Add(p.Key)) cand = p;
+                    Candidate bestFar = null;
+                    int bestMinDist = -1;
+                    foreach (var cand in poolCands)
+                    {
+                        if (picked.Any(x => x.Key == cand.Key)) continue;
+                        int minDist = picked.Min(x => DeckL1Distance(cand.Deck, x.Deck));
+                        if (minDist > bestMinDist)
+                        {
+                            bestMinDist = minDist;
+                            bestFar = cand;
+                        }
+                    }
+                    if (bestFar == null) break;
+                    picked.Add(bestFar);
                 }
-                cand ??= gen.SampleTabulaRasa(rng, FourNiches[n].Pace, FourNiches[n].Burst)
+            }
+            while (picked.Count < SlotsPerClan)
+            {
+                var fallback = gen.SampleTabulaRasa(rng, 0.5, 0.5)
                     ?? throw new InvalidOperationException($"无法为分组 {ai.Id} ({ai.LeaderClan}) 构造满足选卡约束的初始牌组。");
-                var sum = AstCardRoleScanner.SummarizeDeck(cand.Deck, masterPool, sharedProfiles);
-                elites.Add(new ArchetypeSlot(elites.Count, $"{ai.Id}·{FourNiches[n].Name}", ai.LeaderClan, FourNiches[n].Name,
-                    Math.Round(sum.PaceIndex, 3), Math.Round(sum.SynergyBurstIndex, 3), cand));
+                picked.Add(fallback);
+            }
+            for (int n = 0; n < SlotsPerClan; n++)
+            {
+                elites.Add(new ArchetypeSlot(elites.Count, $"{ai.Id}·席位{n + 1}", ai.LeaderClan, $"待测#{n + 1}",
+                    0.5, 0.5, picked[n]));
             }
         }
         int panelSize = Math.Clamp(settings.OpponentsPerAi * 3, 4, elites.Count);
 
         var pairCache = new ConcurrentDictionary<(string A, string B), List<double>>();
+        var behaviorStats = new ConcurrentDictionary<string, DeckBehaviorAccumulator>(StringComparer.Ordinal);
         var allObservedDecks = new ConcurrentDictionary<string, Candidate>();
         foreach (var e in elites) allObservedDecks[e.Candidate.Key] = e.Candidate;
 
@@ -575,7 +857,7 @@ internal static class OmegaEcologyLab
         string weightsHash = OmegaResearchRun.HashFile(rnetPath);
         var runInputs = new
         {
-            protocol = "ecology-paired-journal-v1", settings, weightsHash, allocation, requireStandardSubset,
+            protocol = "ecology-paired-journal-v2", settings, weightsHash, allocation, requireStandardSubset,
             actualWeights = OmegaResearchRun.HashFile(effective.RnetPath),
             actualCheckpoint = File.Exists(effective.CkptPath) ? OmegaResearchRun.HashFile(effective.CkptPath) : null,
             astHash = OmegaResearchRun.HashFile(effective.AstBankPath),
@@ -651,6 +933,11 @@ internal static class OmegaEcologyLab
                         var cB = RestoreDeck(pr.DeckB);
                         pairCache[(cA.Key, cB.Key)] = pr.Scores.ToList();
                     }
+                    if (saved.Behaviors != null)
+                    {
+                        foreach (var br in saved.Behaviors)
+                            behaviorStats[br.DeckKey] = new DeckBehaviorAccumulator(br.WinGames, br.WinTurnsSum, br.WinBurstSum, br.AllGames, br.AllTurnsSum);
+                    }
                     surrogateGenReports.AddRange(saved.SurrogateReports);
                     if (saved.RoundSnapshots != null)
                         roundSnapshots.AddRange(saved.RoundSnapshots);
@@ -690,7 +977,8 @@ internal static class OmegaEcologyLab
             totalGames += EnsureMatrixEvaluated(workerPools, encoder, sharedProfiles, inferencer, elites,
                 minPairs: matPairs, baseSeed: 900000 + genIdx * 50000, simBudget, maxDecisions, pairCache, ref invalidPairs, cancellation, evidenceRoot,
                 added => onProgress?.Invoke(new SearchProgress("search", genIdx, matBaseline + added,
-                    added, Math.Max(matEstimated, added), invalidPairs)));
+                    added, Math.Max(matEstimated, added), invalidPairs)), behaviorStats);
+            RefreshEmergentNicheLabels(elites, profiles, behaviorStats);
             onProgress?.Invoke(new SearchProgress("search", genIdx, totalGames, totalGames - genStartGames, Math.Max(estGenGames, totalGames - genStartGames), invalidPairs));
 
             var matrix = BuildPayoffMatrix(elites, pairCache);
@@ -705,7 +993,7 @@ internal static class OmegaEcologyLab
             {
                 string reqJson = Path.Combine(workDir, $"cmamae_req_g{genIdx}.json");
                 string outJson = Path.Combine(workDir, $"cmamae_out_g{genIdx}.json");
-                ExportSurrogateRequest(reqJson, elites, eq, pairCache, allObservedDecks, generators, profiles, encoder, masterPool, sharedProfiles, inferencer.WeightFingerprint, genIdx);
+                ExportSurrogateRequest(reqJson, elites, eq, pairCache, behaviorStats, allObservedDecks, generators, profiles, encoder, inferencer.WeightFingerprint, genIdx);
 
                 Stage3SelfTest.RunPython([
                     surrogatePy,
@@ -797,7 +1085,7 @@ internal static class OmegaEcologyLab
                 {
                     int done1 = phase1Base + added;
                     onProgress?.Invoke(new SearchProgress("search", genIdx, done1, done1 - genStartGames, Math.Max(estGenGames, done1 - genStartGames), invPhase1));
-                });
+                }, behaviorStats);
             onProgress?.Invoke(new SearchProgress("search", genIdx, totalGames, totalGames - genStartGames, Math.Max(estGenGames, totalGames - genStartGames), invalidPairs));
 
             if (surrogateSources.Count != 0)
@@ -835,57 +1123,22 @@ internal static class OmegaEcologyLab
                 {
                     int done2 = phase2Base + added;
                     onProgress?.Invoke(new SearchProgress("search", genIdx, done2, done2 - genStartGames, Math.Max(estGenGames, done2 - genStartGames), invPhase2));
-                });
+                }, behaviorStats);
 
+            // 255 号文档：基于「克制关系 + 实测行为」的自然涌现归档（同生态位迭代替换最近擂主，新流派替换最弱席位）
             for (int gIdx = 0; gIdx < profiles.Length; gIdx++)
             {
-                var surv = survivorsByGroup[gIdx];
-                if (surv.Length == 0) continue;
-
-                int groupBase = gIdx * FourNiches.Length;
-                var usedGroupKeys = elites.Skip(groupBase).Take(FourNiches.Length)
-                    .Select(e => e.Candidate.Key)
-                    .ToHashSet();
-
-                // 按四个行为生态位独立归档与择优晋级，允许同一代内多个生态位同步进化且互不克隆覆盖
-                var scoredSurv = surv
-                    .Select(c =>
-                    {
-                        var s = AstCardRoleScanner.SummarizeDeck(c.Deck, masterPool, sharedProfiles);
-                        int niche = Enumerable.Range(0, FourNiches.Length)
-                            .MinBy(n => Math.Abs(s.PaceIndex - FourNiches[n].Pace) + Math.Abs(s.SynergyBurstIndex - FourNiches[n].Burst));
-                        return (Cand: c, Score: WeightedScoreAgainstPanel(c, metaPanel, eq, pairCache), Sum: s, Niche: niche);
-                    })
-                    .OrderByDescending(x => x.Score)
-                    .ToArray();
-
-                for (int n = 0; n < FourNiches.Length; n++)
-                {
-                    var bestForNiche = scoredSurv.FirstOrDefault(x => x.Niche == n && !usedGroupKeys.Contains(x.Cand.Key));
-                    if (bestForNiche.Cand == null) continue;
-                    int slotIdx = groupBase + n;
-                    var incumbent = elites[slotIdx];
-                    double incScore = WeightedScoreAgainstPanel(incumbent.Candidate, metaPanel, eq, pairCache);
-                    if (bestForNiche.Score > incScore + 0.01)
-                    {
-                        usedGroupKeys.Remove(incumbent.Candidate.Key);
-                        usedGroupKeys.Add(bestForNiche.Cand.Key);
-                        elites[slotIdx] = incumbent with
-                        {
-                            PaceIndex = Math.Round(bestForNiche.Sum.PaceIndex, 3),
-                            BurstIndex = Math.Round(bestForNiche.Sum.SynergyBurstIndex, 3),
-                            Candidate = bestForNiche.Cand,
-                        };
-                    }
-                }
+                ApplyEmergentGroupArchiving(
+                    elites, gIdx * SlotsPerClan, survivorsByGroup[gIdx], metaPanel, eq, pairCache, behaviorStats);
             }
+            RefreshEmergentNicheLabels(elites, profiles, behaviorStats);
 
             // 在本代精英晋级替换完成后重新求解当期末态均衡，确保 RoundHistory 真实反映当期新晋级构筑而非上一代旧均衡
             var postGenMatrix = BuildPayoffMatrix(elites, pairCache);
             var postGenEq = MetaEcologySolver.Solve(elites, postGenMatrix, adaptiveMass: adaptiveMass, perClanFloor: perClanFloor);
             var genLeaders = profiles.Select((aiCfg, gIdx) =>
             {
-                var groupSlots = elites.Skip(gIdx * FourNiches.Length).Take(FourNiches.Length).ToArray();
+                var groupSlots = elites.Skip(gIdx * SlotsPerClan).Take(SlotsPerClan).ToArray();
                 var topSlot = groupSlots.MaxBy(e => postGenEq.ExpectedMetaWinRates.GetValueOrDefault(e.Id, 0.5))!;
                 double groupShare = groupSlots.Sum(e => postGenEq.ArchetypeShares.GetValueOrDefault(e.Id, 0.0));
                 return new EcologyRoundLeader(
@@ -903,7 +1156,7 @@ internal static class OmegaEcologyLab
                 genLeaders));
             onProgress?.Invoke(new SearchProgress("search", genIdx, totalGames, genPlayedGames, Math.Max(1, genPlayedGames), invalidPairs));
 
-            SaveMetaCheckpoint(ckptFile, genIdx, totalGames, invalidPairs, elites, pairCache, allObservedDecks,
+            SaveMetaCheckpoint(ckptFile, genIdx, totalGames, invalidPairs, elites, pairCache, behaviorStats, allObservedDecks,
                 surrogateGenReports, roundSnapshots, masterPool.PoolId, effectiveReportPacks, settings.Seed);
         }
 
@@ -920,7 +1173,8 @@ internal static class OmegaEcologyLab
         totalGames += EnsureMatrixEvaluated(workerPools, encoder, sharedProfiles, inferencer, elites,
             minPairs: finalMatPairs, baseSeed: 2100000, simBudget, maxDecisions, finalPairCache, ref invalidPairs, cancellation, evidenceRoot,
             added => onProgress?.Invoke(new SearchProgress("final", 0, finalMatBaseline + added,
-                added, Math.Max(estFinalGames, added), invalidPairs)));
+                added, Math.Max(estFinalGames, added), invalidPairs)), behaviorStats);
+        RefreshEmergentNicheLabels(elites, profiles, behaviorStats);
         onProgress?.Invoke(new SearchProgress("final", 0, totalGames, totalGames - finalStartGames, Math.Max(estFinalGames, totalGames - finalStartGames), invalidPairs));
 
         var finalMatrix = BuildPayoffMatrix(elites, finalPairCache);
@@ -1004,7 +1258,8 @@ internal static class OmegaEcologyLab
             ablationPairs, simBudget, maxDecisions, ref totalGames, ref invalidPairs, cancellation, evidenceRoot);
 
         var sampleReplay = RecordExplainableMatch(masterPool, masterView, encoder, sharedProfiles, inferencer,
-            championSlot, runnerUpSlot, seed: 20260888, simBudget: Math.Max(simBudget, 8), maxDecisions: maxDecisions);
+            championSlot, runnerUpSlot, seed: 20260888, simBudget: Math.Max(simBudget, 8), maxDecisions: maxDecisions,
+            rosterBelief: BuildMetaBelief(elites, eq72));
         onSample?.Invoke(sampleReplay);
         int finalPlayedGames = totalGames - finalStartGames;
         onProgress?.Invoke(new SearchProgress("final", 0, totalGames, finalPlayedGames, Math.Max(1, finalPlayedGames), invalidPairs));
@@ -1051,6 +1306,7 @@ internal static class OmegaEcologyLab
         int invalidPairs,
         IReadOnlyList<ArchetypeSlot> elites,
         ConcurrentDictionary<(string A, string B), List<double>> pairCache,
+        ConcurrentDictionary<string, DeckBehaviorAccumulator> behaviorStats,
         ConcurrentDictionary<string, Candidate> allDecks,
         IReadOnlyList<JsonElement> surrogateReports,
         IReadOnlyList<EcologyRoundSnapshot> roundSnapshots,
@@ -1076,7 +1332,11 @@ internal static class OmegaEcologyLab
                 savedPairs.Add(new SavedPairRecord(ToRec(cA), ToRec(cB), snap));
         }
 
-        var ckpt = new SavedMetaCheckpoint(completedGen, totalGames, invalidPairs, savedElites, savedPairs.ToArray(), surrogateReports.ToArray(), roundSnapshots?.ToArray(), poolId, enabledPacks, seed);
+        var savedBehaviors = behaviorStats == null
+            ? null
+            : behaviorStats.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Value.ToRecord(kv.Key)).ToArray();
+        var ckpt = new SavedMetaCheckpoint(completedGen, totalGames, invalidPairs, savedElites, savedPairs.ToArray(),
+            surrogateReports.ToArray(), roundSnapshots?.ToArray(), poolId, enabledPacks, seed, savedBehaviors);
         OmegaResearchRun.WriteJson(ckptFile, ckpt);
     }
 
@@ -1084,7 +1344,8 @@ internal static class OmegaEcologyLab
         CardPoolRuntime[] workerPools, OmegaEncoder encoder, Dictionary<int, CardSemanticProfile> sharedProfiles,
         IOmegaInferencer inferencer, IReadOnlyList<ArchetypeSlot> elites, int minPairs, int baseSeed, int simBudget, int maxDecisions,
         ConcurrentDictionary<(string A, string B), List<double>> cache, ref int invalidPairs, CancellationToken cancellation,
-        string evidenceRoot, Action<int> onGamesAdded = null)
+        string evidenceRoot, Action<int> onGamesAdded = null,
+        ConcurrentDictionary<string, DeckBehaviorAccumulator> behaviorStats = null)
     {
         var jobs = new List<(Candidate A, Candidate B, int Needed, int Seed)>();
         var scheduledPairs = new HashSet<(string A, string B)>();
@@ -1115,9 +1376,26 @@ internal static class OmegaEcologyLab
             for (int p = 0; p < job.Needed; p++)
                 pairs.Add(new(job.A, job.B, Seeds.Combine(job.Seed, start + p)));
         }
+        var metaBelief = elites.Count > 0 ? new OpponentRosterBelief(elites.Select(e => e.Candidate)) : null;
         return OmegaPairEvaluation.Run(workerPools, encoder, sharedProfiles, inferencer,
             pairs, simBudget, maxDecisions, cache, evidenceRoot, "matrix-" + baseSeed,
-            ref invalidPairs, cancellation, onGamesAdded);
+            ref invalidPairs, cancellation, onGamesAdded,
+            onBlock: behaviorStats == null ? null : block => RecordBlockBehaviors(block, behaviorStats),
+            rosterBelief: metaBelief);
+    }
+
+    private static OpponentRosterBelief BuildMetaBelief(IReadOnlyList<ArchetypeSlot> panel, EcologyEquilibrium equilibrium)
+    {
+        if (panel == null || panel.Count == 0) return null;
+        var weighted = new List<(Candidate, double)>(panel.Count);
+        for (int i = 0; i < panel.Count; i++)
+        {
+            double w = equilibrium?.ArchetypeShares != null
+                ? Math.Max(1e-4, equilibrium.ArchetypeShares.GetValueOrDefault(panel[i].Id, 1.0 / panel.Count))
+                : 1.0;
+            weighted.Add((panel[i].Candidate, w));
+        }
+        return new OpponentRosterBelief(weighted);
     }
 
     private static int EvaluateCandidatesAgainstPanelParallel(
@@ -1125,7 +1403,8 @@ internal static class OmegaEcologyLab
         IOmegaInferencer inferencer, IReadOnlyList<Candidate> candidates, IReadOnlyList<ArchetypeSlot> panel,
         int minPairsPerFoe, int seedBase, int simBudget, int maxDecisions, ConcurrentDictionary<(string A, string B), List<double>> cache,
         ref int invalidPairs, CancellationToken cancellation, EcologyEquilibrium equilibrium,
-        OmegaAllocationOptions allocation, string evidenceRoot, Action<int> onGamesAdded = null)
+        OmegaAllocationOptions allocation, string evidenceRoot, Action<int> onGamesAdded = null,
+        ConcurrentDictionary<string, DeckBehaviorAccumulator> behaviorStats = null)
     {
         var jobs = new List<(Candidate A, Candidate B, int Seed)>();
         var scheduledPairs = new HashSet<(string A, string B)>();
@@ -1133,7 +1412,7 @@ internal static class OmegaEcologyLab
         if (allocation.Mode == "adaptive")
             return EvaluateCandidatesAdaptively(workerPools, encoder, sharedProfiles, inferencer,
                 distinctCands, panel, equilibrium, allocation, minPairsPerFoe, seedBase, simBudget,
-                maxDecisions, cache, ref invalidPairs, cancellation, evidenceRoot, onGamesAdded);
+                maxDecisions, cache, ref invalidPairs, cancellation, evidenceRoot, onGamesAdded, behaviorStats);
         for (int c = 0; c < distinctCands.Length; c++)
         {
             var cand = distinctCands[c];
@@ -1152,9 +1431,12 @@ internal static class OmegaEcologyLab
                         OmegaAdaptiveAllocation.PairSeed(seedBase, cand.Key, foe.Key, p)));
             }
         }
+        var metaBelief = BuildMetaBelief(panel, equilibrium);
         return OmegaPairEvaluation.Run(workerPools, encoder, sharedProfiles, inferencer,
             jobs.Select(j => new OmegaPairJob(j.A, j.B, j.Seed)).ToArray(), simBudget, maxDecisions,
-            cache, evidenceRoot, "screen-" + seedBase, ref invalidPairs, cancellation, onGamesAdded);
+            cache, evidenceRoot, "screen-" + seedBase, ref invalidPairs, cancellation, onGamesAdded,
+            onBlock: behaviorStats == null ? null : block => RecordBlockBehaviors(block, behaviorStats),
+            rosterBelief: metaBelief);
     }
 
     private static int EvaluateCandidatesAdaptively(
@@ -1163,7 +1445,8 @@ internal static class OmegaEcologyLab
         EcologyEquilibrium equilibrium, OmegaAllocationOptions allocation, int minPairs,
         int baseSeed, int simulations, int maxDecisions,
         ConcurrentDictionary<(string A, string B), List<double>> cache, ref int invalidPairs,
-        CancellationToken cancellation, string evidenceRoot, Action<int> onGamesAdded)
+        CancellationToken cancellation, string evidenceRoot, Action<int> onGamesAdded,
+        ConcurrentDictionary<string, DeckBehaviorAccumulator> behaviorStats = null)
     {
         var matchups = (from candidate in candidates.Select((deck, index) => (deck, index))
                         from foe in panel
@@ -1221,9 +1504,12 @@ internal static class OmegaEcologyLab
             }
             int before = games;
             int invalidBefore = invalidPairs;
+            var metaBelief = BuildMetaBelief(panel, equilibrium);
             games += OmegaPairEvaluation.Run(pools, encoder, profiles, model, jobs, simulations, maxDecisions,
                 cache, evidenceRoot, $"adaptive-screen-{baseSeed}-wave-{wave}", ref invalidPairs, cancellation,
-                added => onGamesAdded?.Invoke(before + added));
+                added => onGamesAdded?.Invoke(before + added),
+                onBlock: behaviorStats == null ? null : block => RecordBlockBehaviors(block, behaviorStats),
+                rosterBelief: metaBelief);
             if (invalidPairs != invalidBefore)
                 throw new InvalidDataException("Adaptive wave contains invalid games; paired evidence was retained.");
             used += jobs.Count;
@@ -1305,15 +1591,25 @@ internal static class OmegaEcologyLab
         IReadOnlyList<ArchetypeSlot> elites,
         EcologyEquilibrium eq,
         ConcurrentDictionary<(string A, string B), List<double>> cache,
+        ConcurrentDictionary<string, DeckBehaviorAccumulator> behaviorStats,
         ConcurrentDictionary<string, Candidate> allDecks,
         Dictionary<string, SynergyDeckGenerator> generators,
         AiSettings[] profiles,
         OmegaEncoder encoder,
-        CardPoolRuntime pool,
-        Dictionary<int, CardSemanticProfile> sharedProfiles, string modelFingerprint, int generation)
+        string modelFingerprint, int generation)
     {
         int[][] EncodeDeck(ConstructedDeck d)
             => d.Cards.OrderBy(x => x.cardId).Select(x => new[] { encoder.CardIdToIndex[x.cardId], x.count }).ToArray();
+
+        (double Pace, double Burst, double Weight) ObservedBehavior(string deckKey)
+        {
+            if (behaviorStats != null && behaviorStats.TryGetValue(deckKey, out var acc))
+            {
+                var (pace, burst, samples, _) = acc.GetEstimate();
+                return (pace, burst, Math.Clamp(samples / 8.0, 0.1, 1.0));
+            }
+            return (0.5, 0.5, 0.1);
+        }
 
         var records = new List<object>();
         foreach (var kv in cache.OrderBy(p => p.Key.A, StringComparer.Ordinal).ThenBy(p => p.Key.B, StringComparer.Ordinal))
@@ -1323,16 +1619,17 @@ internal static class OmegaEcologyLab
             if (snap.Count == 0) continue;
             if (!allDecks.TryGetValue(kv.Key.A, out var dA) || !allDecks.TryGetValue(kv.Key.B, out var dB)) continue;
             double scoreAB = snap.Average();
-            var sumA = AstCardRoleScanner.SummarizeDeck(dA.Deck, pool, sharedProfiles);
-            var sumB = AstCardRoleScanner.SummarizeDeck(dB.Deck, pool, sharedProfiles);
+            var behA = ObservedBehavior(dA.Key);
+            var behB = ObservedBehavior(dB.Key);
             records.Add(new
             {
                 deckA = EncodeDeck(dA.Deck),
                 deckB = EncodeDeck(dB.Deck),
                 scoreAB = Math.Round(scoreAB, 4),
                 pairs = snap.Count,
-                paceA = Math.Round(sumA.PaceIndex, 4),
-                burstA = Math.Round(sumA.SynergyBurstIndex, 4),
+                paceA = Math.Round(behA.Pace, 4),
+                burstA = Math.Round(behA.Burst, 4),
+                behWeightA = Math.Round(behA.Weight, 4),
             });
             records.Add(new
             {
@@ -1340,8 +1637,9 @@ internal static class OmegaEcologyLab
                 deckB = EncodeDeck(dA.Deck),
                 scoreAB = Math.Round(1.0 - scoreAB, 4),
                 pairs = snap.Count,
-                paceA = Math.Round(sumB.PaceIndex, 4),
-                burstA = Math.Round(sumB.SynergyBurstIndex, 4),
+                paceA = Math.Round(behB.Pace, 4),
+                burstA = Math.Round(behB.Burst, 4),
+                behWeightA = Math.Round(behB.Weight, 4),
             });
         }
 
@@ -1355,13 +1653,18 @@ internal static class OmegaEcologyLab
         var clanConfigs = profiles.Select((ai, gIdx) =>
         {
             var g = generators[ai.Id];
-            var groupSlots = elites.Skip(gIdx * FourNiches.Length).Take(FourNiches.Length).ToArray();
+            var groupSlots = elites.Skip(gIdx * SlotsPerClan).Take(SlotsPerClan).ToArray();
             var bestInGroup = groupSlots.MaxBy(e => eq.ExpectedMetaWinRates[e.Id])!.Candidate.Deck;
             var countMap = bestInGroup.Cards.ToDictionary(x => x.cardId, x => x.count);
             var nicheSeeds = groupSlots.Select(slot =>
             {
                 var sm = slot.Candidate.Deck.Cards.ToDictionary(x => x.cardId, x => x.count);
                 return g.EligibleCards.Select(card => sm.GetValueOrDefault(card.CardId, 0)).ToArray();
+            }).ToArray();
+            var eliteBehaviors = groupSlots.Select(slot =>
+            {
+                var b = ObservedBehavior(slot.Candidate.Key);
+                return new[] { Math.Round(b.Pace, 4), Math.Round(b.Burst, 4) };
             }).ToArray();
             return new
             {
@@ -1372,6 +1675,7 @@ internal static class OmegaEcologyLab
                 minCopies = g.MinCopies,
                 seedLocalCounts = g.EligibleCards.Select(card => countMap.GetValueOrDefault(card.CardId, 0)).ToArray(),
                 nicheSeedLocalCounts = nicheSeeds,
+                eliteBehaviors,
             };
         }).ToArray();
 
@@ -1514,15 +1818,16 @@ internal static class OmegaEcologyLab
     private static ExplainableMatchSample RecordExplainableMatch(
         CardPoolRuntime pool, CardPool view, OmegaEncoder encoder,
         Dictionary<int, CardSemanticProfile> sharedProfiles, IOmegaInferencer inferencer,
-        ArchetypeSlot slotA, ArchetypeSlot slotB, int seed, int simBudget = 12, int maxDecisions = 260)
+        ArchetypeSlot slotA, ArchetypeSlot slotB, int seed, int simBudget = 12, int maxDecisions = 260,
+        OpponentRosterBelief rosterBelief = null)
     {
         var frames = new List<ExplainableReplayFrame>();
         var state = pool.CreateBattleState(seed, view, loadInstalledContent: false, captureBattleLogs: false);
         var runner = new MatchRunner(state);
         var pilots = new[]
         {
-            new GumbelSearchPilot(pool, encoder, inferencer, slotA.Candidate.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles),
-            new GumbelSearchPilot(pool, encoder, inferencer, slotB.Candidate.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles),
+            new GumbelSearchPilot(pool, encoder, inferencer, slotA.Candidate.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles, rosterBelief: rosterBelief, rosterParticles: rosterBelief != null && simBudget > 0),
+            new GumbelSearchPilot(pool, encoder, inferencer, slotB.Candidate.Deck, simulationBudget: simBudget, enableExactLethalVerifier: simBudget > 0, sharedProfiles: sharedProfiles, rosterBelief: rosterBelief, rosterParticles: rosterBelief != null && simBudget > 0),
         };
         var trackers = new[] { new PublicHandTracker(0), new PublicHandTracker(1) };
 

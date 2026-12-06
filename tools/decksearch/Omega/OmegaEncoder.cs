@@ -49,7 +49,16 @@ internal sealed class OmegaEncoder
     /// 挪动 24..27 会让暗牌槽位与阶段判定静默错位。
     /// 与 omega_core.py 的 FEAT_DIM 严格对应，改一处必须同步改另一处。
     /// </summary>
-    public const int EntityFeatureDim = 40;
+    public const int LegacyEntityFeatureDim = 40;
+    public const int EntityFeatureDim = 56;
+    public const int CemeteryFeatureStart = 52;
+    public const int Sv2RuleFeatureStart = 53;
+    public const int EarlyExtraPpFeature = Sv2RuleFeatureStart;
+    public const int LateExtraPpFeature = Sv2RuleFeatureStart + 1;
+    public const int AvailableExtraPpFeature = Sv2RuleFeatureStart + 2;
+    public const int CannotAttackNextTurnFeature = Sv2RuleFeatureStart;
+    public const int DamageCapFeature = Sv2RuleFeatureStart + 1;
+    public const int ExplicitDestinationFeature = 19;
     /// <summary>暗牌槽位特征区的起始下标（与 omega_core.py 的 SLOT_FEAT_START 对应）。</summary>
     public const int SlotFeatStart = 24;
     /// <summary>信仰/纹章面板当前值（信仰值、纹章层数/倒计时）。</summary>
@@ -62,7 +71,9 @@ internal sealed class OmegaEncoder
     /// （动作后剩余 PP、可继续出牌数、交换击杀/存活、破守护/破膜、明牌斩杀、回合末反杀风险、场面身材净值、手牌差、进化/连击推进、全量槽位归一化位置）。
     /// 与 omega_core.py 的 ACT_FEAT_DIM 严格同步。
     /// </summary>
-    public const int ActionFeatureDim = 20;
+    public const int LegacyActionFeatureDim = 20;
+    public const int ActionFeatureDim = 28;
+    public const int MaterialMaskStart = 24;
 
     public const byte KindSelectTarget = 8;
     public const byte KindSelectModeOrCard = 9;
@@ -70,10 +81,67 @@ internal sealed class OmegaEncoder
     public const byte KindMulliganToss = 11;
     public const byte KindStopChoice = 12;
 
+    /// <summary>V5 默认关闭换牌人工启发式分数（仅当 OMEGA_DISABLE_MULLIGAN_HEURISTIC=0 时启用）。</summary>
+    public static bool DisableMulliganHeuristics =
+        !string.Equals(Environment.GetEnvironmentVariable("OMEGA_DISABLE_MULLIGAN_HEURISTIC"), "0", StringComparison.Ordinal);
+
     public static readonly string[] CanonicalClans =
         ["中立", "精灵", "皇家护卫", "巫师", "龙族", "梦魇", "主教", "超越者"];
 
+    private sealed class SchemaIds(GameSchema schema)
+    {
+        public readonly SymbolId<KeywordTag> AmbushKeyword = schema.Keyword("ambush");
+        public readonly SymbolId<KeywordTag> BaneKeyword = schema.Keyword("bane");
+        public readonly SymbolId<KeywordTag> BarrierKeyword = schema.Keyword("barrier");
+        public readonly SymbolId<KeywordTag> CannotAttackKeyword = schema.Keyword("cannot_attack");
+        public readonly SymbolId<KeywordTag> CannotAttackNextTurnKeyword = schema.Keyword("cannot_attack_next_turn");
+        public readonly SymbolId<KeywordTag> CannotBeDestroyedKeyword = schema.Keyword("cannot_be_destroyed");
+        public readonly SymbolId<KeywordTag> CombatDamageByLifeKeyword = schema.Keyword("combat_damage_by_life");
+        public readonly SymbolId<KeywordTag> DamageCapKeyword = schema.Keyword("damage_cap");
+        public readonly SymbolId<KeywordTag> DrainKeyword = schema.Keyword("drain");
+        public readonly SymbolId<KeywordTag> FreeEvolveKeyword = schema.Keyword("free_evolve");
+        public readonly SymbolId<KeywordTag> ImmuneCombatDamageKeyword = schema.Keyword("immune_combat_damage");
+        public readonly SymbolId<KeywordTag> ImmuneDamageKeyword = schema.Keyword("immune_damage");
+        public readonly SymbolId<KeywordTag> IntimidateKeyword = schema.Keyword("intimidate");
+        public readonly SymbolId<KeywordTag> MaxAttacksPerTurnKeyword = schema.Keyword("max_attacks_per_turn");
+        public readonly SymbolId<KeywordTag> RushKeyword = schema.Keyword("rush");
+        public readonly SymbolId<KeywordTag> SilencedKeyword = schema.Keyword("silenced");
+        public readonly SymbolId<KeywordTag> StormKeyword = schema.Keyword("storm");
+        public readonly SymbolId<KeywordTag> UntargetableKeyword = schema.Keyword("untargetable");
+        public readonly SymbolId<KeywordTag> WardKeyword = schema.Keyword("ward");
+        public readonly SymbolId<CounterTag> BounceCountCounter = schema.Counter("bounce_count");
+        public readonly SymbolId<CounterTag> BurialRiteCounter = schema.Counter("burial_rite");
+        public readonly SymbolId<CounterTag> CardsDiscardedByAbilityCounter = schema.Counter("cards_discarded_by_ability");
+        public readonly SymbolId<CounterTag> ComboCounter = schema.Counter("combo");
+        public readonly SymbolId<CounterTag> CountdownCounter = schema.Counter("countdown");
+        public readonly SymbolId<CounterTag> EarthRiteCountCounter = schema.Counter("earth_rite_count");
+        public readonly SymbolId<CounterTag> EarthSigilCounter = schema.Counter("earth_sigil");
+        public readonly SymbolId<CounterTag> EpCounter = schema.Counter("ep");
+        public readonly SymbolId<CounterTag> EvolutionsThisTurnCounter = schema.Counter("evolutions_this_turn");
+        public readonly SymbolId<CounterTag> EvolveCountCounter = schema.Counter("evolve_count");
+        public readonly SymbolId<CounterTag> FaithCounter = schema.Counter("faith");
+        public readonly SymbolId<CounterTag> FuseCountCounter = schema.Counter("fuse_count");
+        public readonly SymbolId<CounterTag> LeaderDamagedThisTurnCounter = schema.Counter("leader_damaged_this_turn");
+        public readonly SymbolId<CounterTag> LeaderHealedThisTurnCounter = schema.Counter("leader_healed_this_turn");
+        public readonly SymbolId<CounterTag> MaxPpCounter = schema.Counter("max_pp");
+        public readonly SymbolId<CounterTag> NecromancyTotalCounter = schema.Counter("necromancy_total");
+        public readonly SymbolId<CounterTag> PpCounter = schema.Counter("pp");
+        public readonly SymbolId<CounterTag> RallyCounter = schema.Counter("rally");
+        public readonly SymbolId<CounterTag> SepCounter = schema.Counter("sep");
+        public readonly SymbolId<CounterTag> ShadowCounter = schema.Counter("shadow");
+        public readonly SymbolId<CounterTag> SpellboostCounter = schema.Counter("spellboost");
+        public readonly SymbolId<CounterTag> SpentPpThisMatchCounter = schema.Counter("spent_pp_this_match");
+        public readonly SymbolId<CounterTag> WrathCounter = schema.Counter("wrath");
+        public readonly SymbolId<CounterTag> XCounter = schema.Counter("x");
+    }
+
     private readonly CardPoolRuntime _pool;
+    private readonly SchemaIds _schemaIds;
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<GameSchema, SchemaIds> _otherSchemas = new();
+
+    private SchemaIds Symbols(GameSchema schema)
+        => ReferenceEquals(_pool.Schema, schema) ? _schemaIds : _otherSchemas.GetValue(schema, static key => new SchemaIds(key));
+
     private readonly Dictionary<int, int> _cardIdToIdx = new();
     private readonly int[] _idxToCardId;
     private readonly CardDef[] _idxToDef;
@@ -90,6 +158,7 @@ internal sealed class OmegaEncoder
     public OmegaEncoder(CardPoolRuntime pool, IReadOnlyDictionary<string, int> baseTokenVocab = null)
     {
         _pool = pool;
+        _schemaIds = new SchemaIds(pool.Schema);
         _vocab["PAD"] = 0;
         _vocab["UNK"] = 1;
 
@@ -200,9 +269,83 @@ internal sealed class OmegaEncoder
         return paginated.Pages[0];
     }
 
+    private (int VisibleDamage, int MinFaceDamage, int WardLife, int DamageIgnoringWard, bool HasCombatImmuneWard)
+        EvaluateFaceThreat(
+            BattleState state, MatchRunner runner, int viewer,
+            IReadOnlyList<PlayerAction> legalActions = null,
+            Func<int, DamageSourceMask, int> effectiveFaceDamage = null,
+            bool foeDamageBlocked = false)
+    {
+        var ids = Symbols(state.Schema);
+        var own = state.Players[viewer];
+        var foe = state.Players[1 - viewer];
+        bool Has(RuntimeEntity entity, SymbolId<KeywordTag> key) => state.HasEffectiveKeyword(entity, key);
+        int Damage(RuntimeEntity entity)
+        {
+            int raw = Math.Max(0, Has(entity, ids.CombatDamageByLifeKeyword) ? entity.Life : entity.Attack);
+            if (foeDamageBlocked) return 0;
+            return effectiveFaceDamage != null ? effectiveFaceDamage(raw, DamageSourceMask.Combat) : raw;
+        }
+
+        int rawDamage = 0, minDamage = int.MaxValue, wardLife = 0, damageIgnoringWard = 0, minDamageIgnoringWard = int.MaxValue;
+        bool hasCombatImmuneWard = false;
+        void AddAttack(RuntimeEntity entity)
+        {
+            int swings = RemainingFaceAttacks(entity, ids.MaxAttacksPerTurnKeyword);
+            if (swings == 0) return;
+            int damage = Damage(entity);
+            rawDamage += damage * swings;
+            minDamage = Math.Min(minDamage, damage);
+        }
+
+        if (legalActions != null)
+            foreach (var action in legalActions)
+                if (action.Kind == PlayerActionKind.Attack && action.Target?.Zone == ZoneRef.Leader && action.Subject != null)
+                    AddAttack(action.Subject);
+        foreach (var entity in own.Board)
+        {
+            if (entity.Def?.Kind != CardKind.Follower) continue;
+            if (legalActions == null && runner.Combat.CanAttack(entity, foe.Leader, out _)) AddAttack(entity);
+            if (runner.Combat.CanAttackIgnoringWard(entity, foe.Leader))
+            {
+                int swings = RemainingFaceAttacks(entity, ids.MaxAttacksPerTurnKeyword);
+                if (swings > 0)
+                {
+                    int dmg = Damage(entity);
+                    damageIgnoringWard += dmg * swings;
+                    minDamageIgnoringWard = Math.Min(minDamageIgnoringWard, dmg);
+                }
+            }
+        }
+        foreach (var entity in foe.Board)
+        {
+            if (entity.Def?.Kind == CardKind.Follower && Has(entity, ids.WardKeyword)
+                && !Has(entity, ids.AmbushKeyword) && !Has(entity, ids.IntimidateKeyword))
+            {
+                // 保持 WardLife 为真实血量（绝不塞 +2/+999 魔法数），伤害/交战免疫守护改由独立布尔标志表达
+                wardLife += Math.Max(0, entity.Life);
+                if (Has(entity, ids.ImmuneDamageKeyword) || Has(entity, ids.ImmuneCombatDamageKeyword)
+                    || (entity.KeywordValues.TryGetValue(ids.DamageCapKeyword, out int cap) && cap <= 0))
+                    hasCombatImmuneWard = true;
+            }
+        }
+
+        if (minDamage != int.MaxValue && Has(foe.Leader, ids.BarrierKeyword)) rawDamage -= minDamage;
+        int effMinPop = minDamage != int.MaxValue ? minDamage : (minDamageIgnoringWard != int.MaxValue ? minDamageIgnoringWard : int.MaxValue);
+        return (rawDamage, effMinPop, wardLife, damageIgnoringWard, hasCombatImmuneWard);
+    }
+
+    private static int RemainingFaceAttacks(RuntimeEntity entity, SymbolId<KeywordTag> maxAttacks)
+    {
+        int maximum = entity.KeywordValues.TryGetValue(maxAttacks, out int count)
+            ? Math.Max(1, count) : 1;
+        return Math.Max(0, maximum - entity.AttacksThisTurn);
+    }
+
     internal EncodedObservation EncodeFullMainPhase(MatchRunner runner, IReadOnlyList<PlayerAction> actions,
         int viewer, PublicHandTracker tracker = null, HashSet<int> maskedCards = null)
-        => OmegaActionAudit.MergeActionPages(EncodeMainPhasePaginated(runner, actions, viewer, tracker, maskedCards).Pages);
+        => EncodeMainPhaseCore(runner, actions, viewer, tracker, maskedCards,
+            maxPages: 0, kernelActionCount: null, includeCanonicalKeys: false, paginate: false).Pages[0];
 
     /// <summary>
     /// S0 无上限分页主阶段编码器：
@@ -216,82 +359,137 @@ internal sealed class OmegaEncoder
         PublicHandTracker handTracker = null,
         HashSet<int> maskedZeroShotCardIds = null,
         int maxPages = 0,
-        int? kernelActionCount = null)
+        int? kernelActionCount = null,
+        bool includeCanonicalKeys = false)
+        => EncodeMainPhaseCore(runner, legalActions, viewer, handTracker, maskedZeroShotCardIds,
+            maxPages, kernelActionCount, includeCanonicalKeys, paginate: true);
+
+    private PaginatedEncodedObservation EncodeMainPhaseCore(
+        MatchRunner runner,
+        IReadOnlyList<PlayerAction> legalActions,
+        int viewer,
+        PublicHandTracker handTracker,
+        HashSet<int> maskedZeroShotCardIds,
+        int maxPages,
+        int? kernelActionCount,
+        bool includeCanonicalKeys,
+        bool paginate)
     {
         var s = runner.State;
+        var ids = Symbols(s.Schema);
         var own = s.Players[viewer];
         var foe = s.Players[1 - viewer];
 
+        var handPresentation = new (TurnRunner.HandPlayMode Mode, int Cost)[own.Hand.Count];
+        for (int card = 0; card < own.Hand.Count; card++)
+            handPresentation[card] = runner.EvaluateHandCardPresentation(viewer, own.Hand[card], isMyActiveTurn: true);
+
+        int availPp = s.ReadCounter(viewer, ids.PpCounter) + own.BonusPp;
+        bool has(RuntimeEntity e, SymbolId<KeywordTag> key) => e != null && s.HasEffectiveKeyword(e, key);
+        // 264.md P0-5：先定义 EffectiveFaceDamage 与 foeDamageBlocked，再传入 EvaluateFaceThreat，确保主阶段斩杀与全局 feats[38] 全部经过伤害修正
+        bool foeImmuneCombatFace = has(foe.Leader, ids.ImmuneDamageKeyword) || has(foe.Leader, ids.ImmuneCombatDamageKeyword);
+        bool foeImmuneAbilityFace = has(foe.Leader, ids.ImmuneDamageKeyword);
+        bool hasFoeDamageCap = foe.Leader.KeywordValues.TryGetValue(ids.DamageCapKeyword, out int foeLeaderCap);
+        var foeDamageMods = s.QueryDamageModifiers(foe.Leader).ToList();
+        int EffectiveFaceDamage(int rawDmg, DamageSourceMask srcMask)
+        {
+            if (rawDmg <= 0) return 0;
+            bool immune = (srcMask & DamageSourceMask.Combat) != 0 ? foeImmuneCombatFace : foeImmuneAbilityFace;
+            if (immune) return 0;
+            int dealt = rawDmg;
+            if (foeDamageMods.Count > 0)
+            {
+                var eval = new VmEval(s);
+                for (int mi = 0; mi < foeDamageMods.Count; mi++)
+                {
+                    var (dm, scope) = foeDamageMods[mi];
+                    if (dm.Kind != DamageAuraKind.TakenDelta || (dm.SourceMask & srcMask) == 0) continue;
+                    int x;
+                    try { x = eval.EvalNum(dm.Amount, scope); } catch { continue; }
+                    dealt = dm.IsReduction ? dealt - x : dealt + x;
+                }
+                if (dealt <= 0) return 0;
+                for (int mi = 0; mi < foeDamageMods.Count; mi++)
+                {
+                    var (dm, scope) = foeDamageMods[mi];
+                    if (dm.Kind != DamageAuraKind.TakenCap || (dm.SourceMask & srcMask) == 0) continue;
+                    int x;
+                    try { x = eval.EvalNum(dm.Amount, scope); } catch { continue; }
+                    if (x >= 0 && dealt > x) dealt = x;
+                }
+            }
+            if (hasFoeDamageCap) dealt = Math.Min(dealt, Math.Max(0, foeLeaderCap));
+            return Math.Max(0, dealt);
+        }
+        bool foeDamageBlocked = foeImmuneCombatFace || (hasFoeDamageCap && foeLeaderCap <= 0);
+        var faceThreat = EvaluateFaceThreat(s, runner, viewer, legalActions, EffectiveFaceDamage, foeDamageBlocked);
         var (cardIndices, padMask, feats, entityIdToToken, ownDeckBag, obsOppBag, foeClanIdx, _) =
-            EncodeCommonTokens(s, runner, viewer, phaseCode: 0f, handTracker, maskedZeroShotCardIds);
+            EncodeCommonTokens(s, runner, viewer, phaseCode: 0f, handTracker, maskedZeroShotCardIds,
+                handPresentation: s.ActivePlayer == viewer ? handPresentation : null, boardThreat: faceThreat);
+        bool foeLeaderBarrier = has(foe.Leader, ids.BarrierKeyword);
+        int foeFollowerCount = 0;
+        int foeBoardAtk = 0;
+        for (int i = 0; i < foe.Board.Count; i++)
+        {
+            var e = foe.Board[i];
+            if (e.Def?.Kind != CardKind.Follower) continue;
+            foeFollowerCount++;
+            if (!has(e, ids.CannotAttackKeyword) && !has(e, ids.CannotAttackNextTurnKeyword))
+            {
+                int dmg = has(e, ids.CombatDamageByLifeKeyword) ? Math.Max(0, e.Life) : Math.Max(0, e.Attack);
+                int maxAtk = e.KeywordValues.TryGetValue(ids.MaxAttacksPerTurnKeyword, out int cnt) ? Math.Max(1, cnt) : 1;
+                foeBoardAtk += dmg * maxAtk;
+            }
+        }
+        int ownWardLife = 0;
+        for (int i = 0; i < own.Board.Count; i++)
+        {
+            var e = own.Board[i];
+            if (e.Def?.Kind == CardKind.Follower && has(e, ids.WardKeyword) && !has(e, ids.AmbushKeyword) && !has(e, ids.IntimidateKeyword))
+                ownWardLife += Math.Max(0, e.Life);
+        }
+        int playableCards = 0;
+        for (int i = 0; i < legalActions.Count; i++)
+            if (legalActions[i].Kind == PlayerActionKind.PlayCard) playableCards++;
 
-        int availPp = s.ReadCounter(viewer, s.Schema.Counter("pp")) + own.BonusPp;
-        bool has(RuntimeEntity e, string k) => e != null && s.HasEffectiveKeyword(e, s.Schema.Keyword(k));
-        bool foeDamageReduced = has(foe.Leader, "immune_damage") || has(foe.Leader, "immune_combat_damage")
-            || has(foe.Leader, "damage_cap") || s.QueryDamageModifiers(foe.Leader).Any();
-        bool foeLeaderBarrier = has(foe.Leader, "barrier");
-        int foeFollowerCount = foe.Board.Count(e => e.Def?.Kind == CardKind.Follower);
-        int foeBoardAtk = foe.Board.Where(e => e.Def?.Kind == CardKind.Follower && !has(e, "cannot_attack"))
-            .Sum(e => Math.Max(0, e.Attack));
-        int ownWardLife = own.Board.Where(e => e.Def?.Kind == CardKind.Follower && has(e, "ward") && !has(e, "ambush") && !has(e, "intimidate"))
-            .Sum(e => Math.Max(0, e.Life));
-        bool underLethalThreat = foeBoardAtk - ownWardLife >= own.Leader.Life || own.Leader.Life <= 7;
-
-        bool hasUnplayedBoss = own.Hand.Concat(own.Deck)
-            .Any(e => e.Def != null && _profiles.TryGetValue(e.Def.CardId, out var pr) && pr.Roles.HasFlag(TacticalRole.TerminalBoss));
-        bool hasComboStormInHandOrDeck = own.Hand.Concat(own.Deck)
-            .Any(e => e.Def != null && _profiles.TryGetValue(e.Def.CardId, out var pr)
-                && pr.Roles.HasFlag(TacticalRole.ComboScaling) && pr.Roles.HasFlag(TacticalRole.HasStorm));
-        int playableCards = legalActions.Count(a => a.Kind == PlayerActionKind.PlayCard);
-        int readyAttacks = legalActions.Count(a => a.Kind == PlayerActionKind.Attack);
-
-        // 计算场面多随从合力斩杀可见度（完全基于当前合法动作的公开场面算术，消除0搜索单步网络看不到多随从总场攻斩杀的盲区）
-        var faceAttackDamages = legalActions
-            .Where(a => a.Kind == PlayerActionKind.Attack && a.Target?.Zone == ZoneRef.Leader && a.Subject != null)
-            .Select(a => has(a.Subject, "combat_damage_by_life") ? Math.Max(0, a.Subject.Life) : Math.Max(0, a.Subject.Attack))
-            .OrderBy(d => d)
-            .ToArray();
-        int totalVisibleFaceDmg = faceAttackDamages.Sum();
-        if (foeLeaderBarrier && faceAttackDamages.Length > 0)
-            totalVisibleFaceDmg -= faceAttackDamages[0];
-        bool teamHasImmediateFaceLethal = !foeDamageReduced && faceAttackDamages.Length > 0 && totalVisibleFaceDmg >= foe.Leader.Life;
-        int minFacePopDmg = faceAttackDamages.Length > 0 ? faceAttackDamages[0] : 0;
-
-        // 若敌方有守护挡脸，估算过墙后剩余可打脸总伤害
-        int enemyWardEffectiveHp = foe.Board
-            .Where(e => e.Def?.Kind == CardKind.Follower && has(e, "ward") && !has(e, "ambush") && !has(e, "intimidate"))
-            .Sum(e => e.Life + (has(e, "barrier") ? 2 : 0));
-        int allReadyCanHitFaceSum = own.Board
-            .Where(e => e.Def?.Kind == CardKind.Follower && runner.Combat.CanAttackIgnoringWard(e, foe.Leader))
-            .Sum(e => has(e, "combat_damage_by_life") ? Math.Max(0, e.Life) : Math.Max(0, e.Attack));
-        bool teamHasThroughWardLethal = !foeDamageReduced && enemyWardEffectiveHp > 0
-            && (allReadyCanHitFaceSum - enemyWardEffectiveHp) >= foe.Leader.Life;
-
-        // 232.md 维度1 P0 修复：明牌斩杀比迁至全局槽 38，归还 feats[25] 给 ownClanIdx，三阶段语义严格统一
-        feats[38] = Math.Clamp((float)Math.Max(totalVisibleFaceDmg, allReadyCanHitFaceSum - enemyWardEffectiveHp) / Math.Max(1, foe.Leader.Life), 0f, 1.5f);
+        var (totalVisibleFaceDmg, minFaceDamage, enemyWardEffectiveHp, allReadyCanHitFaceSum, hasCombatImmuneWard) = faceThreat;
+        // 265.md §3.2.8：区分直接打脸与穿盾打脸的破盾最小伤害，修复“守护+圣盾”误减 0
+        bool hasFaceAttack = enemyWardEffectiveHp == 0 && minFaceDamage != int.MaxValue;
+        int minFacePopDmg = minFaceDamage != int.MaxValue ? minFaceDamage : 0;
+        bool hasAnyFaceMod = hasFoeDamageCap || foeDamageMods.Count > 0;
+        // 263.md 3.5：totalVisibleFaceDmg 已过 EffectiveFaceDamage 修正，不再因存在任意伤害修正就强行置 false
+        bool teamHasImmediateFaceLethal = !foeDamageBlocked && hasFaceAttack && totalVisibleFaceDmg >= foe.Leader.Life;
+        int throughWardFaceBudget = allReadyCanHitFaceSum - enemyWardEffectiveHp - (foeLeaderBarrier ? minFacePopDmg : 0);
+        bool teamHasThroughWardLethal = !foeDamageBlocked && !hasAnyFaceMod && !hasCombatImmuneWard && enemyWardEffectiveHp > 0
+            && throughWardFaceBudget >= foe.Leader.Life;
 
         int totalLegal = legalActions.Count;
         int allowedActions = maxPages > 0 ? Math.Min(totalLegal, maxPages * MaxActions) : totalLegal;
         int pageCount = Math.Max(1, (allowedActions + MaxActions - 1) / MaxActions);
         var audit = OmegaActionAudit.Record("main", kernelActionCount ?? totalLegal, totalLegal, allowedActions, pageCount);
 
-        var canonicalKeys = new string[allowedActions];
-        int nonReservedPlayable = 0;
-
-        // 先对全量待编码动作统计 nonReservedPlayable，再按页打包
-        var fullKind = new byte[allowedActions];
-        var fullSrc = new byte[allowedActions];
-        var fullDst = new byte[allowedActions];
-        var fullFeats = new float[allowedActions * ActionFeatureDim];
+        var canonicalKeys = includeCanonicalKeys ? new string[allowedActions] : [];
+        int actionWidth = Math.Max(MaxActions, allowedActions);
+        var fullKind = new byte[actionWidth];
+        var fullSrc = new byte[actionWidth];
+        var fullDst = new byte[actionWidth];
+        var fullFeats = new float[actionWidth * ActionFeatureDim];
 
         int ownLifeSafe = Math.Max(1, own.Leader.Life);
         int foeLifeSafe = Math.Max(1, foe.Leader.Life);
         float baseEndTurnThreat = Math.Clamp((float)(foeBoardAtk - ownWardLife) / ownLifeSafe, -1f, 2f);
+        Span<int> handCosts = stackalloc int[own.Hand.Count];
+        for (int hi = 0; hi < own.Hand.Count; hi++)
+        {
+            if (own.Hand[hi].Def == null) { handCosts[hi] = int.MaxValue; continue; }
+            var (pm, dc) = handPresentation[hi];
+            handCosts[hi] = pm != TurnRunner.HandPlayMode.Unplayable ? dc : s.EffectiveCost(own.Hand[hi]);
+        }
 
         for (int a = 0; a < allowedActions; a++)
         {
             var act = legalActions[a];
-            canonicalKeys[a] = OmegaActionAudit.CanonicalActionKey(act, s);
+            if (includeCanonicalKeys) canonicalKeys[a] = OmegaActionAudit.CanonicalActionKey(act, s);
             fullKind[a] = (byte)act.Kind;
             fullSrc[a] = (byte)(act.Subject != null && entityIdToToken.TryGetValue(act.Subject.EntityId, out int st) ? st : 0);
             if (act.Target != null && entityIdToToken.TryGetValue(act.Target.EntityId, out int dt))
@@ -310,52 +508,36 @@ internal sealed class OmegaEncoder
             // V2 确定性后果特征默认值（槽 8..19；232.md 维度1 修复：移除 af+19 枚举序号，严格保持 ActionSetAttention 置换不变性）
             fullFeats[af + 8] = Math.Clamp(availPp / 10f, 0f, 1.5f);
             fullFeats[af + 15] = baseEndTurnThreat;
-            fullFeats[af + 19] = 0f;
+            fullFeats[af + ExplicitDestinationFeature] = act.Target?.EntityId == own.Leader.EntityId ? 1f : 0f;
 
             switch (act.Kind)
             {
                 case PlayerActionKind.PlayCard when subj != null:
                 {
-                    var (playMode, dispCost) = runner.EvaluateHandCardPresentation(viewer, subj, isMyActiveTurn: true);
+                    int handIndex = own.Hand.IndexOf(subj);
+                    var (playMode, dispCost) = handIndex >= 0 ? handPresentation[handIndex]
+                        : runner.EvaluateHandCardPresentation(viewer, subj, isMyActiveTurn: true);
                     int cost = playMode != TurnRunner.HandPlayMode.Unplayable ? dispCost : s.EffectiveCost(subj);
+                    fullFeats[af + 20] = (int)playMode / 4f;
+                    fullFeats[af + 21] = availPp > 0 ? Math.Clamp((float)cost / availPp, 0f, 1.2f) : 1f;
                     bool playedAsAltNonFollower = playMode is TurnRunner.HandPlayMode.Accelerate or TurnRunner.HandPlayMode.Crystallize;
                     int remPp = Math.Max(0, availPp - cost);
-                    int morePlayable = own.Hand.Count(h => h != subj && h.Def != null && s.EffectiveCost(h) <= remPp);
+                    int morePlayable = 0;
+                    for (int hi = 0; hi < handCosts.Length; hi++)
+                        if (hi != handIndex && handCosts[hi] <= remPp) morePlayable++;
+                    for (int ei = 0; ei < own.ExArea.Count; ei++)
+                    {
+                        var ex = own.ExArea[ei];
+                        if (ex != subj && ex.Def != null && s.EffectiveCost(ex) <= remPp) morePlayable++;
+                    }
                     fullFeats[af + 0] = cost / 10f;
-                    fullFeats[af + 6] = availPp > 0 ? Math.Clamp((float)cost / availPp, 0f, 1.2f) : 1f;
-                    if (!playedAsAltNonFollower && subjRoles.HasFlag(TacticalRole.HasStorm))
-                        fullFeats[af + 1] = Math.Clamp((float)Math.Max(1, subj.Attack + s.ReadCounter(viewer, s.Schema.Counter("combo")) * (subjRoles.HasFlag(TacticalRole.ComboScaling) ? 1 : 0)) / foeLifeSafe, 0f, 1.5f);
+                    // 265.md §3.2.8：去掉静态 TacticalRole.HasStorm，避免条件疾驰牌在未满足条件时误报立即斩杀
+                    bool hasStormNow = !playedAsAltNonFollower && has(subj, ids.StormKeyword);
+                    if (hasStormNow)
+                        fullFeats[af + 1] = Math.Clamp((float)Math.Max(1, subj.Attack + s.ReadCounter(viewer, ids.ComboCounter) * (subjRoles.HasFlag(TacticalRole.ComboScaling) ? 1 : 0)) / foeLifeSafe, 0f, 1.5f);
                     if (subjRoles.HasFlag(TacticalRole.SingleRemoval) || subjRoles.HasFlag(TacticalRole.BoardAoeClear))
                         fullFeats[af + 2] = foeFollowerCount > 0 ? Math.Min(1.2f, foeFollowerCount * 0.35f) : -0.6f;
 
-                    bool bossPlayableInHand = own.Hand.Any(h => h != subj && h.Def != null && s.EffectiveCost(h) <= availPp
-                        && _profiles.TryGetValue(h.Def.CardId, out var hp) && hp.Roles.HasFlag(TacticalRole.TerminalBoss));
-                    bool zeroRefillInHand = own.Hand.Any(h => h != subj && h.Def != null && s.EffectiveCost(h) == 0
-                        && _profiles.TryGetValue(h.Def.CardId, out var rp) && rp.Roles.HasFlag(TacticalRole.RefillsPlayPoints));
-
-                    float retention = 0f;
-                    if (cost == 0 && hasComboStormInHandOrDeck && foe.Leader.Life > 10 && !subjRoles.HasFlag(TacticalRole.RefillsPlayPoints))
-                        retention -= 0.9f;
-                    if (!playedAsAltNonFollower && subjRoles.HasFlag(TacticalRole.ComboScaling) && subjRoles.HasFlag(TacticalRole.HasStorm) && foe.Leader.Life > 9 && s.ReadCounter(viewer, s.Schema.Counter("combo")) < 3)
-                        retention -= 0.8f;
-                    if (!playedAsAltNonFollower && subjRoles.HasFlag(TacticalRole.TerminalBoss) && zeroRefillInHand)
-                        retention += 1.2f;
-                    if (subjRoles.HasFlag(TacticalRole.RefillsPlayPoints))
-                    {
-                        if (bossPlayableInHand || (hasUnplayedBoss && s.ReadCounter(viewer, s.Schema.Counter("max_pp")) < 10 && !own.Board.Any(b => b.Def != null && _profiles.TryGetValue(b.Def.CardId, out var bp) && bp.Roles.HasFlag(TacticalRole.TerminalBoss))))
-                            retention -= 1.2f;
-                        else if (availPp <= 2 && s.ReadCounter(viewer, s.Schema.Counter("max_pp")) >= 8)
-                            retention += 1.15f;
-                    }
-                    if (subjRoles.HasFlag(TacticalRole.BoardAoeClear) && (subj.Def?.BaseCost ?? 0) >= 5 && foeFollowerCount <= 1 && !underLethalThreat)
-                        retention -= 0.95f;
-                    if (underLethalThreat && (subjRoles.HasFlag(TacticalRole.HasWard) || subjRoles.HasFlag(TacticalRole.HealsLeader) || subjRoles.HasFlag(TacticalRole.BoardAoeClear)))
-                        retention += 1.1f;
-                    if (subjRoles.HasFlag(TacticalRole.SetsEnemyLeaderLowLife) && foe.Leader.Life > 5)
-                        retention += 1.2f;
-                    if (retention >= -0.4f) nonReservedPlayable++;
-                    else fullFeats[af + 6] = -0.5f;
-                    fullFeats[af + 5] = retention;
                     fullFeats[af + 7] = (!playedAsAltNonFollower && subj.Def?.Kind == CardKind.Follower)
                         ? Math.Clamp((subj.Attack * 0.8f + subj.Life * 0.5f + cost * 0.35f) / 10f, 0f, 1.4f)
                         : (foeFollowerCount > 0 ? 0.65f : 0.2f);
@@ -366,29 +548,32 @@ internal sealed class OmegaEncoder
                     fullFeats[af + 10] = (subjRoles.HasFlag(TacticalRole.SingleRemoval) || subjRoles.HasFlag(TacticalRole.BoardAoeClear)) && foeFollowerCount > 0 ? 0.8f : 0f;
                     fullFeats[af + 11] = (!playedAsAltNonFollower && subj.Def?.Kind == CardKind.Follower) ? 1f : 0f;
                     fullFeats[af + 12] = (subjRoles.HasFlag(TacticalRole.SingleRemoval) || subjRoles.HasFlag(TacticalRole.BoardAoeClear)) && enemyWardEffectiveHp > 0 ? 0.7f : 0f;
-                    int stormDmg = (!playedAsAltNonFollower && subjRoles.HasFlag(TacticalRole.HasStorm))
-                        ? Math.Max(0, subj.Attack + (subjRoles.HasFlag(TacticalRole.ComboScaling) ? s.ReadCounter(viewer, s.Schema.Counter("combo")) : 0))
+                    int rawStormDmg = hasStormNow
+                        ? Math.Max(0, subj.Attack + (subjRoles.HasFlag(TacticalRole.ComboScaling) ? s.ReadCounter(viewer, ids.ComboCounter) : 0))
                         : 0;
-                    int effStormTotal = (foeLeaderBarrier && faceAttackDamages.Length == 0) ? 0 : (totalVisibleFaceDmg + stormDmg);
-                    fullFeats[af + 14] = (!foeDamageReduced && stormDmg > 0 && enemyWardEffectiveHp == 0 && effStormTotal >= foe.Leader.Life) ? 1f : 0f;
+                    int stormDmg = EffectiveFaceDamage(rawStormDmg, DamageSourceMask.Combat);
+                    int effStormTotal = (foeLeaderBarrier && !hasFaceAttack) ? 0 : (totalVisibleFaceDmg + stormDmg);
+                    fullFeats[af + 14] = (stormDmg > 0 && enemyWardEffectiveHp == 0 && effStormTotal >= foe.Leader.Life) ? 1f : 0f;
                     int addedWard = (!playedAsAltNonFollower && subj.Def?.Kind == CardKind.Follower && subjRoles.HasFlag(TacticalRole.HasWard)) ? Math.Max(0, subj.Life) : 0;
                     fullFeats[af + 15] = Math.Clamp((float)(foeBoardAtk - (ownWardLife + addedWard)) / ownLifeSafe, -1f, 2f);
                     fullFeats[af + 16] = (!playedAsAltNonFollower && subj.Def?.Kind == CardKind.Follower)
                         ? Math.Clamp((subj.Attack + subj.Life) / 20f, 0f, 1.5f) : 0f;
-                    fullFeats[af + 17] = (subjRoles.HasFlag(TacticalRole.SpellboostDriver) || subjRoles.HasFlag(TacticalRole.SpawnsCheapTokens)) ? 0.25f : -0.25f;
+                    fullFeats[af + 17] = (subjRoles.HasFlag(TacticalRole.DrawsCards) || subjRoles.HasFlag(TacticalRole.SpellboostDriver) || subjRoles.HasFlag(TacticalRole.SpawnsCheapTokens)) ? 0.25f : -0.25f;
                     fullFeats[af + 18] = (subjRoles.HasFlag(TacticalRole.SpellboostDriver) || subjRoles.HasFlag(TacticalRole.ComboScaling) || subjRoles.HasFlag(TacticalRole.RefillsPlayPoints)) ? 1f : 0f;
                     break;
                 }
                 case PlayerActionKind.Attack when subj != null && targ != null:
                 {
-                    int dmg = has(subj, "combat_damage_by_life") ? Math.Max(0, subj.Life) : Math.Max(0, subj.Attack);
+                    int dmg = has(subj, ids.CombatDamageByLifeKeyword) ? Math.Max(0, subj.Life) : Math.Max(0, subj.Attack);
                     fullFeats[af + 0] = dmg / 10f;
                     if (targ.Zone == ZoneRef.Leader)
                     {
-                        float effDmg = (foeLeaderBarrier || foeDamageReduced) ? 0f : dmg;
+                        int effCombatDmg = EffectiveFaceDamage(dmg, DamageSourceMask.Combat);
+                        float effDmg = foeLeaderBarrier ? 0f : effCombatDmg;
                         if (teamHasImmediateFaceLethal)
                         {
-                            fullFeats[af + 1] = (!foeLeaderBarrier || dmg == minFacePopDmg) ? 1.5f : 0.9f;
+                            // 265.md §3.2.8：破盾最小攻击手按修正后有效伤害比较，避免减伤/上限下恒不相等
+                            fullFeats[af + 1] = (!foeLeaderBarrier || effCombatDmg == minFacePopDmg) ? 1.5f : 0.9f;
                         }
                         else
                         {
@@ -401,42 +586,50 @@ internal sealed class OmegaEncoder
                     }
                     else
                     {
-                        bool tBarrier = has(targ, "barrier");
-                        bool tWard = has(targ, "ward");
-                        bool sBane = has(subj, "bane");
-                        bool tBane = has(targ, "bane");
-                        bool sBarrier = has(subj, "barrier");
-                        bool sWard = has(subj, "ward");
-                        int tDmg = has(targ, "combat_damage_by_life") ? Math.Max(0, targ.Life) : Math.Max(0, targ.Attack);
+                        bool tBarrier = has(targ, ids.BarrierKeyword);
+                        bool tWard = has(targ, ids.WardKeyword);
+                        bool sBane = has(subj, ids.BaneKeyword);
+                        bool tBane = has(targ, ids.BaneKeyword);
+                        bool sBarrier = has(subj, ids.BarrierKeyword);
+                        bool sWard = has(subj, ids.WardKeyword);
+                        int tDmg = has(targ, ids.CombatDamageByLifeKeyword) ? Math.Max(0, targ.Life) : Math.Max(0, targ.Attack);
 
-                        bool tImmune = has(targ, "immune_combat_damage") || has(targ, "immune_damage");
-                        bool sImmune = has(subj, "immune_combat_damage") || has(subj, "immune_damage");
-                        bool kills = !tBarrier && !tImmune && ((sBane && dmg > 0) || dmg >= targ.Life);
-                        bool survives = subj.IsSuperEvolved || sBarrier || sImmune || ((!tBane || tDmg <= 0) && subj.Life > tDmg);
-                        float tradeNet = ((kills ? (tDmg * 0.8f + targ.Life * 0.5f + 1.5f) : dmg * 0.25f)
+                        bool tImmune = has(targ, ids.ImmuneCombatDamageKeyword) || has(targ, ids.ImmuneDamageKeyword);
+                        bool sImmune = has(subj, ids.ImmuneCombatDamageKeyword) || has(subj, ids.ImmuneDamageKeyword);
+                        bool tCannotDestroy = has(targ, ids.CannotBeDestroyedKeyword);
+                        bool sCannotDestroy = has(subj, ids.CannotBeDestroyedKeyword);
+                        int effDmg = (tBarrier || tImmune) ? 0
+                            : (targ.KeywordValues.TryGetValue(ids.DamageCapKeyword, out int tCap) ? Math.Min(dmg, Math.Max(0, tCap)) : dmg);
+                        int effTDmg = (subj.IsSuperEvolved || sBarrier || sImmune) ? 0
+                            : (subj.KeywordValues.TryGetValue(ids.DamageCapKeyword, out int sCap) ? Math.Min(tDmg, Math.Max(0, sCap)) : tDmg);
+                        // 严格按有效伤害 (effDmg / effTDmg) 判定交战结果：同时尊重 Barrier、Immune、DamageCap 与 CannotBeDestroyed（仅防必杀与破坏，不防减血致死）
+                        bool kills = (effDmg >= targ.Life && targ.Life > 0) || (sBane && effDmg > 0 && !tCannotDestroy);
+                        bool survives = (subj.Life > effTDmg) && (!tBane || effTDmg <= 0 || sCannotDestroy);
+                        float tradeNet = ((kills ? (tDmg * 0.8f + targ.Life * 0.5f + 1.5f) : effDmg * 0.25f)
                                         - (survives ? 0.2f : (dmg * 0.8f + subj.Life * 0.5f + 1.0f))) / 8f;
-                        fullFeats[af + 2] = kills ? 1f : (tBarrier ? 0f : Math.Clamp((float)dmg / Math.Max(1, targ.Life), 0f, 0.9f));
+                        fullFeats[af + 2] = kills ? 1f : Math.Clamp((float)effDmg / Math.Max(1, targ.Life), 0f, 0.9f);
                         fullFeats[af + 3] = survives ? 1f : Math.Clamp(tradeNet, -1f, 0.85f);
                         fullFeats[af + 4] = (tWard ? (teamHasThroughWardLethal ? 1.3f : 0.65f) : 0f)
                             + (tBarrier ? (dmg <= 2 ? 0.75f : 0.15f) : 0f)
                             + (kills && sBane && targ.Life >= 5 ? 0.65f : 0f);
-                        if (teamHasImmediateFaceLethal && !tWard)
-                            fullFeats[af + 5] = -1.1f;
-                        if (kills && subj.IsSuperEvolved && !foeLeaderBarrier && !foeDamageReduced)
-                            fullFeats[af + 1] = Math.Clamp(1f / foeLifeSafe, 0f, 1.5f);
+                        int sepKnockbackDmg = (kills && subj.IsSuperEvolved && !foeLeaderBarrier)
+                            ? EffectiveFaceDamage(1, DamageSourceMask.Ability) : 0;
+                        if (sepKnockbackDmg > 0)
+                            fullFeats[af + 1] = Math.Clamp((float)sepKnockbackDmg / foeLifeSafe, 0f, 1.5f);
 
                         // V2 确定性交换后果特征 10..16
                         fullFeats[af + 10] = kills ? 1f : 0f;
                         fullFeats[af + 11] = survives ? 1f : -1f;
                         fullFeats[af + 12] = (kills && tWard) ? 1f : 0f;
                         fullFeats[af + 13] = tBarrier ? 1f : 0f;
-                        fullFeats[af + 14] = (kills && subj.IsSuperEvolved && !foeLeaderBarrier && !foeDamageReduced && foe.Leader.Life <= 1) ? 1f
+                        fullFeats[af + 14] = (sepKnockbackDmg >= foe.Leader.Life && sepKnockbackDmg > 0) ? 1f
                             : (kills && tWard && teamHasThroughWardLethal ? 0.9f : 0f);
-                        int remFoeAtk = Math.Max(0, foeBoardAtk - (kills && !has(targ, "cannot_attack") ? Math.Max(0, targ.Attack) : 0));
-                        int remOwnWard = Math.Max(0, ownWardLife - (sWard ? (survives ? Math.Min(subj.Life, tDmg) : subj.Life) : 0));
+                        int tMaxAtk = targ.KeywordValues.TryGetValue(ids.MaxAttacksPerTurnKeyword, out int tCnt) ? Math.Max(1, tCnt) : 1;
+                        int remFoeAtk = Math.Max(0, foeBoardAtk - (kills && !has(targ, ids.CannotAttackKeyword) && !has(targ, ids.CannotAttackNextTurnKeyword) ? tDmg * tMaxAtk : 0));
+                        int remOwnWard = Math.Max(0, ownWardLife - (sWard ? (survives ? Math.Min(subj.Life, effTDmg) : subj.Life) : 0));
                         fullFeats[af + 15] = Math.Clamp((float)(remFoeAtk - remOwnWard) / ownLifeSafe, -1f, 2f);
-                        int statDelta = (kills ? (targ.Attack + targ.Life) : Math.Min(dmg, targ.Life))
-                                      - (survives ? (sBarrier || subj.IsSuperEvolved ? 0 : Math.Min(tDmg, subj.Life)) : (subj.Attack + subj.Life));
+                        int statDelta = (kills ? (targ.Attack + targ.Life) : Math.Min(effDmg, targ.Life))
+                                      - (survives ? Math.Min(effTDmg, subj.Life) : (subj.Attack + subj.Life));
                         fullFeats[af + 16] = Math.Clamp(statDelta / 20f, -1.5f, 1.5f);
                     }
                     break;
@@ -447,29 +640,53 @@ internal sealed class OmegaEncoder
                     bool isSep = act.Kind == PlayerActionKind.SuperEvolve;
                     fullFeats[af + 0] = isSep ? 0.3f : 0.2f;
                     bool canAlreadyHitFace = subj != null && runner.Combat.CanAttack(subj, foe.Leader, out _);
-                    int boost = isSep ? 3 : 2;
-                    if (canAlreadyHitFace && !foeLeaderBarrier && !foeDamageReduced)
-                        fullFeats[af + 1] = Math.Clamp((Math.Max(0, subj!.Attack) + boost) / (float)foeLifeSafe, 0f, 1.5f);
-                    else if (isSep && foeFollowerCount > 0 && foe.Leader.Life == 1 && !foeLeaderBarrier)
+                    var evoStats = isSep ? subj?.Def?.SuperEvolvedStats : subj?.Def?.EvolvedStats;
+                    int atkBoost = evoStats.HasValue && subj?.Def != null ? evoStats.Value.Attack - subj.Def.BaseAttack : (isSep ? 3 : 2);
+                    int lifeBoost = evoStats.HasValue && subj?.Def != null ? evoStats.Value.Life - subj.Def.BaseLife : (isSep ? 3 : 2);
+                    bool byLife = subj != null && has(subj, ids.CombatDamageByLifeKeyword);
+                    int baseHitDmg = subj == null ? 0 : Math.Max(0, byLife ? subj.Life : subj.Attack);
+                    int dmgBoost = byLife ? lifeBoost : atkBoost;
+                    int swings = subj != null ? RemainingFaceAttacks(subj, ids.MaxAttacksPerTurnKeyword) : 1;
+                    int faceBoost = Math.Max(0, dmgBoost) * Math.Max(1, swings);
+                    int effEvoFaceHit = EffectiveFaceDamage(baseHitDmg + dmgBoost, DamageSourceMask.Combat);
+                    int effSwings = Math.Max(1, swings);
+                    int effEvoFaceTotal = effEvoFaceHit * effSwings;
+                    int effBaseHit = EffectiveFaceDamage(baseHitDmg, DamageSourceMask.Combat);
+                    int effBaseFaceTotal = effBaseHit * effSwings;
+                    int effFaceBoost = Math.Max(0, effEvoFaceTotal - effBaseFaceTotal);
+                    // 266.md P0-6：敌主战有圣盾且当前随从就是破盾最小攻击者时，第一击仍被圣盾吸收，仅剩余连击次数享受进化加攻
+                    int netFaceBoost = (foeLeaderBarrier && canAlreadyHitFace && effBaseHit == minFaceDamage)
+                        ? Math.Max(0, (effEvoFaceHit - effBaseHit) * Math.Max(0, effSwings - 1))
+                        : effFaceBoost;
+                    if (canAlreadyHitFace && !foeLeaderBarrier && effEvoFaceTotal > 0)
+                        fullFeats[af + 1] = Math.Clamp(effEvoFaceTotal / (float)foeLifeSafe, 0f, 1.5f);
+                    else if (isSep && foeFollowerCount > 0 && !foeLeaderBarrier && EffectiveFaceDamage(1, DamageSourceMask.Ability) >= foe.Leader.Life)
                         fullFeats[af + 1] = 1.1f;
                     fullFeats[af + 7] = (foeFollowerCount > 0 ? 0.5f : 0f)
                         + (isSep && subjRoles.HasFlag(TacticalRole.HasSuperEvolveSkill) ? 0.6f : 0f)
                         + (canAlreadyHitFace ? 0.4f : 0f);
                     fullFeats[af + 11] = 1f;
-                    fullFeats[af + 14] = (canAlreadyHitFace && !foeLeaderBarrier && !foeDamageReduced && (totalVisibleFaceDmg + boost) >= foe.Leader.Life) ? 1f : 0f;
-                    fullFeats[af + 16] = (2 * boost) / 20f;
+                    fullFeats[af + 14] = (canAlreadyHitFace && !foeDamageBlocked && (!foeLeaderBarrier || hasFaceAttack) && (totalVisibleFaceDmg + netFaceBoost) >= foe.Leader.Life) ? 1f : 0f;
+                    fullFeats[af + 16] = (atkBoost + lifeBoost) / 20f;
                     fullFeats[af + 18] = isSep ? 1.2f : 1.0f;
                     break;
                 }
                 case PlayerActionKind.UseExtraPp:
                 {
                     int nextPp = availPp + 1;
-                    bool unlocksPlay = own.Hand.Any(h => h.Def != null && s.EffectiveCost(h) == nextPp)
-                        || own.Hand.Count(h => h.Def != null && s.EffectiveCost(h) <= nextPp / 2) >= 2;
+                    bool hasExactNext = false;
+                    int halfCount = 0, playableNext = 0;
+                    for (int hi = 0; hi < handCosts.Length; hi++)
+                    {
+                        int hc = handCosts[hi];
+                        if (hc == nextPp) hasExactNext = true;
+                        if (hc <= nextPp / 2) halfCount++;
+                        if (hc <= nextPp) playableNext++;
+                    }
+                    bool unlocksPlay = hasExactNext || halfCount >= 2;
                     fullFeats[af + 0] = 0.5f;
-                    fullFeats[af + 6] = unlocksPlay ? 0.85f : -0.3f;
                     fullFeats[af + 8] = Math.Clamp(nextPp / 10f, 0f, 1.5f);
-                    fullFeats[af + 9] = Math.Clamp(own.Hand.Count(h => h.Def != null && s.EffectiveCost(h) <= nextPp) / 5f, 0f, 1.5f);
+                    fullFeats[af + 9] = Math.Clamp(playableNext / 5f, 0f, 1.5f);
                     fullFeats[af + 18] = unlocksPlay ? 0.8f : 0f;
                     break;
                 }
@@ -477,20 +694,55 @@ internal sealed class OmegaEncoder
                 {
                     int mCnt = act.Materials?.Count ?? 1;
                     fullFeats[af + 0] = Math.Min(4, mCnt) / 4f;
-                    int playableMat = act.Materials?.Count(m => m.Def != null && m.Def.Kind == CardKind.Follower && s.EffectiveCost(m) <= availPp) ?? 0;
-                    int totalMatCost = act.Materials?.Sum(m => m.Def != null ? s.EffectiveCost(m) : 0) ?? 0;
-                    fullFeats[af + 6] = playableMat == 0 ? 0.5f : -0.4f * playableMat;
-                    // 235.md 维度1 修复：不再用 9-bit 手牌下标掩码覆写 af+8..16 公共边特征槽（remPp/morePlayable/threat）
+                    int totalMatCost = 0;
+                    if (act.Materials != null)
+                        for (int mi = 0; mi < act.Materials.Count; mi++)
+                            if (act.Materials[mi].Def != null) totalMatCost += s.EffectiveCost(act.Materials[mi]);
+                    int extraMatCost = 0, followerMats = 0, spellAmuletMats = 0;
+                    if (act.Materials != null)
+                    {
+                        for (int mi = 0; mi < act.Materials.Count; mi++)
+                        {
+                            if (entityIdToToken.TryGetValue(act.Materials[mi].EntityId, out int token))
+                            {
+                                int fragment = af + MaterialMaskStart + token / 22;
+                                fullFeats[fragment] = (int)fullFeats[fragment] | (1 << (token % 22));
+                            }
+                            var md = act.Materials[mi].Def;
+                            if (md == null) continue;
+                            if (mi > 0) extraMatCost += s.EffectiveCost(act.Materials[mi]);
+                            if (md.Kind == CardKind.Follower) followerMats++;
+                            else spellAmuletMats++;
+                        }
+                    }
+                    // 235.md 维度1 修复 + 241.md 多素材消歧特征：编码非首素材费用与素材种类构成
                     fullFeats[af + 8] = Math.Clamp(availPp / 10f, 0f, 1.5f);
                     fullFeats[af + 9] = Math.Clamp(playableCards / 5f, 0f, 1.5f);
+                    fullFeats[af + 10] = mCnt > 1 ? Math.Clamp(extraMatCost / (10f * (mCnt - 1)), 0f, 1.5f) : 0f;
+                    fullFeats[af + 11] = followerMats / (float)Math.Max(1, mCnt);
+                    fullFeats[af + 12] = spellAmuletMats / (float)Math.Max(1, mCnt);
                     fullFeats[af + 17] = -Math.Clamp(mCnt / 4f, 0f, 1.5f);
                     fullFeats[af + 18] = Math.Clamp(totalMatCost / 20f, 0f, 1.5f);
                     break;
                 }
                 case PlayerActionKind.EngageAmulet:
                 {
-                    fullFeats[af + 0] = 0.25f;
-                    fullFeats[af + 6] = 0.5f;
+                    int engCost = 0;
+                    if (act.Subject?.Def?.Abilities != null)
+                    {
+                        foreach (var ab in act.Subject.Def.Abilities)
+                        {
+                            if (ab.Trigger?.Event != CoreEvent.OnEngage) continue;
+                            if (ab.Costs != null)
+                                foreach (var c in ab.Costs)
+                                    if (c.Kind == CostKind.UsePp && c.Amount?.Op == NumOp.Const)
+                                        engCost = c.Amount.Value;
+                            break;
+                        }
+                    }
+                    int remPpEng = Math.Max(0, availPp - engCost);
+                    fullFeats[af + 0] = Math.Clamp(engCost / 10f, 0f, 1.5f);
+                    fullFeats[af + 8] = Math.Clamp(remPpEng / 10f, 0f, 1.5f);
                     fullFeats[af + 18] = 0.5f;
                     break;
                 }
@@ -507,17 +759,16 @@ internal sealed class OmegaEncoder
             fullFeats[af + 0] = availPp / 10f;
             fullFeats[af + 8] = Math.Clamp(availPp / 10f, 0f, 1.5f);
             fullFeats[af + 9] = Math.Clamp(playableCards / 5f, 0f, 1.5f);
-            if (nonReservedPlayable == 0 && readyAttacks == 0 && playableCards > 0)
-            {
-                fullFeats[af + 5] = 0.95f;
-                fullFeats[af + 6] = 0.55f;
-            }
-            else
-            {
-                fullFeats[af + 6] = -Math.Min(5, nonReservedPlayable + readyAttacks) / 5f;
-            }
         }
 
+        if (!paginate || pageCount == 1)
+        {
+            var legal = new bool[actionWidth];
+            Array.Fill(legal, true, 0, allowedActions);
+            var single = new EncodedObservation(cardIndices, padMask, feats, ownDeckBag, obsOppBag, (byte)foeClanIdx,
+                allowedActions, fullKind, fullSrc, fullDst, fullFeats, legal);
+            return new PaginatedEncodedObservation([single], allowedActions, canonicalKeys, audit);
+        }
         var pages = new EncodedObservation[pageCount];
         for (int p = 0; p < pageCount; p++)
         {
@@ -591,10 +842,13 @@ internal sealed class OmegaEncoder
             int baseCost = h.Def?.BaseCost ?? 0;
             bool isDup = h.Def != null && !seenIds.Add(h.Def.CardId);
 
-            float keepCurveSignal = baseCost <= 2 && h.Def?.Kind == CardKind.Follower ? 0.9f
+            bool disableHeuristic = DisableMulliganHeuristics;
+            float keepCurveSignal = disableHeuristic ? 0f
+                : baseCost <= 2 && h.Def?.Kind == CardKind.Follower ? 0.9f
                 : baseCost == 3 && h.Def?.Kind == CardKind.Follower && !hasEarlyFollower && !roles.HasFlag(TacticalRole.ComboScaling) ? 0.35f
                 : -0.6f;
-            float keepSynergySignal = (!isDup && roles.HasFlag(TacticalRole.SpellboostPayoff)) ? 1.2f
+            float keepSynergySignal = disableHeuristic ? 0f
+                : (!isDup && roles.HasFlag(TacticalRole.SpellboostPayoff)) ? 1.2f
                 : (baseCost <= 2 && roles.HasFlag(TacticalRole.SpellboostDriver) && deckHasSpellboost) ? 0.7f
                 : (baseCost <= 2 && roles.HasFlag(TacticalRole.SpawnsCheapTokens) && deckHasComboStorm) ? 0.65f
                 : roles.HasFlag(TacticalRole.TerminalBoss) ? -1.1f
@@ -631,6 +885,23 @@ internal sealed class OmegaEncoder
     /// 为非场面分支（SelectMode / DiscoverCard / PlayVariant）动态注入 [CHOICE_CANDS] 虚拟 Token，
     /// 由统一指针注意力动作头直接对各候选评分。
     /// </summary>
+    /// <summary>
+    /// 仅编码局面实体与牌库状态（跳过合法动作展开与 20 维动作特征计算），专供 Value-only 叶估值路径。
+    /// </summary>
+    public EncodedObservation EncodeStateOnly(
+        MatchRunner runner,
+        int viewer,
+        PublicHandTracker handTracker = null,
+        HashSet<int> maskedZeroShotCardIds = null)
+    {
+        var s = runner.State;
+        var (cardIndices, padMask, feats, _, ownDeckBag, obsOppBag, foeClanIdx, _) =
+            EncodeCommonTokens(s, runner, viewer, phaseCode: 0f, handTracker, maskedZeroShotCardIds);
+        return new EncodedObservation(
+            cardIndices, padMask, feats, ownDeckBag, obsOppBag, (byte)foeClanIdx,
+            0, Array.Empty<byte>(), Array.Empty<byte>(), Array.Empty<byte>(), Array.Empty<float>(), Array.Empty<bool>());
+    }
+
     public EncodedObservation EncodePendingChoice(
         MatchRunner runner,
         PendingChoice prompt,
@@ -640,17 +911,49 @@ internal sealed class OmegaEncoder
         bool fullActionSet = false)
     {
         var s = runner.State;
+        var ids = Symbols(s.Schema);
         int viewer = prompt.PlayerId;
         var own = s.Players[viewer];
         var foe = s.Players[1 - viewer];
 
+        // 精准估算所需预留槽位：排除已在手牌/场面/纹章/ExArea 中的实体，并保底为公开出牌历史留出空间
+        int reserve = Math.Min(20, (distinctCandidates?.Count ?? 0) + 1);
         var (cardIndices, padMask, feats, entityIdToToken, ownDeckBag, obsOppBag, foeClanIdx, cursor) =
-            EncodeCommonTokens(s, runner, viewer, phaseCode: 2f, handTracker, maskedZeroShotCardIds);
+            EncodeCommonTokens(s, runner, viewer, phaseCode: 2f, handTracker, maskedZeroShotCardIds, reserveSlots: reserve);
 
         var sourceEntity = runner.PreAction?.Subject;
         if (sourceEntity == null && runner.Vm.Frames.LastOrDefault()?.Scope.Source is { } srcRef)
+        {
             sourceEntity = s.GetLive(srcRef.EntityId, srcRef.EntrySerial);
-        byte srcTok = (byte)(sourceEntity != null && entityIdToToken.TryGetValue(sourceEntity.EntityId, out int st) ? st : 0);
+            // 262.md P0-5.1：法术结算中或谢幕曲触发时源实体已进墓地/消失区，按 EntityId 回查保留完整卡面 AST 语义
+            if (sourceEntity == null && srcRef.EntityId > 0)
+            {
+                foreach (var z in new[] { ZoneRef.Cemetery, ZoneRef.Banished, ZoneRef.Hand, ZoneRef.Board, ZoneRef.ExArea, ZoneRef.CrestArea })
+                {
+                    foreach (var ent in s.EnumerateZone(z, -1))
+                    {
+                        if (ent.EntityId == srcRef.EntityId) { sourceEntity = ent; break; }
+                    }
+                    if (sourceEntity != null) break;
+                }
+            }
+        }
+        int availPpForSrc = s.ReadCounter(viewer, ids.PpCounter) + own.BonusPp;
+        byte srcTok = 0;
+        if (sourceEntity != null)
+        {
+            if (entityIdToToken.TryGetValue(sourceEntity.EntityId, out int st))
+            {
+                srcTok = (byte)st;
+            }
+            else if (cursor < MaxEntityTokens && (sourceEntity.PlayerId == viewer || sourceEntity.IsRevealed
+                || sourceEntity.Zone is ZoneRef.Board or ZoneRef.Cemetery or ZoneRef.Banished or ZoneRef.Leader or ZoneRef.CrestArea))
+            {
+                WriteVisibleEntityToken(s, sourceEntity, viewer, cursor, zoneCode: 15f, availPpForSrc, maskedZeroShotCardIds, cardIndices, padMask, feats);
+                srcTok = (byte)cursor;
+                entityIdToToken[sourceEntity.EntityId] = cursor++;
+            }
+        }
         var srcRoles = sourceEntity?.Def != null && _profiles.TryGetValue(sourceEntity.Def.CardId, out var sp) ? sp.Roles : TacticalRole.None;
 
         // 模式分支候选的选择界面有两套来源，必须都覆盖：
@@ -666,10 +969,13 @@ internal sealed class OmegaEncoder
         // 必须包含 ZoneRef.Deck：牌库定向检索（「检视牌库选一张」）的候选实体就住在牌库里，
         // 漏掉它会让 allZoneEntities.TryGetValue 恒为 false，所有检索候选的 dstTok=0、
         // actFeats 全 0 —— 网络与教师看到的是一堆完全相同的空候选，只能盲拿第一张。
-        var allZoneEntities = new[] { ZoneRef.Board, ZoneRef.Hand, ZoneRef.Cemetery, ZoneRef.Banished, ZoneRef.Leader, ZoneRef.ExArea, ZoneRef.CrestArea, ZoneRef.Deck }
-            .SelectMany(z => s.EnumerateZone(z, -1))
-            .GroupBy(e => e.EntityId)
-            .ToDictionary(g => g.Key, g => g.First());
+        var allZoneEntities = new Dictionary<int, RuntimeEntity>(64);
+        ReadOnlySpan<ZoneRef> searchZones = [ZoneRef.Board, ZoneRef.Hand, ZoneRef.Cemetery, ZoneRef.Banished, ZoneRef.Leader, ZoneRef.ExArea, ZoneRef.CrestArea, ZoneRef.Deck];
+        foreach (var z in searchZones)
+        {
+            foreach (var ent in s.EnumerateZone(z, -1))
+                allZoneEntities.TryAdd(ent.EntityId, ent);
+        }
 
         // 现在牌库进入了查找表，可见性守卫就成了硬要求：敌方牌库/暗手牌/未公开 ExArea
         // 的实体绝不能被当成「可见目标」去读真实卡号与攻防。
@@ -684,14 +990,20 @@ internal sealed class OmegaEncoder
                     foeKnownEntityIds.Add(foeHand[i].EntityId);
         }
 
-        int availPp = s.ReadCounter(viewer, s.Schema.Counter("pp")) + own.BonusPp;
+        int availPp = s.ReadCounter(viewer, ids.PpCounter) + own.BonusPp;
         // 232.md 维度1 修复：在 Token 0 写入 PendingChoice 的 (Kind, MinSelect, MaxSelect) 元信息
-        feats[38] = (int)prompt.Kind / 6f;
-        feats[39] = Math.Clamp(prompt.MinSelect, 0, 5) / 5f;
-        feats[26] = Math.Clamp(prompt.MaxSelect, 0, 5) / 5f;
-        bool has(RuntimeEntity e, string k) => e != null && s.HasEffectiveKeyword(e, s.Schema.Keyword(k));
-        int foeBoardAtk = foe.Board.Where(e => e.Def?.Kind == CardKind.Follower && !has(e, "cannot_attack")).Sum(e => Math.Max(0, e.Attack));
-        int ownWardLife = own.Board.Where(e => e.Def?.Kind == CardKind.Follower && has(e, "ward") && !has(e, "ambush") && !has(e, "intimidate")).Sum(e => Math.Max(0, e.Life));
+        int choiceContext = 2 * EntityFeatureDim;
+        feats[choiceContext + 26] = (int)prompt.Kind / 6f;
+        feats[choiceContext + 27] = Math.Clamp(prompt.MinSelect, 0, 5) / 5f;
+        feats[choiceContext + 28] = Math.Clamp(prompt.MaxSelect, 0, 5) / 5f;
+        bool has(RuntimeEntity e, SymbolId<KeywordTag> key) => e != null && s.HasEffectiveKeyword(e, key);
+        int foeBoardAtk = foe.Board.Where(e => e.Def?.Kind == CardKind.Follower && !has(e, ids.CannotAttackKeyword) && !has(e, ids.CannotAttackNextTurnKeyword)).Sum(e =>
+        {
+            int dmg = has(e, ids.CombatDamageByLifeKeyword) ? Math.Max(0, e.Life) : Math.Max(0, e.Attack);
+            int maxAtk = e.KeywordValues.TryGetValue(ids.MaxAttacksPerTurnKeyword, out int cnt) ? Math.Max(1, cnt) : 1;
+            return dmg * maxAtk;
+        });
+        int ownWardLife = own.Board.Where(e => e.Def?.Kind == CardKind.Follower && has(e, ids.WardKeyword) && !has(e, ids.AmbushKeyword) && !has(e, ids.IntimidateKeyword)).Sum(e => Math.Max(0, e.Life));
 
         int actCount = fullActionSet ? distinctCandidates.Count : Math.Min(distinctCandidates.Count, MaxActions);
         int width = Math.Max(MaxActions, actCount);
@@ -700,6 +1012,8 @@ internal sealed class OmegaEncoder
         var actDst = new byte[width];
         var actValid = new bool[width];
         var actFeats = new float[width * ActionFeatureDim];
+        // 牌库检索/墓地多选等候选去重复用表：相同 (CardId, Cost, Atk, Life, Spellboost, X) 复用同一实体 Token，杜绝 >20 候选时溢出截断成 _nullDst
+        var dedupTargetTokens = new Dictionary<(int CardId, int Cost, int Atk, int Life, int Sb, int X), int>(16);
 
         for (int a = 0; a < actCount; a++)
         {
@@ -710,6 +1024,8 @@ internal sealed class OmegaEncoder
 
             if (prompt.Kind is ChoiceKind.SelectMode or ChoiceKind.DiscoverCard or ChoiceKind.PlayVariant)
             {
+                var mode = branches != null && cid >= 0 && cid < branches.Count
+                    ? AnalyzeModeBranch(s, viewer, sourceEntity, branches[cid]) : default;
                 actKind[a] = KindSelectModeOrCard;
                 int candTok = cursor < MaxEntityTokens ? cursor++ : 0;
                 actDst[a] = (byte)candTok;
@@ -728,7 +1044,10 @@ internal sealed class OmegaEncoder
                     }
                     else if (branches != null && cid >= 0 && cid < branches.Count)
                     {
-                        var (aid, harm, _, _, _) = AnalyzeModeBranch(s, viewer, sourceEntity, branches[cid]);
+                        var (aid, harm, _, _, _, spawnCardId) = mode;
+                        if (spawnCardId > 0 && _cardIdToIdx.TryGetValue(spawnCardId, out int spIdx))
+                            cardIndices[candTok] = MapCardIdx(spawnCardId, spIdx, maskedZeroShotCardIds);
+                        feats[co + 1] = (cid + 1f) / Math.Max(1, branches.Count);
                         feats[co + 4] = (float)(harm / 10.0);
                         feats[co + 5] = (float)(aid / 10.0);
                     }
@@ -746,44 +1065,55 @@ internal sealed class OmegaEncoder
                     actFeats[af + 4] = (int)def.Kind / 4f;
                     actFeats[af + 5] = def.BaseCost <= availPp ? 0.8f : -0.25f;
                     actFeats[af + 6] = (dRoles & (TacticalRole.HasStorm | TacticalRole.TerminalBoss | TacticalRole.SetsEnemyLeaderLowLife)) != 0 ? 1f : 0f;
-                    // 战术角色位必须全部压在 ActionFeatureDim = 8 的边特征槽内：
-                    // 越界写到 af+8..af+15 会串进下一个动作的 af+0..af+7，并在 a = 63 时直接抛 IndexOutOfRangeException。
-                    actFeats[af + 7] = PackRoleFlags(dRoles);
+                    WriteRoleFlags(actFeats, af, dRoles);
                 }
                 else if (branches != null && cid >= 0 && cid < branches.Count)
                 {
-                    var (aid, harm, aoeDmg, singleDmg, healAmt) = AnalyzeModeBranch(s, viewer, sourceEntity, branches[cid]);
-                    // AOE 清场：按真实「全场」语义统计能被清掉的敌方随从。
+                    var (aid, harm, aoeDmg, singleDmg, healAmt, _) = mode;
+                    bool KilledBySpellDamage(RuntimeEntity e, int rawDmg)
+                    {
+                        if (e.Def?.Kind != CardKind.Follower || has(e, ids.BarrierKeyword) || has(e, ids.ImmuneDamageKeyword))
+                            return false;
+                        int eff = e.KeywordValues.TryGetValue(ids.DamageCapKeyword, out int cap) ? Math.Min(rawDmg, Math.Max(0, cap)) : rawDmg;
+                        return e.Life > 0 && e.Life <= eff;
+                    }
+                    // AOE 清场：按真实「全场」语义统计能被伤害打死的敌方随从（尊重 Barrier / ImmuneDamage / DamageCap；伤害归零致死不受 CannotBeDestroyed 保护）。
                     int clearedByAoe = aoeDmg > 0
-                        ? foe.Board.Where(e => e.Def?.Kind == CardKind.Follower && e.Life <= aoeDmg && !has(e, "barrier")).Count()
+                        ? foe.Board.Where(e => KilledBySpellDamage(e, aoeDmg)).Count()
                         : 0;
                     // 单体解场：最多只能解掉 **1 个** 敌方随从（旧实现把它当全场 AOE 统计）。
                     int clearedBySingle = singleDmg > 0
-                        ? (foe.Board.Any(e => e.Def?.Kind == CardKind.Follower && e.Life <= singleDmg && !has(e, "barrier")) ? 1 : 0)
+                        ? (foe.Board.Any(e => KilledBySpellDamage(e, singleDmg)) ? 1 : 0)
                         : 0;
                     int clearedCount = Math.Min(foe.Board.Count, clearedByAoe + clearedBySingle);
                     actFeats[af + 2] = foe.Board.Count > 0 ? clearedCount / 4f : 0f;
                     int clearedAtk = aoeDmg > 0
-                        ? foe.Board.Where(e => e.Def?.Kind == CardKind.Follower && e.Life <= aoeDmg && !has(e, "barrier")).Sum(e => Math.Max(0, e.Attack))
+                        ? foe.Board.Where(e => KilledBySpellDamage(e, aoeDmg)).Sum(e => Math.Max(0, e.Attack))
                         : 0;
                     if (aoeDmg <= 0 && singleDmg > 0)
                     {
                         // 单解只抵消「一个」目标：取血量够得着的最高攻随从。
                         clearedAtk = foe.Board
-                            .Where(e => e.Def?.Kind == CardKind.Follower && e.Life <= singleDmg && !has(e, "barrier"))
+                            .Where(e => KilledBySpellDamage(e, singleDmg))
                             .Select(e => Math.Max(0, e.Attack))
                             .DefaultIfEmpty(0).Max();
                     }
                     bool survivesNextTurn = (own.Leader.Life + healAmt) > (foeBoardAtk - clearedAtk - ownWardLife);
                     actFeats[af + 3] = survivesNextTurn ? 1f : -0.8f;
+                    actFeats[af + 4] = Math.Clamp(healAmt / 10f, 0f, 2f);
                     actFeats[af + 5] = (float)((aid + harm) / 10.0);
-                    if (candTok == 0)
-                    {
-                        actFeats[af + 0] = (float)(harm / 10.0);
-                        actFeats[af + 1] = (float)(aid / 10.0);
-                        // 235.md 维度1 修复：用纯语义消歧（AOE/单解/回血标记）替代枚举下标 (a+1)/MaxActions，严格保持置换等变性
-                        actFeats[af + 7] = (aoeDmg > 0 ? 0.5f : 0f) + (singleDmg > 0 ? 0.3f : 0f) + (healAmt > 0 ? 0.2f : 0f);
-                    }
+                    actFeats[af + 6] = (cid + 1f) / Math.Max(1, branches.Count);
+                    actFeats[af + 20] = (float)(harm / 10.0);
+                    actFeats[af + 21] = (float)(aid / 10.0);
+                    actFeats[af + 22] = Math.Clamp(aoeDmg / 10f, 0f, 2f);
+                    actFeats[af + 23] = Math.Clamp(singleDmg / 10f, 0f, 2f);
+                    actFeats[af + 27] = 1f;
+                }
+                else if (prompt.Kind == ChoiceKind.SelectMode)
+                {
+                    // 262.md P0-5.4：即使 AST 分支未匹配，也写入模式下标区分各候选，杜绝同类模式完全撞车
+                    actFeats[af + 6] = (cid + 1f) / Math.Max(1, actCount);
+                    actFeats[af + 27] = 1f;
                 }
             }
             else
@@ -805,18 +1135,29 @@ internal sealed class OmegaEncoder
 
                     if (!isVisibleToViewer)
                     {
-                        // 匿名槽：只告诉网络「这里有这么一个候选、它属于哪个区域」，
-                        // 绝不写真实卡号/费用/攻防/关键词，且不写入枚举下标 (a+1)/actCount 以保持严格置换等变性。
+                        // 262.md P0-5.2：战争迷雾安全目标指针——若该敌方暗手已在 EncodeCommonTokens 编码为匿名信念槽，
+                        // 直接将 actDst 指向该槽位（零隐藏信息泄露，恢复信念读牌引导的弃牌/偷牌/揭示抉择）。
                         actFeats[af + 0] = (int)ent.Zone / 8f;
-                        actDst[a] = 0;
+                        actDst[a] = (byte)(entityIdToToken.TryGetValue(cid, out int hidTok) ? hidTok : 0);
                         continue;
                     }
 
-                    if (!entityIdToToken.TryGetValue(cid, out dstTok) && cursor < MaxEntityTokens)
+                    if (!entityIdToToken.TryGetValue(cid, out dstTok))
                     {
-                        WriteVisibleEntityToken(s, ent, viewer, cursor, zoneCode: 15f, 0, maskedZeroShotCardIds, cardIndices, padMask, feats);
-                        dstTok = cursor++;
-                        entityIdToToken[cid] = dstTok;
+                        var dedupKey = (ent.Def?.CardId ?? 0, s.EffectiveCost(ent), ent.Attack, ent.Life,
+                            s.ReadEntityCounter(ent, ids.SpellboostCounter), s.ReadEntityCounter(ent, ids.XCounter));
+                        if (dedupKey.Item1 > 0 && dedupTargetTokens.TryGetValue(dedupKey, out int sharedTok))
+                        {
+                            dstTok = sharedTok;
+                            entityIdToToken[cid] = dstTok;
+                        }
+                        else if (cursor < MaxEntityTokens)
+                        {
+                            WriteVisibleEntityToken(s, ent, viewer, cursor, zoneCode: 15f, availPp, maskedZeroShotCardIds, cardIndices, padMask, feats);
+                            dstTok = cursor++;
+                            entityIdToToken[cid] = dstTok;
+                            if (dedupKey.Item1 > 0) dedupTargetTokens[dedupKey] = dstTok;
+                        }
                     }
                     var tRoles = ent.Def != null && _profiles.TryGetValue(ent.Def.CardId, out var tp) ? tp.Roles : TacticalRole.None;
                     if (ent.PlayerId == viewer && ent.Zone == ZoneRef.Board && srcRoles.HasFlag(TacticalRole.SelfBounce))
@@ -828,26 +1169,27 @@ internal sealed class OmegaEncoder
                     else if (ent.PlayerId != viewer)
                     {
                         actFeats[af + 2] = ent.Zone == ZoneRef.Board ? (ent.Attack + ent.Life * 0.5f) / 10f : 0f;
-                        actFeats[af + 4] = has(ent, "ward") ? 0.7f : 0f;
+                        actFeats[af + 4] = has(ent, ids.WardKeyword) ? 0.7f : 0f;
                     }
                     else if (ent.PlayerId == viewer && ent.Zone == ZoneRef.Hand && srcRoles.HasFlag(TacticalRole.SpellboostDriver))
                     {
                         actFeats[af + 5] = tRoles.HasFlag(TacticalRole.SpellboostPayoff) ? 1.1f : -0.2f;
                     }
 
-                    // 墓地/牌库/消失区检索或超出 48 槽上限的目标：补充完整属性与角色边特征，防止多候选溢出到 dstTok=0 后不可区分
+                    // 墓地/牌库/消失区检索或超出 64 槽上限的目标：补充完整属性与角色边特征（不覆写已写入的敌方威胁分）
                     if (dstTok == 0 || ent.Zone is not (ZoneRef.Board or ZoneRef.Hand))
                     {
                         actFeats[af + 0] = (int)ent.Zone / 8f;
-                        actFeats[af + 1] = ent.Cost / 10f;
-                        actFeats[af + 2] = ent.Attack / 10f;
+                        actFeats[af + 1] = s.EffectiveCost(ent) / 10f;
+                        if (actFeats[af + 2] == 0f) actFeats[af + 2] = ent.Attack / 10f;
                         actFeats[af + 3] = ent.Life / 10f;
-                        actFeats[af + 4] = has(ent, "ward") ? 0.7f : 0f;
+                        actFeats[af + 4] = has(ent, ids.WardKeyword) ? 0.7f : 0f;
                         actFeats[af + 6] = (tRoles & (TacticalRole.HasStorm | TacticalRole.TerminalBoss | TacticalRole.SetsEnemyLeaderLowLife)) != 0 ? 1f : 0f;
-                        actFeats[af + 7] = PackRoleFlags(tRoles);
+                        WriteRoleFlags(actFeats, af, tRoles);
                     }
                 }
                 actDst[a] = (byte)dstTok;
+                actFeats[af + ExplicitDestinationFeature] = cid == own.Leader.EntityId ? 1f : 0f;
             }
         }
 
@@ -957,29 +1299,20 @@ internal sealed class OmegaEncoder
                     if (FindFirstChooseMode(runner, card, other, depth + 1) is { } fb) return fb;
                     break;
                 }
+                case LoopNode lp when lp.Body != null:
+                    if (FindFirstChooseMode(runner, card, lp.Body, depth + 1) is { } loopSub) return loopSub;
+                    break;
             }
         }
         return null;
     }
 
-    /// <summary>
-    /// 解析模式分支的战术收益。**必须带状态上下文**，否则会给出与真实结算相反的信号。
-    ///
-    /// 旧实现是纯静态 AST 扫描，有三个致命偏差：
-    ///   1. 不看条件与支付能力：《理光的证明》模式 2 需要「土之秘术 3」，
-    ///      0 土印时运行时会空过，而旧实现照样报「全场打 4 清场 + 苟活」；
-    ///   2. 把任何 DealDamageNode 都当敌方全场 AOE：单体解场或打主战者直伤
-    ///      会被谎报为「清掉敌方所有低血随从」；
-    ///   3. 把给随从回血当成给主战者回血，虚增苟活线。
-    ///
-    /// 现按真实语义拆成 AoEDmg / SingleDmg / HealAmt 三项，并在条件或支付不可行时
-    /// 提前终止该分支的收益计算。
-    /// </summary>
-    private (double Aid, double Harm, int AoeDmg, int SingleDmg, int HealAmt) AnalyzeModeBranch(
+    private (double Aid, double Harm, int AoeDmg, int SingleDmg, int HealAmt, int SpawnCardId) AnalyzeModeBranch(
         BattleState s, int viewer, RuntimeEntity source, IEnumerable<EffectNode> nodes)
     {
+        var ids = Symbols(s.Schema);
         double aid = 0, harm = 0;
-        int aoeDmg = 0, singleDmg = 0, healAmt = 0;
+        int aoeDmg = 0, singleDmg = 0, healAmt = 0, spawnCardId = 0;
 
         var scope = new VmScope
         {
@@ -999,11 +1332,11 @@ internal sealed class OmegaEncoder
             int need = mc.Delta is { Op: NumOp.Const } d ? Math.Max(0, d.Value) : 1;
             int have = name switch
             {
-                "earth_sigil" => s.ReadCounter(viewer, s.Schema.Counter("earth_sigil")),
-                "shadow" => s.ReadCounter(viewer, s.Schema.Counter("shadow")),
-                "pp" => s.ReadCounter(viewer, s.Schema.Counter("pp")) + own.BonusPp,
-                "ep" => s.ReadCounter(viewer, s.Schema.Counter("ep")),
-                "sep" => s.ReadCounter(viewer, s.Schema.Counter("sep")),
+                "earth_sigil" => s.ReadCounter(viewer, ids.EarthSigilCounter),
+                "shadow" => s.ReadCounter(viewer, ids.ShadowCounter),
+                "pp" => s.ReadCounter(viewer, ids.PpCounter) + own.BonusPp,
+                "ep" => s.ReadCounter(viewer, ids.EpCounter),
+                "sep" => s.ReadCounter(viewer, ids.SepCounter),
                 _ => int.MaxValue,
             };
             return have >= need;
@@ -1019,7 +1352,7 @@ internal sealed class OmegaEncoder
             {
                 case ModifyCounterNode mc:
                     if (!ResourcePayable(mc))
-                        return (aid, harm, aoeDmg, singleDmg, healAmt);   // 支付失败：后续效果全不生效
+                        return (aid, harm, aoeDmg, singleDmg, healAmt, spawnCardId);   // 支付失败：后续效果全不生效
                     if (mc.Delta is not { Op: NumOp.Const, Value: < 0 })
                         aid += 1.4;
                     break;
@@ -1052,11 +1385,41 @@ internal sealed class OmegaEncoder
                 case MoveZoneNode m when m.IsDestroy || m.ToZone == ZoneRef.Banished:
                     harm += 3.0;
                     break;
-                case SpawnCardNode:
-                    aid += 2.0;
+                case MoveZoneNode m when m.ToZone == ZoneRef.Hand:
+                    if (m.Target?.Owner == ZoneScope.Opponent)
+                        harm += 2.2;
+                    else
+                        aid += 2.2;
                     break;
-                case ModifyStatsNode:
-                    aid += 1.8;
+                case MoveZoneNode m when m.ToZone == ZoneRef.Board:
+                    aid += 2.2;
+                    break;
+                case SpawnCardNode spNode:
+                    aid += 2.0;
+                    if (spawnCardId == 0 && spNode.CardId > 0) spawnCardId = spNode.CardId;
+                    break;
+                case ModifyStatsNode ms:
+                    if (ms.Target?.Owner == ZoneScope.Opponent) harm += 1.8;
+                    else aid += 1.8;
+                    break;
+                case ModifyKeywordNode mk:
+                    if (mk.Target?.Owner == ZoneScope.Opponent) harm += 1.6;
+                    else aid += 1.6;
+                    break;
+                case EvolveNode:
+                    aid += 2.4;
+                    break;
+                case TransformNode tf:
+                    if (tf.Target?.Owner == ZoneScope.Opponent)
+                        harm += 2.8;
+                    else
+                        aid += 2.0;
+                    break;
+                case ModifyCostNode mc:
+                    if (mc.Value is { Op: NumOp.Const, Value: > 0 } && mc.Op == CostModOp.Add)
+                        harm += 1.4;
+                    else
+                        aid += 1.6;
                     break;
 
                 case ConditionalNode cond:
@@ -1069,6 +1432,7 @@ internal sealed class OmegaEncoder
                     aoeDmg = Math.Max(aoeDmg, sub.AoeDmg);
                     singleDmg = Math.Max(singleDmg, sub.SingleDmg);
                     healAmt += sub.HealAmt;
+                    if (spawnCardId == 0 && sub.SpawnCardId > 0) spawnCardId = sub.SpawnCardId;
                     break;
                 }
 
@@ -1082,12 +1446,13 @@ internal sealed class OmegaEncoder
                         aoeDmg = Math.Max(aoeDmg, sub.AoeDmg);
                         singleDmg = Math.Max(singleDmg, sub.SingleDmg);
                         healAmt += sub.HealAmt;
+                        if (spawnCardId == 0 && sub.SpawnCardId > 0) spawnCardId = sub.SpawnCardId;
                     }
                     break;
                 }
             }
         }
-        return (aid, harm, aoeDmg, singleDmg, healAmt);
+        return (aid, harm, aoeDmg, singleDmg, healAmt, spawnCardId);
     }
 
     /// <summary>条件求值：不可判（缺上下文/求值异常）时保守按成立，避免误删整段特征。</summary>
@@ -1115,8 +1480,12 @@ internal sealed class OmegaEncoder
             int viewer,
             float phaseCode,
             PublicHandTracker handTracker,
-            HashSet<int> maskedZeroShotCardIds)
+            HashSet<int> maskedZeroShotCardIds,
+            int reserveSlots = 0,
+            (TurnRunner.HandPlayMode Mode, int Cost)[] handPresentation = null,
+            (int VisibleDamage, int MinFaceDamage, int WardLife, int DamageIgnoringWard, bool HasCombatImmuneWard)? boardThreat = null)
     {
+        var ids = Symbols(s.Schema);
         var own = s.Players[viewer];
         var foe = s.Players[1 - viewer];
 
@@ -1137,25 +1506,25 @@ internal sealed class OmegaEncoder
         feats[2] = s.FirstPlayer == viewer ? 1f : 0f;
         feats[3] = own.Leader.Life / 20f;
         feats[4] = foe.Leader.Life / 20f;
-        feats[5] = (s.ReadCounter(viewer, s.Schema.Counter("pp")) + own.BonusPp) / 10f;
-        feats[6] = s.ReadCounter(viewer, s.Schema.Counter("max_pp")) / 10f;
-        feats[7] = s.ReadCounter(1 - viewer, s.Schema.Counter("max_pp")) / 10f;
-        feats[8] = s.ReadCounter(viewer, s.Schema.Counter("ep")) / 2f;
-        feats[9] = s.ReadCounter(viewer, s.Schema.Counter("sep")) / 2f;
-        feats[10] = s.ReadCounter(1 - viewer, s.Schema.Counter("ep")) / 2f;
-        feats[11] = s.ReadCounter(1 - viewer, s.Schema.Counter("sep")) / 2f;
-        feats[12] = Symlog(s.ReadCounter(viewer, s.Schema.Counter("combo")));
-        feats[13] = Symlog(s.ReadCounter(viewer, s.Schema.Counter("shadow")));
-        feats[14] = Symlog(s.ReadCounter(viewer, s.Schema.Counter("rally")));
-        feats[15] = Symlog(s.ReadCounter(viewer, s.Schema.Counter("earth_sigil")));
+        feats[5] = (s.ReadCounter(viewer, ids.PpCounter) + own.BonusPp) / 10f;
+        feats[6] = s.ReadCounter(viewer, ids.MaxPpCounter) / 10f;
+        feats[7] = s.ReadCounter(1 - viewer, ids.MaxPpCounter) / 10f;
+        feats[8] = s.ReadCounter(viewer, ids.EpCounter) / 2f;
+        feats[9] = s.ReadCounter(viewer, ids.SepCounter) / 2f;
+        feats[10] = s.ReadCounter(1 - viewer, ids.EpCounter) / 2f;
+        feats[11] = s.ReadCounter(1 - viewer, ids.SepCounter) / 2f;
+        feats[12] = Symlog(s.ReadCounter(viewer, ids.ComboCounter));
+        feats[13] = Symlog(s.ReadCounter(viewer, ids.ShadowCounter));
+        feats[14] = Symlog(s.ReadCounter(viewer, ids.RallyCounter));
+        feats[15] = Symlog(s.ReadCounter(viewer, ids.EarthSigilCounter));
         feats[16] = own.Deck.Count / 40f;
         feats[17] = foe.Deck.Count / 40f;
         feats[18] = own.Hand.Count / 9f;
         feats[19] = foe.Hand.Count / 9f;
-        feats[20] = s.IsEvolveUnlocked(viewer) && !own.ManualEvolvedThisTurn ? 1f : 0f;
-        feats[21] = s.IsSuperEvolveUnlocked(viewer) && !own.ManualEvolvedThisTurn ? 1f : 0f;
-        feats[22] = s.HasEffectiveKeyword(foe.Leader, s.Schema.Keyword("barrier")) ? 1f : 0f;
-        bool canUseExtraPp = s.Rules.EnableExtraPpForSecondPlayer
+        feats[20] = s.IsEvolveUnlocked(viewer) && !own.ManualEvolvedThisTurn && s.ReadCounter(viewer, ids.EpCounter) > 0 ? 1f : 0f;
+        feats[21] = s.IsSuperEvolveUnlocked(viewer) && !own.ManualEvolvedThisTurn && s.ReadCounter(viewer, ids.SepCounter) > 0 ? 1f : 0f;
+        feats[22] = s.HasEffectiveKeyword(foe.Leader, ids.BarrierKeyword) ? 1f : 0f;
+        bool canUseExtraPp = s.ActivePlayer == viewer && s.Rules.EnableExtraPpForSecondPlayer
             && viewer != s.FirstPlayer
             && !own.UsedExtraPpThisTurn
             && (s.PlayerTurnNumber(viewer) <= s.Rules.ExtraPpEarlyPhaseLastTurn ? !own.UsedEarlyExtraPp : !own.UsedLateExtraPp);
@@ -1163,36 +1532,215 @@ internal sealed class OmegaEncoder
         feats[24] = phaseCode / 2f;
         feats[25] = ownClanIdx / 7f;
         // V3 扩展全局特征（槽 30..37）：敌方核心资源计数（symlog 防截断）、双方上限血量、己方主战者圣盾与敌方进化解锁
-        feats[30] = Symlog(s.ReadCounter(1 - viewer, s.Schema.Counter("shadow")));
-        feats[31] = Symlog(s.ReadCounter(1 - viewer, s.Schema.Counter("rally")));
-        feats[32] = Symlog(s.ReadCounter(1 - viewer, s.Schema.Counter("earth_sigil")));
-        feats[33] = Symlog(s.ReadCounter(1 - viewer, s.Schema.Counter("combo")));
+        feats[30] = Symlog(s.ReadCounter(1 - viewer, ids.ShadowCounter));
+        feats[31] = Symlog(s.ReadCounter(1 - viewer, ids.RallyCounter));
+        feats[32] = Symlog(s.ReadCounter(1 - viewer, ids.EarthSigilCounter));
+        feats[33] = Symlog(s.ReadCounter(1 - viewer, ids.ComboCounter));
         feats[34] = own.Leader.MaxLife / 20f;
         feats[35] = foe.Leader.MaxLife / 20f;
-        feats[36] = s.HasEffectiveKeyword(own.Leader, s.Schema.Keyword("barrier")) ? 1f : 0f;
+        feats[36] = s.HasEffectiveKeyword(own.Leader, ids.BarrierKeyword) ? 1f : 0f;
+        if (runner != null)
+        {
+            bool foeBlocked = s.HasEffectiveKeyword(foe.Leader, ids.ImmuneDamageKeyword)
+                || s.HasEffectiveKeyword(foe.Leader, ids.ImmuneCombatDamageKeyword)
+                || (foe.Leader.KeywordValues.TryGetValue(ids.DamageCapKeyword, out int fCap) && fCap <= 0);
+            var threat = boardThreat ?? EvaluateFaceThreat(s, runner, viewer, foeDamageBlocked: foeBlocked);
+            bool foeBarrier = s.HasEffectiveKeyword(foe.Leader, ids.BarrierKeyword);
+            int minPop = threat.MinFaceDamage != int.MaxValue ? threat.MinFaceDamage : 0;
+            int throughWardDmg = threat.HasCombatImmuneWard ? 0 : (threat.DamageIgnoringWard - threat.WardLife - (foeBarrier ? minPop : 0));
+            feats[38] = foeBlocked ? 0f : Math.Clamp((float)Math.Max(threat.VisibleDamage, throughWardDmg)
+                / Math.Max(1, foe.Leader.Life), 0f, 1.5f);
+        }
         feats[37] = s.IsEvolveUnlocked(1 - viewer) ? 1f : 0f;
+
+        // V4.1 公开对局历史与全局计数器（复用 Token 0 空闲槽 26..29, 39..51；零增维、严格遵守战争迷雾）
+        static int CountKind(List<EntitySnapshot> list, CardKind kind)
+        {
+            int n = 0;
+            for (int i = 0; i < list.Count; i++)
+                if (list[i].Kind == kind) n++;
+            return n;
+        }
+        bool HasLeaderDamageProtection(RuntimeEntity leader)
+        {
+            if (leader == null) return false;
+            if (s.HasEffectiveKeyword(leader, ids.ImmuneDamageKeyword)
+                || s.HasEffectiveKeyword(leader, ids.ImmuneCombatDamageKeyword)
+                || s.HasEffectiveKeyword(leader, ids.DamageCapKeyword))
+                return true;
+            foreach (var m in s.QueryDamageModifiers(leader))
+                if (m.Node.Kind == DamageAuraKind.TakenCap || (m.Node.Kind == DamageAuraKind.TakenDelta && m.Node.IsReduction))
+                    return true;
+            return false;
+        }
+
+        feats[26] = Symlog(s.ReadCounter(viewer, ids.EvolveCountCounter));
+        feats[27] = Symlog(s.ReadCounter(1 - viewer, ids.EvolveCountCounter));
+        feats[28] = Symlog(own.PlayedSnapshotsThisTurn.Count);
+        feats[29] = Symlog(own.DestroyedThisMatch.Count);
+        feats[39] = Symlog(foe.DestroyedThisMatch.Count);
+        feats[40] = Symlog(own.EnteredThisMatch.Count);
+        feats[41] = Symlog(foe.EnteredThisMatch.Count);
+        feats[42] = Symlog(own.LeftThisMatch.Count);
+        feats[43] = Symlog(foe.LeftThisMatch.Count);
+        feats[44] = Symlog(own.Banished.Count);
+        feats[45] = Symlog(foe.Banished.Count);
+        feats[46] = Symlog(CountKind(own.PlayedSnapshotsThisMatch, CardKind.Spell));
+        feats[47] = Symlog(CountKind(foe.PlayedSnapshotsThisMatch, CardKind.Spell));
+        feats[48] = Symlog(own.DestroyedThisTurn.Count);
+        feats[49] = Symlog(own.DestroyedLastOpponentTurn.Count);
+        feats[50] = HasLeaderDamageProtection(own.Leader) ? 1f : 0f;
+        feats[51] = HasLeaderDamageProtection(foe.Leader) ? 1f : 0f;
         entityIdToToken[own.Leader.EntityId] = 0;
 
-        // Token 1: [FOE_LEADER_TARGET_TOKEN]
+        // 统计双方 DestroyedThisMatch 随从费用桶 (1..8+)，精确支持 Reanimate(X) 与破坏轴决策
+        Span<int> ownReanimateBuckets = stackalloc int[8];
+        int ownDestroyedFollowers = 0, ownDestroyedAmulets = 0;
+        for (int i = 0; i < own.DestroyedThisMatch.Count; i++)
+        {
+            var snap = own.DestroyedThisMatch[i];
+            if (snap.Kind == CardKind.Follower)
+            {
+                ownDestroyedFollowers++;
+                int cost = snap.Def != null ? snap.Def.BaseCost : snap.Cost;
+                ownReanimateBuckets[Math.Clamp(cost, 0, 7)]++;
+            }
+            else if (snap.Kind == CardKind.Amulet)
+                ownDestroyedAmulets++;
+        }
+        Span<int> foeReanimateBuckets = stackalloc int[8];
+        int foeDestroyedFollowers = 0, foeDestroyedAmulets = 0;
+        for (int i = 0; i < foe.DestroyedThisMatch.Count; i++)
+        {
+            var snap = foe.DestroyedThisMatch[i];
+            if (snap.Kind == CardKind.Follower)
+            {
+                foeDestroyedFollowers++;
+                int cost = snap.Def != null ? snap.Def.BaseCost : snap.Cost;
+                foeReanimateBuckets[Math.Clamp(cost, 0, 7)]++;
+            }
+            else if (snap.Kind == CardKind.Amulet)
+                foeDestroyedAmulets++;
+        }
+
+        // Token 1: [FOE_LEADER_TARGET_TOKEN]（复用空闲槽 5..21, 23..30 编码敌方公开历史细分、唤灵费用桶与专项计数器）
         padMask[1] = false;
         int o1 = EntityFeatureDim;
         feats[o1 + 0] = 2f;
         feats[o1 + 3] = foe.Leader.Life / 20f;
         feats[o1 + 4] = own.Leader.Life / 20f;
-        feats[o1 + 22] = s.HasEffectiveKeyword(foe.Leader, s.Schema.Keyword("barrier")) ? 1f : 0f;
+        for (int b = 0; b < 8; b++) feats[o1 + 5 + b] = Symlog(foeReanimateBuckets[b]);
+        feats[o1 + 13] = Symlog(foe.PlayedSnapshotsThisMatch.Count);
+        feats[o1 + 14] = Symlog(foeDestroyedFollowers);
+        feats[o1 + 15] = Symlog(foeDestroyedAmulets);
+        feats[o1 + 16] = Symlog(foe.Cemetery.Count);
+        feats[o1 + 17] = Symlog(s.ReadCounter(1 - viewer, ids.EvolutionsThisTurnCounter));
+        feats[o1 + 18] = Symlog(s.ReadCounter(1 - viewer, ids.EarthRiteCountCounter));
+        feats[o1 + 19] = Symlog(s.ReadCounter(1 - viewer, ids.NecromancyTotalCounter));
+        feats[o1 + 20] = Symlog(s.ReadCounter(1 - viewer, ids.BurialRiteCounter));
+        feats[o1 + 21] = Symlog(s.ReadCounter(1 - viewer, ids.FaithCounter));
+        feats[o1 + 22] = s.HasEffectiveKeyword(foe.Leader, ids.BarrierKeyword) ? 1f : 0f;
+        feats[o1 + 23] = Symlog(s.ReadCounter(1 - viewer, ids.WrathCounter));
+        feats[o1 + 24] = Symlog(s.ReadCounter(1 - viewer, ids.BounceCountCounter));
+        feats[o1 + 25] = Symlog(s.ReadCounter(1 - viewer, ids.CardsDiscardedByAbilityCounter) + foe.DiscardedThisTurn.Count);
+        feats[o1 + 26] = Symlog(s.ReadCounter(1 - viewer, ids.LeaderDamagedThisTurnCounter));
+        feats[o1 + 27] = Symlog(s.ReadCounter(1 - viewer, ids.LeaderHealedThisTurnCounter));
+        feats[o1 + 28] = Symlog(s.ReadCounter(1 - viewer, ids.SpentPpThisMatchCounter));
+        feats[o1 + 29] = (foe.Deck.Count % 2 == 0) ? 1f : 0f;
+        feats[o1 + 30] = Symlog(foe.FusedSnapshotsThisMatch.Count);
+        // V5 补齐核心全局胜负信号：是否己方回合、对手当前可用 PP、对手超进化解锁
+        feats[o1 + 31] = s.ActivePlayer == viewer ? 1f : 0f;
+        feats[o1 + 32] = (s.ReadCounter(1 - viewer, ids.PpCounter) + foe.BonusPp) / 10f;
+        feats[o1 + 33] = s.IsSuperEvolveUnlocked(1 - viewer) ? 1f : 0f;
+        // 补齐敌方暗置 ExArea 总张数与敌方剩余场面空位（公开信息，零新增实体槽）
+        feats[o1 + 35] = Math.Clamp(foe.ExArea.Count / 5f, 0f, 1.5f);
+        feats[o1 + 36] = Math.Max(0, 5 - foe.Board.Count) / 5f;
+        WriteExtraPp(1 - viewer, o1);
         entityIdToToken[foe.Leader.EntityId] = 1;
 
-        // Token 2: [MY_DECK_CTX]
+        // Token 2: [MY_DECK_CTX]（复用空闲槽 1..25 编码己方公开历史细分、唤灵费用桶与专项计数器）
         padMask[2] = false;
-        feats[2 * EntityFeatureDim + 0] = 3f;
+        int o2 = 2 * EntityFeatureDim;
+        feats[o2 + 0] = 3f;
+        for (int b = 0; b < 8; b++) feats[o2 + 1 + b] = Symlog(ownReanimateBuckets[b]);
+        feats[o2 + 9] = Symlog(own.PlayedSnapshotsThisMatch.Count);
+        feats[o2 + 10] = Symlog(ownDestroyedFollowers);
+        feats[o2 + 11] = Symlog(ownDestroyedAmulets);
+        feats[o2 + 12] = Symlog(own.Cemetery.Count);
+        feats[o2 + 13] = Symlog(s.ReadCounter(viewer, ids.EvolutionsThisTurnCounter));
+        feats[o2 + 14] = Symlog(s.ReadCounter(viewer, ids.EarthRiteCountCounter));
+        feats[o2 + 15] = Symlog(s.ReadCounter(viewer, ids.NecromancyTotalCounter));
+        feats[o2 + 16] = Symlog(s.ReadCounter(viewer, ids.BurialRiteCounter));
+        feats[o2 + 17] = Symlog(s.ReadCounter(viewer, ids.FaithCounter));
+        feats[o2 + 18] = Symlog(s.ReadCounter(viewer, ids.WrathCounter));
+        feats[o2 + 19] = Symlog(s.ReadCounter(viewer, ids.BounceCountCounter));
+        feats[o2 + 20] = Symlog(s.ReadCounter(viewer, ids.CardsDiscardedByAbilityCounter) + own.DiscardedThisTurn.Count);
+        feats[o2 + 21] = Symlog(s.ReadCounter(viewer, ids.LeaderDamagedThisTurnCounter));
+        feats[o2 + 22] = Symlog(s.ReadCounter(viewer, ids.LeaderHealedThisTurnCounter));
+        feats[o2 + 23] = Symlog(s.ReadCounter(viewer, ids.SpentPpThisMatchCounter));
+        feats[o2 + 24] = (own.Deck.Count % 2 == 0) ? 1f : 0f;
+        feats[o2 + 25] = Symlog(own.FusedSnapshotsThisMatch.Count);
+        feats[o2 + 29] = s.ActivePlayer == viewer ? 1f : 0f;
+        feats[o2 + 30] = Math.Max(0, 5 - own.Board.Count) / 5f;
+        WriteExtraPp(viewer, o2);
+
+        void WriteExtraPp(int player, int offset)
+        {
+            if (!s.Rules.EnableExtraPpForSecondPlayer || player == s.FirstPlayer) return;
+            var p = s.Players[player];
+            bool earlyTurn = s.PlayerTurnNumber(player) <= s.Rules.ExtraPpEarlyPhaseLastTurn;
+            bool earlyAvailable = earlyTurn && !p.UsedEarlyExtraPp;
+            bool lateRemaining = !p.UsedLateExtraPp;
+            feats[offset + EarlyExtraPpFeature] = earlyAvailable ? 1f : 0f;
+            feats[offset + LateExtraPpFeature] = lateRemaining ? 1f : 0f;
+            feats[offset + AvailableExtraPpFeature] = s.ActivePlayer == player && !p.UsedExtraPpThisTurn
+                && (earlyTurn ? earlyAvailable : lateRemaining) ? 1f : 0f;
+        }
 
         int cursor = 3;
-        int availPp = s.ReadCounter(viewer, s.Schema.Counter("pp")) + own.BonusPp;
+        int availPp = s.ReadCounter(viewer, ids.PpCounter) + own.BonusPp;
+        WriteCemeterySummary(own, CemeteryFeatureStart);
+        WriteCemeterySummary(foe, CemeteryFeatureStart + 2);
 
-        foreach (var h in own.Hand)
+        void WriteCemeterySummary(PlayerState player, int offset)
         {
+            // 按真实唤灵池 DestroyedThisMatch（与上方唤灵费用桶口径严格一致）挑最高费的 2 张随从；
+            // 墓地摘要在 Python/SIMD 中仅查纯 ast_only_emb，无 ID 残差泄露风险，保留零样本留出卡的 AST 语义。
+            int firstCardId = 0, secondCardId = 0;
+            int firstCost = -1, secondCost = -1;
+            foreach (var snap in player.DestroyedThisMatch)
+            {
+                if (snap.Kind != CardKind.Follower) continue;
+                int cid = snap.BaseCardId > 0 ? snap.BaseCardId : snap.CardId;
+                int cost = snap.Def != null ? snap.Def.BaseCost : snap.Cost;
+                if (cid <= 0) continue;
+                if (cost > firstCost || (cost == firstCost && cid < firstCardId))
+                {
+                    if (cid != firstCardId)
+                    {
+                        secondCardId = firstCardId;
+                        secondCost = firstCost;
+                    }
+                    firstCardId = cid;
+                    firstCost = cost;
+                }
+                else if (cid != firstCardId && (cost > secondCost || (cost == secondCost && cid < secondCardId)))
+                {
+                    secondCardId = cid;
+                    secondCost = cost;
+                }
+            }
+            if (firstCardId > 0 && _cardIdToIdx.TryGetValue(firstCardId, out int idx1))
+                feats[offset] = idx1 + 1;
+            if (secondCardId > 0 && _cardIdToIdx.TryGetValue(secondCardId, out int idx2))
+                feats[offset + 1] = idx2 + 1;
+        }
+
+        for (int handIndex = 0; handIndex < own.Hand.Count; handIndex++)
+        {
+            var h = own.Hand[handIndex];
             if (cursor >= MaxEntityTokens) break;
-            WriteVisibleEntityToken(s, h, viewer, cursor, zoneCode: 4f, availPp, maskedZeroShotCardIds, cardIndices, padMask, feats, runner);
+            WriteVisibleEntityToken(s, h, viewer, cursor, zoneCode: 4f, availPp, maskedZeroShotCardIds, cardIndices, padMask, feats, runner, handPresentation?[handIndex]);
             entityIdToToken[h.EntityId] = cursor++;
         }
 
@@ -1203,22 +1751,61 @@ internal sealed class OmegaEncoder
             padMask[cursor] = false;
             int off = cursor * EntityFeatureDim;
             feats[off + 0] = 5f;
+            feats[off + 1] = -1f;
             var sv = foeSlots != null && i < foeSlots.Length ? foeSlots[i] : null;
-            if (sv?.KnownCardId is { } knownCid && _cardIdToIdx.TryGetValue(knownCid, out int kIdx))
-                cardIndices[cursor] = MapCardIdx(knownCid, kIdx, maskedZeroShotCardIds);
-            else if (fh.IsRevealed && fh.Def != null && _cardIdToIdx.TryGetValue(fh.Def.CardId, out int rIdx))
+            int knownDefIdx = -1;
+            if (fh.IsRevealed && fh.Def != null && _cardIdToIdx.TryGetValue(fh.Def.CardId, out int rIdx))
+            {
                 cardIndices[cursor] = MapCardIdx(fh.Def.CardId, rIdx, maskedZeroShotCardIds);
+                knownDefIdx = rIdx;
+            }
+            else if (sv?.KnownCardId is { } knownCid && _cardIdToIdx.TryGetValue(knownCid, out int kIdx))
+            {
+                cardIndices[cursor] = MapCardIdx(knownCid, kIdx, maskedZeroShotCardIds);
+                knownDefIdx = kIdx;
+            }
             else
                 cardIndices[cursor] = -1;
+
+            if (fh.IsRevealed && fh.Def != null)
+            {
+                int effCost = Math.Clamp(s.EffectiveCost(fh), 0, 20);
+                feats[off + 2] = effCost / 10f;
+                feats[off + 3] = Math.Clamp((fh.Def.BaseCost - effCost) / 10f, -1f, 2f);
+                feats[off + 4] = Math.Clamp(fh.Attack / 10f, 0f, 3f);
+                feats[off + 5] = Math.Clamp(fh.Life / 10f, 0f, 3f);
+                feats[off + 6] = Math.Clamp(fh.MaxLife / 10f, 0f, 3f);
+                feats[off + 7] = fh.Def.Kind == CardKind.Follower ? 1f : 0f;
+                feats[off + 8] = fh.Def.Kind == CardKind.Spell ? 1f : 0f;
+                feats[off + 9] = fh.Def.Kind == CardKind.Amulet ? 1f : 0f;
+                feats[off + 20] = Symlog(s.ReadEntityCounter(fh, ids.SpellboostCounter));
+                feats[off + 21] = Math.Min(6, s.ReadEntityCounter(fh, ids.FuseCountCounter)) / 4f;
+                feats[off + 48] = Symlog(s.ReadEntityCounter(fh, ids.XCounter));
+            }
+            else if (knownDefIdx >= 0 && knownDefIdx < _idxToDef.Length)
+            {
+                // V5: 公开追踪已知卡号（回手/检索/衍生）补齐基础费/攻/血/卡种（严格不读隐藏动态状态）
+                var kDef = _idxToDef[knownDefIdx];
+                feats[off + 2] = Math.Clamp(kDef.BaseCost, 0, 20) / 10f;
+                feats[off + 4] = Math.Clamp(kDef.BaseAttack / 10f, 0f, 3f);
+                feats[off + 5] = Math.Clamp(kDef.BaseLife / 10f, 0f, 3f);
+                feats[off + 6] = Math.Clamp(kDef.BaseLife / 10f, 0f, 3f);
+                feats[off + 7] = kDef.Kind == CardKind.Follower ? 1f : 0f;
+                feats[off + 8] = kDef.Kind == CardKind.Spell ? 1f : 0f;
+                feats[off + 9] = kDef.Kind == CardKind.Amulet ? 1f : 0f;
+            }
 
             feats[off + 24] = Math.Min(10, sv?.TurnsHeld ?? 0) / 8f;
             feats[off + 25] = (sv?.KeptInMulligan ?? false) ? 1f : 0f;
             feats[off + 26] = Symlog(sv?.SpellboostCountReceived ?? 0);
             feats[off + 27] = Math.Min(6, sv?.FuseCountOnSlot ?? 0) / 4f;
+            // 264.md §3.2.5：利用空闲槽 28/29 拆分衍生牌(非牌库)与牌库检索，避免与回手混在槽 32
+            feats[off + 28] = (sv?.Origin == HandSlotOrigin.Generated) ? 1f : 0f;
+            feats[off + 29] = (sv?.Origin == HandSlotOrigin.TutoredFromDeck) ? 1f : 0f;
             // V3 暗手槽位扩展读牌信号（槽 30..33，自动进入 OpponentBeliefNet bel_slot_feat）
             feats[off + 30] = Math.Clamp(handTracker?.LastOpponentUnspentPp ?? 0, 0, 10) / 10f;
             feats[off + 31] = (sv?.Origin == HandSlotOrigin.MulliganDrawn) ? 1f : 0f;
-            feats[off + 32] = (sv?.Origin == HandSlotOrigin.GeneratedOrTutor || sv?.Origin == HandSlotOrigin.BouncedKnown) ? 1f : 0f;
+            feats[off + 32] = sv?.Origin is HandSlotOrigin.Generated or HandSlotOrigin.TutoredFromDeck or HandSlotOrigin.BouncedKnown ? 1f : 0f;
             feats[off + 33] = Symlog(foe.Cemetery.Count);
             entityIdToToken[fh.EntityId] = cursor++;
         }
@@ -1299,15 +1886,18 @@ internal sealed class OmegaEncoder
                 feats[off + 6] = snap.PlayedWithEnhance ? 1f : 0f;
                 feats[off + 7] = snap.IsEvolved ? 1f : 0f;
                 feats[off + 8] = snap.IsSuperEvolved ? 1f : 0f;
-                feats[off + 9] = (written + 1f) / Math.Max(1f, maxCount);
+                feats[off + 9] = (written + 1f) / 4f;
                 feats[off + 10] = thisTurnSet.Contains(snap.EntityId) ? 1f : 0f;
                 feats[off + 11] = snap.IsOriginFromDeck ? 1f : 0f;
                 cursor++;
                 written++;
             }
         }
-        WriteHistoryTokens(own, isOwn: true, zoneCode: 11f, maxCount: 4);
-        WriteHistoryTokens(foe, isOwn: false, zoneCode: 12f, maxCount: 4);
+        // 保底至少保留最近 2+2 槽公开出牌历史，避免 PendingChoice 预留把历史读牌线索彻底挤成 0
+        int historyLimit = Math.Min(MaxEntityTokens, Math.Max(cursor + 4, MaxEntityTokens - Math.Clamp(reserveSlots, 0, 20)));
+        int ownHistCap = Math.Min(4, Math.Max(0, (historyLimit - cursor + 1) / 2));
+        WriteHistoryTokens(own, isOwn: true, zoneCode: 11f, maxCount: ownHistCap);
+        WriteHistoryTokens(foe, isOwn: false, zoneCode: 12f, maxCount: Math.Min(4, Math.Max(0, historyLimit - cursor)));
 
         var ownDeckBag = new byte[NumCards];
         foreach (var d in own.Deck)
@@ -1324,31 +1914,16 @@ internal sealed class OmegaEncoder
             || foe.Banished.Any(x => x != null && x.IsOriginFromDeck)
             || foe.PlayedSnapshotsThisMatch.Any(x => x != null && x.IsOriginFromDeck);
         var seenFoeEntityIds = new HashSet<int>(32);
-        var untrackedFoeHandIds = new HashSet<int>(foe.Hand.Count);
         for (int i = 0; i < foe.Hand.Count; i++)
         {
             var fh = foe.Hand[i];
             var sv = foeSlots != null && i < foeSlots.Length ? foeSlots[i] : null;
-            if (sv?.KnownCardId is { } kCid)
-            {
-                bool originOk = sv.Origin != HandSlotOrigin.GeneratedOrTutor;
-                if (originOk && _cardIdToIdx.TryGetValue(kCid, out int kIdx) && !_idxToDef[kIdx].IsToken
-                    && seenFoeEntityIds.Add(fh.EntityId) && obsOppBag[kIdx] < maxCopyCap)
-                    obsOppBag[kIdx]++;
-            }
-            else if (fh.IsRevealed && fh.Def != null)
-            {
-                bool originOk = sv != null
-                    ? sv.Origin != HandSlotOrigin.GeneratedOrTutor
-                    : (!hasDeckOriginInfo || fh.IsOriginFromDeck);
-                if (originOk && !fh.Def.IsToken && _cardIdToIdx.TryGetValue(fh.Def.CardId, out int rIdx)
-                    && seenFoeEntityIds.Add(fh.EntityId) && obsOppBag[rIdx] < maxCopyCap)
-                    obsOppBag[rIdx]++;
-            }
-            else
-            {
-                untrackedFoeHandIds.Add(fh.EntityId);
-            }
+            int? knownDeckCard = sv?.OriginalDeckCardId;
+            if (fh.IsRevealed && (!hasDeckOriginInfo || fh.IsOriginFromDeck))
+                knownDeckCard = (fh.OriginalDef ?? fh.Def)?.CardId;
+            if (knownDeckCard is { } card && _cardIdToIdx.TryGetValue(card, out int idx)
+                && !_idxToDef[idx].IsToken && seenFoeEntityIds.Add(fh.EntityId) && obsOppBag[idx] < maxCopyCap)
+                obsOppBag[idx]++;
         }
 
         void CountPublicZone(List<RuntimeEntity> zone, bool requireRevealed = false, bool skipCrestAndFaith = false)
@@ -1381,7 +1956,8 @@ internal sealed class OmegaEncoder
         for (int i = 0; i < foe.PlayedSnapshotsThisMatch.Count; i++)
         {
             var snap = foe.PlayedSnapshotsThisMatch[i];
-            if (snap == null || untrackedFoeHandIds.Contains(snap.EntityId)) continue;
+            // 262.md P1-4：PlayedSnapshotsThisMatch 中已公开打出的牌即使被回手且 handTracker==null 仍属公开情报，不得剔除
+            if (snap == null) continue;
             if (hasDeckOriginInfo && !snap.IsOriginFromDeck) continue;
             var snapBaseDef = snap.BaseCardId > 0 && (snap.Def == null || snap.Def.CardId != snap.BaseCardId)
                 ? s.CardDefOf(snap.BaseCardId) ?? snap.Def
@@ -1400,8 +1976,9 @@ internal sealed class OmegaEncoder
     private void WriteVisibleEntityToken(
         BattleState s, RuntimeEntity e, int viewer, int slot, float zoneCode, int availPp,
         HashSet<int> maskedZeroShotCardIds, short[] cardIndices, bool[] padMask, float[] feats,
-        MatchRunner runner = null)
+        MatchRunner runner = null, (TurnRunner.HandPlayMode Mode, int Cost)? handPresentation = null)
     {
+        var ids = Symbols(s.Schema);
         padMask[slot] = false;
         int effectiveCardId = 0;
         if (e.Def != null)
@@ -1419,19 +1996,23 @@ internal sealed class OmegaEncoder
         int o = slot * EntityFeatureDim;
         int effCost;
         bool isPlayableNow;
-        if (e.Zone == ZoneRef.Hand && e.PlayerId == viewer && runner != null)
+        if ((e.Zone == ZoneRef.Hand || e.Zone == ZoneRef.ExArea) && e.PlayerId == viewer && runner != null)
         {
-            var (playMode, dispCost) = runner.EvaluateHandCardPresentation(viewer, e, isMyActiveTurn: s.ActivePlayer == viewer);
+            var (playMode, dispCost) = handPresentation ?? runner.EvaluateHandCardPresentation(viewer, e, isMyActiveTurn: s.ActivePlayer == viewer);
             isPlayableNow = playMode != TurnRunner.HandPlayMode.Unplayable;
             effCost = isPlayableNow ? dispCost : s.EffectiveCost(e);
+            feats[o + 40] = (int)playMode / 4f;
         }
         else
         {
-            effCost = e.Zone == ZoneRef.Hand ? s.EffectiveCost(e) : (e.Def?.BaseCost ?? 0);
-            isPlayableNow = e.Zone == ZoneRef.Hand && effCost <= availPp;
+            effCost = (e.Zone == ZoneRef.Hand || e.Zone == ZoneRef.ExArea) ? s.EffectiveCost(e) : (e.Def?.BaseCost ?? 0);
+            int ownerPp = e.PlayerId == viewer
+                ? availPp
+                : s.ReadCounter(1 - viewer, ids.PpCounter) + s.Players[1 - viewer].BonusPp;
+            isPlayableNow = (e.Zone == ZoneRef.Hand || e.Zone == ZoneRef.ExArea) && effCost <= ownerPp;
         }
         int baseRefCost = e.OriginalDef?.BaseCost ?? e.Def?.BaseCost ?? 0;
-        bool has(string k) => s.HasEffectiveKeyword(e, s.Schema.Keyword(k));
+        bool has(SymbolId<KeywordTag> key) => s.HasEffectiveKeyword(e, key);
 
         feats[o + 0] = zoneCode;
         feats[o + 1] = e.PlayerId == viewer ? 1f : -1f;
@@ -1445,23 +2026,65 @@ internal sealed class OmegaEncoder
         feats[o + 9] = e.Def?.Kind == CardKind.Amulet ? 1f : 0f;
         feats[o + 10] = e.IsEvolved ? 1f : 0f;
         feats[o + 11] = e.IsSuperEvolved ? 1f : 0f;
-        feats[o + 12] = has("ward") ? 1f : 0f;
-        feats[o + 13] = has("storm") ? 1f : 0f;
-        feats[o + 14] = has("rush") ? 1f : 0f;
-        feats[o + 15] = has("bane") ? 1f : 0f;
-        feats[o + 16] = has("barrier") ? 1f : 0f;
-        feats[o + 17] = has("drain") ? 1f : 0f;
-        feats[o + 18] = (has("ambush") || has("intimidate")) ? 1f : 0f;
-        feats[o + 19] = isPlayableNow ? 1f : 0f;
-        feats[o + 20] = Symlog(s.ReadEntityCounter(e, s.Schema.Counter("spellboost")));
-        feats[o + 21] = Math.Min(6, s.ReadEntityCounter(e, s.Schema.Counter("fuse_count"))) / 4f;
-        feats[o + 22] = Math.Min(10, s.ReadEntityCounter(e, s.Schema.Counter("countdown"))) / 5f;
-        if (runner != null && e.Zone == ZoneRef.Board && e.PlayerId == viewer)
+        feats[o + 12] = has(ids.WardKeyword) ? 1f : 0f;
+        feats[o + 13] = has(ids.StormKeyword) ? 1f : 0f;
+        feats[o + 14] = has(ids.RushKeyword) ? 1f : 0f;
+        feats[o + 15] = has(ids.BaneKeyword) ? 1f : 0f;
+        feats[o + 16] = has(ids.BarrierKeyword) ? 1f : 0f;
+        feats[o + 17] = has(ids.DrainKeyword) ? 1f : 0f;
+        feats[o + 18] = (has(ids.AmbushKeyword) || has(ids.IntimidateKeyword)) ? 1f : 0f;
+        feats[o + 41] = has(ids.AmbushKeyword) ? 1f : 0f;
+        feats[o + 42] = has(ids.IntimidateKeyword) ? 1f : 0f;
+        feats[o + 43] = has(ids.ImmuneDamageKeyword) ? 1f : 0f;
+        feats[o + 44] = has(ids.ImmuneCombatDamageKeyword) ? 1f : 0f;
+        feats[o + 45] = has(ids.UntargetableKeyword) ? 1f : 0f;
+        feats[o + 46] = has(ids.CannotBeDestroyedKeyword) ? 1f : 0f;
+        feats[o + 47] = has(ids.FreeEvolveKeyword) ? 1f : 0f;
+        feats[o + 48] = Symlog(s.ReadEntityCounter(e, ids.XCounter));
+        if (e.Def?.Kind == CardKind.Follower && e.Zone == ZoneRef.Board)
         {
-            var foeP = s.Players[1 - viewer];
-            bool canHitAny = runner.Combat.CanAttack(e, foeP.Leader, out _)
-                || foeP.Board.Any(foeEnt => foeEnt.Def?.Kind == CardKind.Follower && runner.Combat.CanAttack(e, foeEnt, out _));
-            feats[o + 23] = canHitAny ? 1f : 0f;
+            int maxAttacks = e.KeywordValues.TryGetValue(ids.MaxAttacksPerTurnKeyword, out int count) ? count : 1;
+            feats[o + 49] = maxAttacks / 4f;
+            feats[o + 50] = Math.Max(0, maxAttacks - e.AttacksThisTurn) / 4f;
+            feats[o + 51] = e.EnteredTurn >= s.PlayerTurnNumber(e.PlayerId) ? 1f : 0f;
+            feats[o + CannotAttackNextTurnFeature] = has(ids.CannotAttackNextTurnKeyword) ? 1f : 0f;
+            if (e.KeywordValues.TryGetValue(ids.DamageCapKeyword, out int damageCap))
+                feats[o + DamageCapFeature] = Symlog(Math.Max(0, damageCap) + 1f);
+        }
+        feats[o + 19] = isPlayableNow ? 1f : 0f;
+        feats[o + 20] = Symlog(s.ReadEntityCounter(e, ids.SpellboostCounter));
+        feats[o + 21] = Math.Min(6, s.ReadEntityCounter(e, ids.FuseCountCounter)) / 4f;
+        feats[o + 22] = Math.Min(10, s.ReadEntityCounter(e, ids.CountdownCounter)) / 5f;
+        if (runner != null && e.Def?.Kind == CardKind.Follower && e.Zone == ZoneRef.Board)
+        {
+            if (e.PlayerId == viewer)
+            {
+                var foeP = s.Players[1 - e.PlayerId];
+                bool canHitFace = runner.Combat.CanAttack(e, foeP.Leader, out _);
+                bool canHitAny = canHitFace;
+                if (!canHitAny)
+                {
+                    var fBoard = foeP.Board;
+                    for (int fi = 0; fi < fBoard.Count; fi++)
+                    {
+                        var foeEnt = fBoard[fi];
+                        if (foeEnt.Def?.Kind == CardKind.Follower && runner.Combat.CanAttack(e, foeEnt, out _))
+                        {
+                            canHitAny = true;
+                            break;
+                        }
+                    }
+                }
+                feats[o + 23] = canHitAny ? 1f : 0f;
+                // 263.md 3.5：复用原冗余墓地槽 o+36 拆分“可打脸 (Storm/已就绪)”与“仅可突进解场”
+                feats[o + 36] = canHitFace ? 1f : 0f;
+            }
+            else
+            {
+                // Predict whether this enemy follower will be able to attack on the opponent's upcoming turn.
+                bool canAttackNextTurn = e.Life > 0 && !has(ids.CannotAttackKeyword) && !has(ids.CannotAttackNextTurnKeyword);
+                feats[o + 52] = canAttackNextTurn ? 1f : 0f;
+            }
         }
 
         // 槽 28/29：纹章区的面板资源（信仰值 / 纹章层数），以及信仰与纹章的区分位。
@@ -1476,38 +2099,36 @@ internal sealed class OmegaEncoder
             // 信仰：取信仰实体自身的 faith 计数；纹章：取吟唱/层数计数。
             // 两者都是公开信息（纹章与信仰实体在纹章区对双方可见）。
             int panel = e.IsFaith || e.Def?.Kind == CardKind.Faith
-                ? s.ReadEntityCounter(e, s.Schema.Counter("faith"))
-                : s.ReadEntityCounter(e, s.Schema.Counter("countdown"));
+                ? s.ReadEntityCounter(e, ids.FaithCounter)
+                : s.ReadEntityCounter(e, ids.CountdownCounter);
             feats[o + FeatCrestPanelValue] = Math.Clamp(panel, 0, 20) / 20f;
         }
         // V3 实体扩展状态（槽 30..37）：不能攻击、免伤、按血量交战、沉默、已攻击次数、ExArea、墓地规模与进化态
-        feats[o + 30] = has("cannot_attack") ? 1f : 0f;
-        feats[o + 31] = (has("immune_damage") || has("immune_combat_damage")) ? 1f : 0f;
-        feats[o + 32] = has("combat_damage_by_life") ? 1f : 0f;
-        feats[o + 33] = has("silenced") ? 1f : 0f;
+        feats[o + 30] = has(ids.CannotAttackKeyword) ? 1f : 0f;
+        feats[o + 31] = (has(ids.ImmuneDamageKeyword) || has(ids.ImmuneCombatDamageKeyword)) ? 1f : 0f;
+        feats[o + 32] = has(ids.CombatDamageByLifeKeyword) ? 1f : 0f;
+        feats[o + 33] = has(ids.SilencedKeyword) ? 1f : 0f;
         feats[o + 34] = Math.Clamp(e.AttacksThisTurn, 0, 3) / 2f;
         feats[o + 35] = e.Zone == ZoneRef.ExArea ? 1f : 0f;
-        feats[o + 36] = Math.Min(30, s.Players[e.PlayerId].Cemetery.Count) / 20f;
         feats[o + 37] = e.IsSuperEvolved ? 1f : (e.IsEvolved ? 0.5f : 0f);
+        // 262.md P1-4：补齐护符本回合启动冷却与手牌本回合融合冷却，消除纯价值叶估值节奏盲区
+        feats[o + 38] = e.EngagedThisTurn ? 1f : 0f;
+        feats[o + 39] = e.FusedThisTurn ? 1f : 0f;
     }
 
     private static short MapCardIdx(int cardId, int normalIdx, HashSet<int> maskedIds)
         => maskedIds != null && maskedIds.Contains(cardId) ? (short)(-2 - normalIdx) : (short)normalIdx;
 
-    /// <summary>
-    /// 把候选卡的战术角色压缩进单个 float 边特征槽（ActionFeatureDim = 8 的硬上限约束）。
-    /// 4 个角色组按位编码成 0..15 的整数，再归一到 [0, 1]：既保住「多候选即便溢出到 Token 0 也可区分」，
-    /// 又绝不越过边特征数组边界串进下一个动作。
-    /// 注意「HasStorm / TerminalBoss / SetsEnemyLeaderLowLife」这一组已由 af+6 单独承载，这里不再重复编码。
-    /// </summary>
-    private static float PackRoleFlags(TacticalRole roles)
+    private static void WriteRoleFlags(float[] features, int offset, TacticalRole roles)
     {
         int bits = 0;
         if ((roles & (TacticalRole.HasWard | TacticalRole.HealsLeader)) != 0) bits |= 1;
         if ((roles & (TacticalRole.DrawsCards | TacticalRole.SpawnsCheapTokens)) != 0) bits |= 2;
         if ((roles & (TacticalRole.ComboScaling | TacticalRole.SpellboostPayoff | TacticalRole.RefillsPlayPoints)) != 0) bits |= 4;
         if ((roles & (TacticalRole.BoardAoeClear | TacticalRole.SingleRemoval | TacticalRole.HasSuperEvolveSkill)) != 0) bits |= 8;
-        return bits / 15f;
+        features[offset + 7] = bits / 15f;
+        for (int bit = 0; bit < 4; bit++)
+            features[offset + 20 + bit] = (bits >> bit) & 1;
     }
 
     private static IReadOnlyDictionary<string, int> TryLoadCanonicalBaseVocab()
@@ -1551,4 +2172,5 @@ internal sealed record EncodedObservation(
     byte[] ActionSrcTokens,
     byte[] ActionDstTokens,
     float[] ActionFeatures,
-    bool[] LegalActionMask);
+    bool[] LegalActionMask,
+    float[] OverrideDeckPosterior = null);

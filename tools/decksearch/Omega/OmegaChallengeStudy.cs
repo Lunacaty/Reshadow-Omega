@@ -85,19 +85,39 @@ internal static class OmegaChallengeStudy
         string root = Stage1SelfTest.FindGameRoot();
         var settings = OmegaTrainingPipeline.CreateStandardSubsetSettings(root);
         var encoder = new OmegaEncoder(pool);
-        var (_, holdout) = OmegaTrainingPipeline.BuildDisjointTrainAndHoldoutDecks(
+        var (trainDecks, holdout) = OmegaTrainingPipeline.BuildDisjointTrainAndHoldoutDecks(
             pool, pool.ToCardPoolView(), settings, encoder, OmegaTrainingPipeline.SelectHeldOutZeroShotCardIds(pool));
         var pools = new[] { pool }.Concat(Enumerable.Range(1, Math.Min(workers, Math.Max(1, blocks)) - 1)
             .Select(_ => settings.LoadPool(root))).ToArray();
-        using var modelA = new NativeSimdInferencer(armA.Weights);
-        using var modelB = new NativeSimdInferencer(armB.Weights);
+        string[] evidenceFiles = [armA.Weights, armB.Weights];
+        string backendSuffix = "";
+        ManagedCudaInferencer cuda = null;
+        if (config.TryGetProperty("cuda", out var cudaOptions))
+        {
+            if (armA.Pilot is not ("bare" or "sampled-bare") || armB.Pilot is not ("bare" or "sampled-bare"))
+                throw new ArgumentException("CUDA challenge evaluation supports bare and sampled-bare pilots.");
+            string ast = Path.GetFullPath(cudaOptions.GetProperty("astBank").GetString());
+            string checkpointA = Path.GetFullPath(cudaOptions.GetProperty("checkpointA").GetString());
+            string checkpointB = Path.GetFullPath(cudaOptions.GetProperty("checkpointB").GetString());
+            if (!File.Exists(checkpointB)) throw new FileNotFoundException("CUDA challenge arm B checkpoint is missing.", checkpointB);
+            int[] masked = cudaOptions.TryGetProperty("zeroShotIndices", out var indices)
+                ? indices.EnumerateArray().Select(index => index.GetInt32()).ToArray() : [];
+            evidenceFiles = [.. evidenceFiles, ast, checkpointA, checkpointB];
+            backendSuffix = $"/CUDA-FP32/{string.Join(',', masked)}";
+            cuda = ManagedCudaInferencer.CreateOnPolicy(root, ast, checkpointA, armA.Weights, masked, [checkpointB]);
+        }
+        using IOmegaInferencer modelA = (IOmegaInferencer)cuda ?? new NativeSimdInferencer(armA.Weights);
+        using IOmegaInferencer modelB = cuda?.UseOpponent(1, armB.Weights) ?? new NativeSimdInferencer(armB.Weights);
+        bool v4A = modelA is NativeSimdInferencer { IsOmegaV4: true };
+        bool v4B = modelB is NativeSimdInferencer { IsOmegaV4: true };
+        var roster = v4A || v4B ? new OpponentRosterBelief(trainDecks) : null;
         const bool wideActionCatalog = true;
         var duel = OmegaTrainingPipeline.EvaluatePairedDuel(
-            $"B/{armB.Pilot}/{armB.Simulations}", $"A/{armA.Pilot}/{armA.Simulations}",
+            $"B/{armB.EvidenceKey}{backendSuffix}", $"A/{armA.EvidenceKey}{backendSuffix}",
             pools, holdout, blocks, seed,
-            (rt, deck) => CreatePilot(armB, rt, encoder, modelB, deck.Deck),
-            (rt, deck) => CreatePilot(armA, rt, encoder, modelA, deck.Deck),
-            firstBlock, evidenceDirectory: Path.Combine(output, "paired"), evidenceFiles: [armA.Weights, armB.Weights],
+            (rt, deck) => CreatePilot(armB, rt, encoder, modelB, deck.Deck, v4B ? roster : null),
+            (rt, deck) => CreatePilot(armA, rt, encoder, modelA, deck.Deck, v4A ? roster : null),
+            firstBlock, evidenceDirectory: Path.Combine(output, "paired"), evidenceFiles: evidenceFiles,
             wideActionCatalog: wideActionCatalog);
 
         var ci = duel.Interval;
@@ -112,15 +132,17 @@ internal static class OmegaChallengeStudy
             ciLow95 = ci.Low95 - 0.5, ciHigh95 = ci.High95 - 0.5,
             practicalMargin = margin, status,
         };
+        int clans = holdout.Select(candidate => candidate.Deck.LeaderClan).Distinct(StringComparer.Ordinal).Count();
         string outputPath = Path.Combine(output, "analysis.json");
         OmegaResearchRun.WriteJson(outputPath, new
         {
             schema = "challenge-study-analysis-v2",
             protocol = OmegaEvaluationProtocol.Version,
             experiment,
-            armA = new { pilot = armA.Pilot, simulations = armA.Simulations, armA.Temperature, weightFingerprint = modelA.WeightFingerprint },
-            armB = new { pilot = armB.Pilot, simulations = armB.Simulations, armB.Temperature, weightFingerprint = modelB.WeightFingerprint },
+            armA = new { pilot = armA.Pilot, simulations = armA.Simulations, armA.Temperature, armA.HistoryDepth, weightFingerprint = modelA.WeightFingerprint, backend = modelA.BackendName },
+            armB = new { pilot = armB.Pilot, simulations = armB.Simulations, armB.Temperature, armB.HistoryDepth, weightFingerprint = modelB.WeightFingerprint, backend = modelB.BackendName },
             duel.InvalidGames,
+            expectedStrata = clans * (clans + 1) / 2,
             wideActionCatalog,
             blockDeltas = duel.Blocks.Where(b => b.Winners.All(OmegaEvaluationProtocol.IsValid))
                 .Select(b => b.Winners.Average(OmegaEvaluationProtocol.Score) - 0.5).ToArray(),
@@ -131,7 +153,11 @@ internal static class OmegaChallengeStudy
         return status == "passed" ? 0 : 2;
     }
 
-    private sealed record Arm(string Pilot, int Simulations, string Weights, float Temperature);
+    private sealed record Arm(string Pilot, int Simulations, string Weights, float Temperature, int? HistoryDepth, int HistoryTurns = 0)
+    {
+        public string EvidenceKey => FormattableString.Invariant(
+            $"{Pilot}/{Simulations}/T{Temperature:R}/depth{HistoryDepth}/turns{HistoryTurns}");
+    }
 
     private static int IntOption(JsonElement element, string key, int fallback) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(key, out var value) ? value.GetInt32() : fallback;
@@ -154,16 +180,27 @@ internal static class OmegaChallengeStudy
             ? tempValue.GetSingle() : 1f;
         if (!float.IsFinite(temperature) || temperature < 1e-3f)
             throw new ArgumentOutOfRangeException(nameof(temperature));
-        return new Arm(pilot, simulations, Path.GetFullPath(weights), temperature);
+        int? historyDepth = pilot == "history" ? IntOption(arm, "historyDepth", 3) : null;
+        if (historyDepth is < 1 or > 8 ||
+            (pilot != "history" && arm.ValueKind == JsonValueKind.Object && arm.TryGetProperty("historyDepth", out _)))
+            throw new ArgumentException("historyDepth must be in [1,8] on a history arm.");
+        int historyTurns = pilot == "history" ? IntOption(arm, "historyTurns", 0) : 0;
+        if (historyTurns is < 0 or > 4 ||
+            (pilot != "history" && arm.ValueKind == JsonValueKind.Object && arm.TryGetProperty("historyTurns", out _)))
+            throw new ArgumentException("historyTurns must be in [0,4] on a history arm.");
+        return new Arm(pilot, simulations, Path.GetFullPath(weights), temperature, historyDepth, historyTurns);
     }
 
     private static IAsyncTacticalAgent CreatePilot(Arm arm, CardPoolRuntime pool, OmegaEncoder encoder,
-        IOmegaInferencer model, ConstructedDeck deck) =>
+        IOmegaInferencer model, ConstructedDeck deck, OpponentRosterBelief roster) =>
         arm.Pilot == "gumbel"
             ? new GumbelSearchPilot(pool, encoder, model, deck, simulationBudget: arm.Simulations,
-                addGumbelNoise: false, enableExactLethalVerifier: false)
+                addGumbelNoise: false, enableExactLethalVerifier: false,
+                rosterBelief: roster, rosterParticles: roster != null)
             : new OmegaHistoryPilot(encoder, model, simulationBudget: arm.Simulations,
-                sampleFromVisitDistribution: arm.Pilot == "sampled-bare", temperature: arm.Temperature);
+                maxSearchDepth: arm.HistoryDepth ?? 3,
+                sampleFromVisitDistribution: arm.Pilot == "sampled-bare", temperature: arm.Temperature,
+                maxSearchTurns: arm.HistoryTurns, opponentRoster: roster);
 
     internal static ConstructedDeck[] BuildDefaultChallengeDecks(CardPoolRuntime pool)
     {

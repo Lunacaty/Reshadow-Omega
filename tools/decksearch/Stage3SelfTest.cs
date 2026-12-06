@@ -47,23 +47,14 @@ internal static class Stage3SelfTest
     {
         string gameRoot = Stage1SelfTest.FindGameRoot();
         string repoRoot = Directory.GetParent(gameRoot)!.FullName;
-        string workDir = Path.Combine(gameRoot, ".omega-work");
-        bool workDirExistedBefore = Directory.Exists(workDir);
-        Directory.CreateDirectory(workDir);
+        string workDir = Directory.CreateTempSubdirectory("omega-stage3-").FullName;
 
         string astBankPath = Path.Combine(workDir, "sv2_01_ast_bank.json");
         string initCkptPath = Path.Combine(workDir, "stage3_init.pt");
         string initRnetPath = Path.Combine(workDir, "stage3_init.rnet");
         try
         {
-            var settings = new SearchSettings
-            {
-                PoolFile = Path.Combine(gameRoot, "data", "pools", "official-standard.pool.json"),
-                PacksDirectory = Path.Combine(gameRoot, "data", "packs"),
-                EnabledPacks = ["sv2-basic", "sv2-01"],
-                Ais = new[] { "精灵", "皇家护卫", "巫师", "龙族", "梦魇", "主教", "超越者" }
-                    .Select(c => new AiSettings { Id = c, LeaderClan = c, IncludeNeutral = true }).ToArray(),
-            };
+            var settings = OmegaTrainingPipeline.CreateStandardSubsetSettings(gameRoot);
             var pool = settings.LoadPool(gameRoot);
             var view = pool.ToCardPoolView();
             var encoder = new OmegaEncoder(pool);
@@ -80,31 +71,38 @@ internal static class Stage3SelfTest
                 var nativePreds = samplePositions.Select(p => nativeSimd.Evaluate(p)).ToArray();
 
                 int port = Omega.ManagedCudaInferencer.PickFreePort();
-                using var daemonFp32 = StartDaemon(scriptPath, astBankPath, initCkptPath, port, fp16: false);
+                using var daemonFp32 = StartDaemon(scriptPath, astBankPath, initCkptPath, port, fp16: false,
+                    sharedDirectory: workDir, strictFp32: true);
                 try
                 {
                     OmegaPrediction[] cudaPreds;
-                    using (var cudaClient = new CudaTcpBatchClient("127.0.0.1", port, encoder.NumCards, maxBatch: 64))
+                    using (var cudaClient = new CudaTcpBatchClient("127.0.0.1", port, encoder.NumCards,
+                        maxBatch: 64, sharedDirectory: workDir))
                         cudaPreds = cudaClient.EvaluateBatch(samplePositions);
 
-                    float maxDiff = 0f;
+                    float maxWdl = 0f, maxPolicy = 0f, maxDeck = 0f, maxSlots = 0f;
                     for (int i = 0; i < samplePositions.Count; i++)
                     {
-                        maxDiff = Math.Max(maxDiff, Math.Abs(nativePreds[i].WinScore - cudaPreds[i].WinScore));
+                        maxWdl = Math.Max(maxWdl, Math.Abs(nativePreds[i].WinScore - cudaPreds[i].WinScore));
                         for (int a = 0; a < samplePositions[i].ActionCount; a++)
-                            maxDiff = Math.Max(maxDiff, Math.Abs(nativePreds[i].PolicyLogits[a] - cudaPreds[i].PolicyLogits[a]));
+                            maxPolicy = Math.Max(maxPolicy, Math.Abs(nativePreds[i].PolicyLogits[a] - cudaPreds[i].PolicyLogits[a]));
                         for (int c = 0; c < encoder.NumCards; c++)
-                            maxDiff = Math.Max(maxDiff, Math.Abs(nativePreds[i].OpponentDeckPosterior[c] - cudaPreds[i].OpponentDeckPosterior[c]));
+                            maxDeck = Math.Max(maxDeck, Math.Abs(nativePreds[i].OpponentDeckPosterior[c] - cudaPreds[i].OpponentDeckPosterior[c]));
                         for (int t = 0; t < OmegaEncoder.MaxEntityTokens; t++)
                         {
-                            maxDiff = Math.Max(maxDiff, Math.Abs(nativePreds[i].HiddenSlotTopCardScores[t] - cudaPreds[i].HiddenSlotTopCardScores[t]));
+                            maxSlots = Math.Max(maxSlots, Math.Abs(nativePreds[i].HiddenSlotTopCardScores[t] - cudaPreds[i].HiddenSlotTopCardScores[t]));
                             if (nativePreds[i].HiddenSlotTopCardScores[t] > 0.05f && nativePreds[i].HiddenSlotTopCardIdx[t] != cudaPreds[i].HiddenSlotTopCardIdx[t])
                                 throw new InvalidOperationException($"Stage 3 暗牌槽位 Top1 预测下标不一致：pos={i}, slot={t}, simd={nativePreds[i].HiddenSlotTopCardIdx[t]}, cuda={cudaPreds[i].HiddenSlotTopCardIdx[t]}");
                         }
                     }
 
+                    float maxDiff = Math.Max(Math.Max(maxWdl, maxPolicy), Math.Max(maxDeck, maxSlots));
+                    if (verbose)
+                        Console.WriteLine($"[Stage 3 FP32] WDL={maxWdl:E3} policy={maxPolicy:E3} deck={maxDeck:E3} slots={maxSlots:E3}.");
                     if (maxDiff > 1e-4f)
                         throw new InvalidOperationException($"Stage 3 PyTorch FP32 与 C# NativeSIMD 数值误差超标：maxDiff={maxDiff:E3} >= 1e-4");
+                    if (verbose)
+                        Console.WriteLine($"[Stage 3 FP32] Shared-memory CUDA and C# SIMD max deviation={maxDiff:E3}.");
                 }
                 finally
                 {
@@ -113,12 +111,14 @@ internal static class Stage3SelfTest
             }
 
             int portFp16 = Omega.ManagedCudaInferencer.PickFreePort();
-            using (var daemonFp16 = StartDaemon(scriptPath, astBankPath, initCkptPath, portFp16, fp16: true))
+            using (var daemonFp16 = StartDaemon(scriptPath, astBankPath, initCkptPath, portFp16, fp16: true,
+                sharedDirectory: workDir))
             {
                 try
                 {
                     var benchBatch = Enumerable.Range(0, 256).Select(k => samplePositions[k % samplePositions.Count]).ToArray();
-                    using var warmClient = new CudaTcpBatchClient("127.0.0.1", portFp16, encoder.NumCards, maxBatch: 256);
+                    using var warmClient = new CudaTcpBatchClient("127.0.0.1", portFp16, encoder.NumCards,
+                        maxBatch: 128, pipelines: 2, sharedDirectory: workDir);
                     for (int w = 0; w < 4; w++) _ = warmClient.EvaluateBatch(benchBatch);
 
                     const int totalBatches = 40;
@@ -149,8 +149,12 @@ internal static class Stage3SelfTest
         {
             foreach (var tmp in new[] { astBankPath, initCkptPath, initRnetPath })
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-            if (!workDirExistedBefore)
-                try { if (Directory.Exists(workDir) && !Directory.EnumerateFileSystemEntries(workDir).Any()) Directory.Delete(workDir); } catch { }
+            try
+            {
+                foreach (string path in Directory.EnumerateFiles(workDir, "*.ipc")) File.Delete(path);
+                if (!Directory.EnumerateFileSystemEntries(workDir).Any()) Directory.Delete(workDir);
+            }
+            catch (IOException) { }
         }
     }
 
@@ -285,7 +289,9 @@ internal static class Stage3SelfTest
         return list;
     }
 
-    internal static Process StartDaemon(string scriptPath, string astBankPath, string ckptPath, int port, bool fp16, Action<string> onStderrLine = null)
+    internal static Process StartDaemon(string scriptPath, string astBankPath, string ckptPath, int port, bool fp16,
+        Action<string> onStderrLine = null, IReadOnlyList<int> zeroShotIndices = null,
+        IReadOnlyList<string> opponentCheckpoints = null, string sharedDirectory = null, bool strictFp32 = false)
     {
         var psi = new ProcessStartInfo
         {
@@ -300,6 +306,7 @@ internal static class Stage3SelfTest
             // 孤儿 python.exe 就会长期占住显存（本机 8GB 卡上这是致命的）。
             RedirectStandardInput = true,
         };
+        if (strictFp32 && !fp16) psi.Environment["OMEGA_DAEMON_TF32"] = "0";
         psi.ArgumentList.Add(scriptPath);
         psi.ArgumentList.Add("--mode");
         psi.ArgumentList.Add("daemon");
@@ -313,6 +320,21 @@ internal static class Stage3SelfTest
         psi.ArgumentList.Add("--port");
         psi.ArgumentList.Add(port.ToString());
         if (fp16) psi.ArgumentList.Add("--fp16");
+        if (sharedDirectory != null)
+        {
+            psi.ArgumentList.Add("--shared-memory");
+            psi.ArgumentList.Add(sharedDirectory);
+        }
+        foreach (string checkpoint in opponentCheckpoints ?? [])
+        {
+            psi.ArgumentList.Add("--opponent-checkpoint");
+            psi.ArgumentList.Add(checkpoint);
+        }
+        if (zeroShotIndices is { Count: > 0 })
+        {
+            psi.ArgumentList.Add("--zero-shot-indices");
+            foreach (int index in zeroShotIndices) psi.ArgumentList.Add(index.ToString());
+        }
 
         var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 Python CUDA 守护进程。");
         // 异步排空两个管道，避免缓冲区写满把子进程阻塞在 write 上。
@@ -323,7 +345,8 @@ internal static class Stage3SelfTest
         var stdoutSeenReady = false;
         proc.OutputDataReceived += (_, e) =>
         {
-            if (e.Data != null && e.Data.StartsWith("READY", StringComparison.Ordinal)) stdoutSeenReady = true;
+            if (e.Data != null && e.Data.StartsWith("READY", StringComparison.Ordinal))
+                Volatile.Write(ref stdoutSeenReady, true);
         };
         proc.ErrorDataReceived += (_, e) =>
         {
@@ -346,11 +369,12 @@ internal static class Stage3SelfTest
         {
             if (proc.HasExited)
             {
+                proc.WaitForExit();
                 string detail;
                 lock (stderrBuf) detail = stderrBuf.ToString().Trim();
                 throw new InvalidOperationException($"CUDA 守护进程异常退出，exitCode={proc.ExitCode}。{(detail.Length > 0 ? "stderr: " + detail : "(无 stderr 输出)")}");
             }
-            if (stdoutSeenReady)
+            if (Volatile.Read(ref stdoutSeenReady))
             {
                 try
                 {

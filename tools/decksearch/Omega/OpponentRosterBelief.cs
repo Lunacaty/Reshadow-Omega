@@ -1,6 +1,7 @@
 using ShadowverseFan.KernelV3.Ast;
 using ShadowverseFan.KernelV3.Battle;
 using ShadowverseFan.KernelV3.Packs;
+using ShadowverseFan.KernelV3.Vm;
 using System.Text.Json;
 using System.Collections.Immutable;
 
@@ -11,15 +12,21 @@ namespace ShadowverseFan.DeckSearch.Omega;
 internal sealed class OpponentRosterBelief
 {
     private readonly (Candidate Candidate, double Weight)[] _rosters;
+    private readonly Dictionary<string, (Dictionary<int, int> Counts, int Total, int[] CardIds)> _deckCounts;
 
     internal OpponentRosterBelief(IEnumerable<Candidate> candidates)
         : this(candidates.Select(c => (c, 1.0))) { }
 
-    private OpponentRosterBelief(IEnumerable<(Candidate Candidate, double Weight)> candidates)
+    internal OpponentRosterBelief(IEnumerable<(Candidate Candidate, double Weight)> candidates)
     {
         _rosters = candidates.GroupBy(x => x.Candidate.Key, StringComparer.Ordinal)
             .Select(group => (group.First().Candidate, Weight: group.Sum(x => x.Weight)))
             .OrderBy(x => x.Candidate.Key, StringComparer.Ordinal).ToArray();
+        _deckCounts = _rosters.ToDictionary(x => x.Candidate.Key, x =>
+        {
+            var cards = x.Candidate.Deck.Cards.ToDictionary(card => card.cardId, card => card.count);
+            return (cards, cards.Values.Sum(), cards.Keys.Order().ToArray());
+        }, StringComparer.Ordinal);
         if (_rosters.Length == 0 || _rosters.Any(x => !double.IsFinite(x.Weight) || x.Weight <= 0))
             throw new InvalidDataException("The public roster requires finite positive prior weights.");
     }
@@ -87,22 +94,100 @@ internal sealed class OpponentRosterBelief
         foreach (var (candidate, weight) in _rosters)
         {
             if (!string.Equals(candidate.Deck.LeaderClan, clan, StringComparison.Ordinal)) continue;
-            var cards = candidate.Deck.Cards.ToDictionary(c => c.cardId, c => c.count);
-            int totalDeck = cards.Values.Sum();
+            var (cards, totalDeck, cardIds) = _deckCounts[candidate.Key];
             if (reveals.Any(r => cards.GetValueOrDefault(r.Key) < r.Value)) continue;
             // 无放回超几何对数似然：sum_i log C(n_i, k_i) - log C(N, K)
             double hyperLogLik = -LogBinom(totalDeck, totalRevealed);
             foreach (var (id, exposed) in reveals)
-            {
                 hyperLogLik += LogBinom(cards[id], exposed);
-                cards[id] -= exposed;
-            }
-            if (cards.Values.Sum() != remaining) continue;
-            hypotheses.Add(new(candidate.Key, cards.OrderBy(c => c.Key)
-                .SelectMany(c => Enumerable.Repeat(c.Key, c.Value)).ToArray(),
+            if (totalDeck - totalRevealed != remaining) continue;
+            hypotheses.Add(new(candidate.Key, cardIds
+                .SelectMany(id => Enumerable.Repeat(id, cards[id] - reveals.GetValueOrDefault(id))).ToArray(),
                 Math.Log(weight) + hyperLogLik + (actionEvidence?.GetValueOrDefault(candidate.Key) ?? 0)));
         }
         return hypotheses.ToArray();
+    }
+
+    /// <summary>
+    /// 基于当前环境花名册先验与对手已公开牌（严格遵守战争迷雾，绝不读取未公开暗手/牌库），
+    /// 用无放回超几何贝叶斯后验计算对手剩余牌库+暗手中每张卡的期望张数分布，供 0-搜索裸网或搜索先验直接使用。
+    /// 若对手已打出任何不在花名册支持域内的牌，返回 null 以无缝回退至神经网络静态信念头。
+    /// </summary>
+    internal float[] ComputeExpectedRemainingDeckPosterior(BattleState state, int viewer, OmegaEncoder encoder,
+        PublicHandTracker tracker = null)
+    {
+        var foe = state.Players[1 - viewer];
+        // 249.md 4.1 修复：牌库被替换后（如撒旦/启示）立即退出，不再沿用过期初始牌表后验
+        if (foe.ReplacedDeckEpoch > 0) return null;
+        string clan = foe.Leader?.Def?.Clan.Name;
+        if (string.IsNullOrEmpty(clan)) return null;
+
+        // 仅统计严格公开且源自初始构筑的敌方牌（Board / Cemetery / Banished / 已明牌 ExArea / 已明牌 Hand）
+        var reveals = new Dictionary<int, int>();
+        void AddReveal(RuntimeEntity e)
+        {
+            if (e?.Def == null || !e.IsOriginFromDeck) return;
+            int cid = (e.OriginalDef ?? e.Def).CardId;
+            reveals[cid] = reveals.GetValueOrDefault(cid) + 1;
+        }
+        foreach (var e in foe.Board) AddReveal(e);
+        foreach (var e in foe.Cemetery) AddReveal(e);
+        foreach (var e in foe.Banished) AddReveal(e);
+        // 261.md 1.1 修复：严禁读取 foe.FuseMaterial（BattleState.Clone.cs:187-200 明确规定融合素材始终为暗置手牌，读取属于战争迷雾泄露）
+        foreach (var e in foe.ExArea) if (e.IsRevealed) AddReveal(e);
+        var slots = tracker?.SnapshotHandViews(state);
+        for (int i = 0; i < foe.Hand.Count; i++)
+        {
+            var fh = foe.Hand[i];
+            if (fh.IsRevealed) AddReveal(fh);
+            // 249.md 4.1 修复：严禁读取未明牌对手手牌的 fh.IsOriginFromDeck，仅依赖公开追踪器槽位信息
+            else if (slots != null && i < slots.Length && slots[i].OriginalDeckCardId is { } knownCid)
+                reveals[knownCid] = reveals.GetValueOrDefault(knownCid) + 1;
+        }
+
+        int totalRevealed = reveals.Values.Sum();
+        var matched = new List<(Dictionary<int, int> Remaining, double LogWeight)>();
+        foreach (var (candidate, weight) in _rosters)
+        {
+            if (!string.Equals(candidate.Deck.LeaderClan, clan, StringComparison.Ordinal)) continue;
+            var (cards, totalDeck, _) = _deckCounts[candidate.Key];
+            if (totalRevealed > totalDeck) continue;
+            bool ok = true;
+            double hyperLogLik = -LogBinom(totalDeck, totalRevealed);
+            foreach (var (id, exposed) in reveals)
+            {
+                int copies = cards.GetValueOrDefault(id);
+                if (copies < exposed) { ok = false; break; }
+                hyperLogLik += LogBinom(copies, exposed);
+            }
+            if (!ok) continue;
+            matched.Add((cards, Math.Log(weight) + hyperLogLik));
+        }
+        if (matched.Count == 0) return null;
+
+        double maxLog = matched.Max(m => m.LogWeight);
+        double sumW = 0.0;
+        var probs = new double[matched.Count];
+        for (int i = 0; i < matched.Count; i++)
+        {
+            probs[i] = Math.Exp(matched[i].LogWeight - maxLog);
+            sumW += probs[i];
+        }
+        if (sumW <= 0.0 || !double.IsFinite(sumW)) return null;
+
+        var posterior = new float[encoder.NumCards];
+        for (int i = 0; i < matched.Count; i++)
+        {
+            float p = (float)(probs[i] / sumW);
+            if (p <= 1e-7f) continue;
+            foreach (var (cid, copies) in matched[i].Remaining)
+            {
+                int rem = copies - reveals.GetValueOrDefault(cid);
+                if (rem > 0 && encoder.CardIdToIndex.TryGetValue(cid, out int idx))
+                    posterior[idx] += p * rem;
+            }
+        }
+        return posterior;
     }
 
     internal sealed record Hypothesis(string RosterKey, int[] RemainingCards, double LogWeight);
@@ -110,10 +195,69 @@ internal sealed class OpponentRosterBelief
     internal sealed record ParticlePosterior(OmegaParticleFilter<OmegaRosterWorld> Filter, string FallbackReason,
         int Replays, string ObservationDigest);
 
+    internal sealed class IncrementalFilter(OpponentRosterBelief roster, IReadOnlyList<int> generatedDomain,
+        int count = 32, bool batchHistoricalPolicy = false)
+    {
+        private PublicHandTracker _tracker;
+        private string _digest;
+        private ParticlePosterior _posterior;
+
+        internal ParticlePosterior Update(BattleState state, int viewer, PublicHandTracker tracker)
+            => UpdateAsync(state, viewer, tracker).GetAwaiter().GetResult();
+
+        internal async Task<ParticlePosterior> UpdateAsync(BattleState state, int viewer, PublicHandTracker tracker)
+        {
+            tracker.Sync(state);
+            bool sameTracker = ReferenceEquals(_tracker, tracker);
+            var history = tracker.BeliefHistory;
+            if (sameTracker && _digest == history.Digest && _posterior != null) return _posterior;
+            _tracker = tracker;
+            _digest = history.Digest;
+            var foe = state.Players[1 - viewer];
+            if (foe.ExArea.Any(e => !e.IsRevealed) || history.LastSequence == 0)
+                return _posterior = new(null, "unsupported-extra-zone-or-missing-initialization", 0, _digest);
+
+            ParticlePosterior result = null;
+            if (sameTracker && _posterior?.Filter is { } existing && existing.LastSequence <= history.LastSequence)
+            {
+                bool supported = true;
+                foreach (var observation in history.Events.Skip((int)existing.LastSequence))
+                {
+                    if (observation.Kind == OmegaObservationKind.Action)
+                        await tracker.PrimeParticleActionLikelihoodAsync(existing.Worlds.Select(world => world.World).ToArray(),
+                            observation, batchHistoricalPolicy).ConfigureAwait(false);
+                    if (!existing.Observe(observation.Sequence,
+                        world => world.Transition(observation, generatedDomain, tracker.ParticleActionLikelihood)))
+                    {
+                        supported = false;
+                        break;
+                    }
+                }
+                if (supported) result = _posterior with { ObservationDigest = _digest, Replays = 0 };
+            }
+            int seed = Seeds.Combine(Seeds.Combine(9471, state.TurnNumber), unchecked((int)history.LastSequence));
+            result ??= await roster.ConditionParticlesAsync(foe.Leader?.Def?.Clan.Name, history, count, seed,
+                generatedDomain, tracker.ParticleActionLikelihood,
+                (worlds, observation) => tracker.PrimeParticleActionLikelihoodAsync(worlds, observation, batchHistoricalPolicy),
+                minAttempt: 0).ConfigureAwait(false);
+            var slots = tracker.SnapshotHandViews(state);
+            var keys = slots.Select(s => SlotKey(s.EntityId, s.EntrySerial)).ToHashSet(StringComparer.Ordinal);
+            if (result.Filter != null && result.Filter.Worlds.Any(w => w.World.DeckCount != foe.Deck.Count ||
+                !keys.SetEquals(w.World.Hand.Keys) || slots.Any(s => s.KnownCardId is { } known &&
+                    w.World.Hand[SlotKey(s.EntityId, s.EntrySerial)].Card != known)))
+                result = new(null, "public-zone-count-or-slot-mismatch", result.Replays, _digest);
+            return _posterior = result;
+        }
+    }
+
     internal ParticlePosterior ConditionParticles(string clan, OmegaPublicHistory history, int count, int seed,
         IReadOnlyList<int> generatedDomain,
-        Func<OmegaRosterWorld, OmegaPublicObservation, double> likelihood = null,
-        Action<IReadOnlyList<OmegaRosterWorld>, OmegaPublicObservation> primeLikelihood = null)
+        Func<OmegaRosterWorld, OmegaPublicObservation, double> likelihood = null)
+        => ConditionParticlesAsync(clan, history, count, seed, generatedDomain, likelihood, null).GetAwaiter().GetResult();
+
+    private async Task<ParticlePosterior> ConditionParticlesAsync(string clan, OmegaPublicHistory history, int count, int seed,
+        IReadOnlyList<int> generatedDomain, Func<OmegaRosterWorld, OmegaPublicObservation, double> likelihood,
+        Func<IReadOnlyList<OmegaRosterWorld>, OmegaPublicObservation, Task> primeLikelihood, int minAttempt = 0)
     {
         if (count is < 1 or > 4096) throw new ArgumentOutOfRangeException(nameof(count));
         var unsupported = history.Events.FirstOrDefault(observation => observation.Kind == OmegaObservationKind.Unsupported);
@@ -129,15 +273,15 @@ internal sealed class OpponentRosterBelief
         var revealedSlots = history.Events.Where(o => o.Slot != null && o.Card != null &&
             o.Kind is OmegaObservationKind.Reveal or OmegaObservationKind.LeaveHand)
             .GroupBy(o => o.Slot, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First().Card.Value, StringComparer.Ordinal);
-        for (int attempt = 0; attempt < 3; attempt++)
+        for (int attempt = minAttempt; attempt < 3; attempt++)
         {
             var filter = new OmegaParticleFilter<OmegaRosterWorld>(prior, world => world.Key,
                 Math.Min(16384, count * (1 << (attempt * 2))), Seeds.Combine(seed, 9411 + attempt));
             bool supported = true;
             foreach (var observation in history.Events)
             {
-                if (observation.Kind == OmegaObservationKind.Action)
-                    primeLikelihood?.Invoke(filter.Worlds.Select(world => world.World).ToArray(), observation);
+                if (observation.Kind == OmegaObservationKind.Action && primeLikelihood != null)
+                    await primeLikelihood(filter.Worlds.Select(world => world.World).ToArray(), observation).ConfigureAwait(false);
                 if (!filter.Observe(observation.Sequence,
                     world => world.Transition(observation, generatedDomain, likelihood,
                         observation.Kind == OmegaObservationKind.Draw && revealedSlots.TryGetValue(observation.Slot, out int card) ? card : null)))
@@ -154,13 +298,20 @@ internal sealed class OpponentRosterBelief
     }
 
     internal static OmegaHiddenWorld SampleParticles(ParticlePosterior posterior, int seed,
-        IReadOnlyList<PublicSlotView> slots, Func<int, CardDef> resolve, out OmegaRosterWorld selected)
+        IReadOnlyList<PublicSlotView> slots, Func<int, CardDef> resolve, out OmegaRosterWorld selected,
+        IReadOnlyList<double> reweighted = null)
     {
         var rng = new Random(Seeds.Combine(seed, 9497));
         var worlds = posterior.Filter.Worlds;
-        double point = rng.NextDouble();
+        double total = reweighted?.Sum() ?? 1.0;
         int index = 0;
-        while (index + 1 < worlds.Count && (point -= worlds[index].Weight) >= 0) index++;
+        if (total > 0 && double.IsFinite(total))
+        {
+            double point = rng.NextDouble() * total;
+            while (index + 1 < worlds.Count && (point -= reweighted?[index] ?? worlds[index].Weight) >= 0) index++;
+        }
+        else
+            index = rng.Next(worlds.Count);
         selected = worlds[index].World;
         var world = selected;
         var deck = world.Deck.ToArray();

@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using ShadowverseFan.KernelV3.Battle;
 using ShadowverseFan.KernelV3.Packs;
 
 namespace ShadowverseFan.DeckSearch.Omega;
@@ -42,11 +43,12 @@ internal sealed record OnPolicyStepRecord(
     byte[] SelectionOrder = null,
     short MinSelections = 0,
     short MaxSelections = 0,
-    short[] TrueHiddenSlotCards = null);
+    short[] TrueHiddenSlotCards = null,
+    float[] OldActionLogp = null);
 
 internal static class OnPolicyTrajectorySerializer
 {
-    public const string Magic = "OTRAJ007";
+    public const string Magic = "OTRAJ009";
 
     public static void WriteFile(
         string path,
@@ -56,12 +58,17 @@ internal static class OnPolicyTrajectorySerializer
         float samplingTemperature = 1.0f,
         long runId = 1)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-        using var fs = File.Create(path);
-        using var bw = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: false);
+        string fullPath = Path.GetFullPath(path);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        string tmpPath = fullPath + ".tmp";
+        using (var fs = File.Create(tmpPath))
+        using (var bs = new BufferedStream(fs, 1 << 20))
+        using (var bw = new BinaryWriter(bs, Encoding.UTF8, leaveOpen: false))
+        {
 
-        bool hasSlots = steps.Any(step => step.TrueHiddenSlotCards != null);
-        bw.Write(hasSlots ? "OTRAJ007"u8 : "OTRAJ006"u8);
+        bool hasActionLogp = steps.Any(step => step.OldActionLogp != null);
+        bool hasSlots = hasActionLogp || steps.Any(step => step.TrueHiddenSlotCards != null);
+        bw.Write(hasActionLogp ? "OTRAJ009"u8 : hasSlots ? "OTRAJ007"u8 : "OTRAJ006"u8);
         bw.Write(numCards);
         bw.Write(OmegaEncoder.EntityFeatureDim);
         bw.Write(OmegaEncoder.ActionFeatureDim);
@@ -137,7 +144,16 @@ internal static class OnPolicyTrajectorySerializer
                 else
                     for (int t = 0; t < maxTok; t++) bw.Write((short)-1);
             }
+            if (hasActionLogp)
+            {
+                if (s.OldActionLogp is { } logp && logp.Length == maxAct)
+                    bw.Write(MemoryMarshal.AsBytes(logp.AsSpan()));
+                else
+                    for (int a = 0; a < maxAct; a++) bw.Write(0f);
+            }
         }
+        }
+        File.Move(tmpPath, fullPath, overwrite: true);
     }
 
     internal static (ConstructedDeck[] Decks, HashSet<int> HeldOutCards) LoadTrainDecksFromRoster(
@@ -204,7 +220,96 @@ internal static class OnPolicyTrajectorySerializer
     ///   - 按真实对局生命变化与真实终局回合回填 4 维 KataGo 辅助标签及逐维 AuxValidMask。
     /// </summary>
     private sealed record MatchEvidence(long Episode, long Lineage, int OpponentSlot, int LearnerSeat,
-        int FirstSeat, string LearnerClan, string OpponentClan, string DeckPair, bool Resumed, int? Winner, bool Excluded = false);
+        int FirstSeat, string LearnerClan, string OpponentClan, string DeckPair, bool Resumed, int? Winner,
+        bool Excluded = false, int? ResumeSeed = null, int? CaptureSeed = null);
+
+    private static (int First, int Second)[] ScheduleMatchups(ConstructedDeck[] decks, int games, int seed, string path, int opponentCount, bool[] isSelfSlot = null)
+    {
+        using var weightsDoc = JsonDocument.Parse(File.ReadAllText(path));
+        var weights = new Dictionary<(string, string), double>();
+        var directed = new Dictionary<(int Slot, string Learner, string Opponent, bool First), double>();
+        foreach (var entry in weightsDoc.RootElement.EnumerateArray())
+        {
+            string a = entry.GetProperty("clanA").GetString();
+            string b = entry.GetProperty("clanB").GetString();
+            double weight = entry.GetProperty("weight").GetDouble();
+            if (!double.IsFinite(weight) || weight is < .1 or > 2)
+                throw new InvalidDataException("Matchup weights must be between 0.1 and 2.");
+            if (entry.TryGetProperty("opponentSlot", out var slot))
+                directed.Add((slot.GetInt32(), a, b, entry.GetProperty("first").GetBoolean()), weight);
+            else
+                weights.Add(string.CompareOrdinal(a, b) <= 0 ? (a, b) : (b, a), weight);
+        }
+        var clans = Enumerable.Range(0, decks.Length).GroupBy(i => decks[i].LeaderClan, StringComparer.Ordinal)
+            .OrderBy(group => group.Key, StringComparer.Ordinal)
+            .Select(group => (group.Key, Decks: group.ToArray())).ToArray();
+        var cells = (from a in Enumerable.Range(0, clans.Length)
+                     from b in Enumerable.Range(a, clans.Length - a)
+                     where a != b || clans[a].Decks.Length > 1
+                     select (A: clans[a].Decks, B: clans[b].Decks, Same: a == b,
+                         Weight: weights.GetValueOrDefault((clans[a].Key, clans[b].Key), 1.0))).ToArray();
+        var rng = new Random(Seeds.Combine(seed, 449));
+        rng.Shuffle(cells.AsSpan());
+        double weightSum = cells.Sum(cell => cell.Weight);
+        var result = new (int First, int Second)[games];
+        for (int i = 0; i < (games + 3) / 4; i++)
+        {
+            var selected = cells[(i / 2) % cells.Length];
+            if (i % 2 != 0)
+            {
+                double draw = rng.NextDouble() * weightSum;
+                foreach (var cell in cells)
+                {
+                    selected = cell;
+                    draw -= cell.Weight;
+                    if (draw < 0) break;
+                }
+            }
+            int first = rng.Next(selected.A.Length);
+            int second = selected.Same
+                ? (first + 1 + rng.Next(selected.B.Length - 1)) % selected.B.Length
+                : rng.Next(selected.B.Length);
+            int slot = i % opponentCount;
+            bool useDirected = directed.Count > 0 && !(isSelfSlot != null ? isSelfSlot[slot] : slot == 0) && (i / opponentCount) % 2 != 0;
+            (int Own, int Foe) dirFirst = default, dirSecond = default;
+            if (useDirected)
+            {
+                (int, int) PickDirected(bool learnerFirst)
+                {
+                    var directedCells = from own in clans
+                                        from foe in clans
+                                        where own.Key != foe.Key || own.Decks.Length > 1
+                                        select (Own: own, Foe: foe, Weight: directed.GetValueOrDefault(
+                                            (slot, own.Key, foe.Key, learnerFirst), 1.0));
+                    var options = directedCells.ToArray();
+                    double point = rng.NextDouble() * options.Sum(cell => cell.Weight);
+                    var picked = options[^1];
+                    foreach (var cell in options)
+                        if ((point -= cell.Weight) < 0) { picked = cell; break; }
+                    int learner = rng.Next(picked.Own.Decks.Length);
+                    int opponent = picked.Own.Key == picked.Foe.Key
+                        ? (learner + 1 + rng.Next(picked.Foe.Decks.Length - 1)) % picked.Foe.Decks.Length
+                        : rng.Next(picked.Foe.Decks.Length);
+                    return (picked.Own.Decks[learner], picked.Foe.Decks[opponent]);
+                }
+                dirFirst = PickDirected(true);
+                dirSecond = PickDirected(false);
+            }
+            for (int g = i * 4; g < Math.Min(i * 4 + 4, games); g++)
+            {
+                if (!useDirected)
+                {
+                    result[g] = (selected.A[first], selected.B[second]);
+                    continue;
+                }
+                int seat = g % 2;
+                bool learnerFirst = seat == (g / 2) % 2;
+                var (ownDeck, foeDeck) = learnerFirst ? dirFirst : dirSecond;
+                result[g] = seat == 0 ? (ownDeck, foeDeck) : (foeDeck, ownDeck);
+            }
+        }
+        return result;
+    }
 
     public static int CollectRealSelfPlay(
         CardPoolRuntime pool,
@@ -217,7 +322,11 @@ internal static class OnPolicyTrajectorySerializer
         int workers = 0,
         string opponentRnetPath = null,
         float closeStateFraction = 0.35f,
-        string rostersPath = null)
+        string rostersPath = null,
+        string cudaAstBank = null,
+        string cudaCheckpoint = null,
+        string matchupPath = null,
+        string closePoolPath = null)
     {
         if (!File.Exists(rnetPath))
             throw new FileNotFoundException($"Model weights not found: {rnetPath}");
@@ -229,7 +338,9 @@ internal static class OnPolicyTrajectorySerializer
             throw new ArgumentException("Collection requires a positive game count and a close-state fraction in [0,1].");
         temperature = Math.Max(1e-3f, temperature);
 
-        int parWorkers = workers > 0 ? Math.Clamp(workers, 1, 32) : Math.Clamp(Environment.ProcessorCount / 2, 4, 16);
+        bool useCuda = cudaAstBank != null || cudaCheckpoint != null;
+        int parWorkers = workers > 0 ? Math.Clamp(workers, 1, useCuda ? 128 : 32)
+            : useCuda ? 64 : Math.Clamp(Environment.ProcessorCount / 2, 4, 16);
         var encoder = new OmegaEncoder(pool);
 
         ConstructedDeck[] decks;
@@ -253,19 +364,41 @@ internal static class OnPolicyTrajectorySerializer
         }
         if (decks.Length < 2) throw new InvalidDataException("Self-play requires at least two training decks.");
 
-        // 与 Python zero_shot_mask 共享完全一致的留出候选屏蔽集合，避免留出卡经暗手信念反传梯度
-        using var mainInf = new NativeSimdInferencer(rnetPath, heldOutIndices.Count > 0 ? heldOutIndices : null);
-        // 支持逗号分隔的 PFSP 多对手路径列表（每局轮换混排 latest / ema / historical，防止单轮过拟合单一历史对手）
-        var ownedOppInfs = new List<NativeSimdInferencer>();
-        var oppPool = new List<NativeSimdInferencer>();
         string mainFull = Path.GetFullPath(rnetPath);
-        if (!string.IsNullOrWhiteSpace(opponentRnetPath) && !string.Equals(opponentRnetPath, "none", StringComparison.OrdinalIgnoreCase))
+        var opponentSpecs = string.IsNullOrWhiteSpace(opponentRnetPath) || string.Equals(opponentRnetPath, "none", StringComparison.OrdinalIgnoreCase)
+            ? [] : opponentRnetPath.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var cudaOpponents = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        var opponentCheckpoints = new List<string>();
+        foreach (string spec in opponentSpecs.Where(spec => !string.Equals(spec, "self", StringComparison.OrdinalIgnoreCase)))
         {
-            var pathCache = new Dictionary<string, NativeSimdInferencer>(StringComparer.OrdinalIgnoreCase)
+            string full = Path.GetFullPath(spec);
+            if (!File.Exists(full)) throw new FileNotFoundException("PFSP opponent snapshot not found.", full);
+            if (!useCuda || string.Equals(full, mainFull, StringComparison.OrdinalIgnoreCase) || cudaOpponents.ContainsKey(full))
+                continue;
+            string checkpoint = Path.ChangeExtension(full, ".pt");
+            if (File.Exists(checkpoint) && opponentCheckpoints.Count < 7)
+            {
+                opponentCheckpoints.Add(checkpoint);
+                cudaOpponents.Add(full, (byte)opponentCheckpoints.Count);
+            }
+        }
+
+        // 与 Python zero_shot_mask 共享完全一致的留出候选屏蔽集合，避免留出卡经暗手信念反传梯度
+        using IOmegaInferencer mainInf = useCuda
+            ? ManagedCudaInferencer.CreateOnPolicy(Stage1SelfTest.FindGameRoot(), cudaAstBank, cudaCheckpoint, rnetPath,
+                heldOutIndices, opponentCheckpoints)
+            : new NativeSimdInferencer(rnetPath, heldOutIndices.Count > 0 ? heldOutIndices : null);
+        string behaviorFingerprint = OmegaResearchRun.HashFile(rnetPath);
+        // 支持逗号分隔的 PFSP 多对手路径列表（每局轮换混排 latest / ema / historical，防止单轮过拟合单一历史对手）
+        var ownedOppInfs = new List<IOmegaInferencer>();
+        var oppPool = new List<IOmegaInferencer>();
+        if (opponentSpecs.Length > 0)
+        {
+            var pathCache = new Dictionary<string, IOmegaInferencer>(StringComparer.OrdinalIgnoreCase)
             {
                 [mainFull] = mainInf,
             };
-            foreach (string rawPart in opponentRnetPath.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            foreach (string rawPart in opponentSpecs)
             {
                 if (string.Equals(rawPart, "self", StringComparison.OrdinalIgnoreCase))
                 {
@@ -276,7 +409,16 @@ internal static class OnPolicyTrajectorySerializer
                 string full = Path.GetFullPath(rawPart);
                 if (!pathCache.TryGetValue(full, out var inf))
                 {
-                    inf = new NativeSimdInferencer(full, heldOutIndices.Count > 0 ? heldOutIndices : null);
+                    if (cudaOpponents.TryGetValue(full, out byte model))
+                    {
+                        inf = ((ManagedCudaInferencer)mainInf).UseOpponent(model, full);
+                    }
+                    else
+                    {
+                        if (useCuda)
+                            Console.Error.WriteLine($"[Omega] WARNING: PFSP opponent {Path.GetFileName(full)} fell back to CPU SIMD (missing .pt or >7 CUDA opponents).");
+                        inf = new NativeSimdInferencer(full, heldOutIndices.Count > 0 ? heldOutIndices : null);
+                    }
                     pathCache[full] = inf;
                     ownedOppInfs.Add(inf);
                 }
@@ -290,9 +432,74 @@ internal static class OnPolicyTrajectorySerializer
         {
 
         var vw = pool.ToCardPoolView();
-        var closePool = new OmegaCloseStatePool(capacity: 512, minTurn: 5, maxTurn: 9, minWinScore: 0.20f, maxWinScore: 0.80f);
+        var closePool = new OmegaCloseStatePool(capacity: closePoolPath == null ? 512 : OmegaClosePrefixes.Capacity,
+            minTurn: 5, maxTurn: 9, minWinScore: 0.20f, maxWinScore: 0.80f, reservoirSeed: seed);
         var perGameSteps = new List<OnPolicyStepRecord>[games];
         var deckKeys = decks.Select(OmegaEvidence.DeckKey).ToArray();
+        string engineHash = OmegaResearchRun.HashFile(typeof(OnPolicyTrajectorySerializer).Assembly.Location);
+        string rosterHash = OmegaEvidence.Fingerprint(deckKeys);
+        string closePoolInput = closeStateFraction > 0f && closePoolPath != null && File.Exists(closePoolPath)
+            ? OmegaResearchRun.HashFile(closePoolPath) : null;
+        bool[] isSelfSlot = oppPool.Select(inf => ReferenceEquals(inf, mainInf)).ToArray();
+        var matchups = matchupPath == null ? null : ScheduleMatchups(decks, games, seed, matchupPath, oppPool.Count, isSelfSlot);
+        var carriedPrefixes = new List<ClosePrefix>();
+        var failedPrefixSeeds = new System.Collections.Concurrent.ConcurrentDictionary<int, byte>();
+        var resolvedDecks = decks.Select(d => DeckRuleResolver.ResolveAndValidate(d, vw)).ToArray();
+        // 249.md 6.2 修复：统一使用同一个 poolLock 保护新开局与残局懒重放的 pool.CreateBattleState
+        object poolLock = new();
+        if (closePoolInput != null)
+        {
+            ClosePrefix[] loadedPrefixes;
+            try
+            {
+                loadedPrefixes = OmegaClosePrefixes.Load(closePoolPath, engineHash, rosterHash);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or JsonException)
+            {
+                Console.Error.WriteLine($"Skipping incompatible close-state pool: {ex.Message}");
+                loadedPrefixes = [];
+            }
+            // Cap carried prefixes to 40% of pool capacity (most recent) and restore lazily on demand
+            // to eliminate startup replay stall and prevent stale generations from crowding out fresh captures.
+            int maxCarry = Math.Max(64, closePool.Capacity * 2 / 5);
+            int startIdx = Math.Max(0, loadedPrefixes.Length - maxCarry);
+            var carriedLazies = new List<Lazy<OmegaCloseStatePool.CloseStateSnapshot>>(loadedPrefixes.Length - startIdx);
+            for (int i = startIdx; i < loadedPrefixes.Length; i++)
+            {
+                var prefix = loadedPrefixes[i];
+                var lazyRestore = new Lazy<OmegaCloseStatePool.CloseStateSnapshot>(() =>
+                {
+                    try
+                    {
+                        var (runner, trackers) = OmegaClosePrefixes.Restore(pool, vw, decks, prefix, poolLock, resolvedDecks);
+                        return closePool.CreateSnapshot(runner, prefix.Viewer, prefix.WinScore, prefix.CaptureSeed,
+                            trackers[0], trackers[1], prefix.DeckPair, prefix.Lineage);
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        failedPrefixSeeds[prefix.CaptureSeed] = 1;
+                        Console.Error.WriteLine($"Skipping close-state prefix {prefix.CaptureSeed}: {ex.Message}");
+                        return null;
+                    }
+                });
+                carriedPrefixes.Add(prefix);
+                carriedLazies.Add(lazyRestore);
+            }
+            // 264.md §3.1.5 & 266.md P1-4：先限并发预热还原，仅将有效快照写入 closePool，避免失败死槽位污染采样权重
+            if (carriedLazies.Count > 0)
+            {
+                var warmed = new OmegaCloseStatePool.CloseStateSnapshot[carriedLazies.Count];
+                Parallel.For(0, carriedLazies.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 16) },
+                    idx => { warmed[idx] = carriedLazies[idx].Value; });
+                for (int idx = 0; idx < warmed.Length; idx++)
+                {
+                    if (warmed[idx] != null)
+                        closePool.Store(warmed[idx]);
+                }
+            }
+        }
+        int restoredPrefixes = carriedPrefixes.Count;
+        var newPrefixes = new List<ClosePrefix>[games];
         int validGames = 0;
         int mainWins = 0, mainDraws = 0, resumedFromClose = 0, resumedValidGames = 0;
         int freshGames = 0, freshFirstGames = 0, freshSecondGames = 0, freshWins = 0, freshDraws = 0;
@@ -304,39 +511,89 @@ internal static class OnPolicyTrajectorySerializer
         var perOppFreshGames = new int[oppPool.Count];
         var perOppFreshWins = new int[oppPool.Count];
         var perOppFreshDraws = new int[oppPool.Count];
-        object poolLock = new();
         var identity = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            format = Magic, seed, games, temperature, closeStateFraction, deckKeys, heldOutIndices,
+            format = Magic, seed, games, temperature, closeStateFraction, deckKeys, heldOutIndices, matchups,
             weights = mainInf.WeightFingerprint,
             opponents = oppPool.Select(inf => inf.WeightFingerprint).ToArray(),
-            engine = OmegaResearchRun.HashFile(typeof(OnPolicyTrajectorySerializer).Assembly.Location),
+            engine = engineHash, closePoolInput,
         });
         long runId = BinaryPrimitives.ReadInt64LittleEndian(SHA256.HashData(identity));
 
-        const int captureBlockSize = 16;
-        var parallel = new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = parWorkers };
-        for (int start = 0; start < games; start += captureBlockSize)
+        const int fullResumeCapacity = 64;
+        var parallel = new ParallelOptions { MaxDegreeOfParallelism = parWorkers };
+
+        OmegaCloseStatePool.CloseStateSnapshot ChooseResume(int g, bool mirror)
         {
-            int end = Math.Min(start + captureBlockSize, games);
-            var captures = new List<OmegaCloseStatePool.CloseStateSnapshot>[end - start];
-            System.Threading.Tasks.Parallel.For(start, end, parallel, g => Play(g, captures[g - start] = []));
-            foreach (var gameCaptures in captures)
-                foreach (var snapshot in gameCaptures) closePool.Store(snapshot);
+            if (closeStateFraction == 0f) return null;
+            double chance = closeStateFraction * Math.Clamp((closePool.Count - 8d) / (fullResumeCapacity - 8), 0d, 1d);
+            var rng = new Random(Seeds.Combine(seed, g / 4 * 991 + 83));
+            int resumeSeed = Seeds.Combine(seed, (mirror ? g : g / 2) * 31 + 773);
+            return chance > 0d && rng.NextDouble() < chance && closePool.TrySampleSnapshot(resumeSeed, out var snapshot)
+                ? snapshot : null;
         }
 
-        void Play(int g, List<OmegaCloseStatePool.CloseStateSnapshot> captures)
+        IOmegaInferencer Opponent(int g) => oppPool[(g / 4) % oppPool.Count];
+
+        async Task RunGame(int g, OmegaCloseStatePool.CloseStateSnapshot snapshot)
+        {
+            var captures = new List<OmegaCloseStatePool.CloseStateSnapshot>();
+            await PlayAsync(g, captures, snapshot).ConfigureAwait(false);
+            foreach (var capture in captures)
+                closePool.Store(capture);
+        }
+
+        if (closeStateFraction > 0f && oppPool.Any(opp => !ReferenceEquals(opp, mainInf)))
+        {
+            // 261.md 5.2 + 262.md P2-4：打平配对对局进单一并发队列，配对 (2k, 2k+1) 均消费后立刻 TryRemove 释放快照内存
+            var pairSnapshots = new System.Collections.Concurrent.ConcurrentDictionary<int, Lazy<OmegaCloseStatePool.CloseStateSnapshot>>();
+            var pairRemaining = new System.Collections.Concurrent.ConcurrentDictionary<int, int>();
+            Parallel.ForEachAsync(Enumerable.Range(0, games), parallel, async (g, ct) =>
+            {
+                bool mirror = ReferenceEquals(Opponent(g), mainInf);
+                int pairKey = g / 2;
+                var snapshot = mirror
+                    ? ChooseResume(g, true)
+                    : pairSnapshots.GetOrAdd(pairKey, pair => new Lazy<OmegaCloseStatePool.CloseStateSnapshot>(() => ChooseResume(pair * 2, false))).Value;
+                try
+                {
+                    await RunGame(g, snapshot).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (!mirror)
+                    {
+                        int pairSize = (pairKey * 2 + 1 < games && !ReferenceEquals(Opponent(pairKey * 2 + 1), mainInf)) ? 2 : 1;
+                        if (pairRemaining.AddOrUpdate(pairKey, 1, (_, c) => c + 1) >= pairSize)
+                        {
+                            pairSnapshots.TryRemove(pairKey, out _);
+                            pairRemaining.TryRemove(pairKey, out _);
+                        }
+                    }
+                }
+            }).GetAwaiter().GetResult();
+        }
+        else
+        {
+            Parallel.ForEachAsync(Enumerable.Range(0, games), parallel, (g, _) =>
+                new ValueTask(RunGame(g, ChooseResume(g, ReferenceEquals(Opponent(g), mainInf))))).GetAwaiter().GetResult();
+        }
+
+        async Task PlayAsync(int g, List<OmegaCloseStatePool.CloseStateSnapshot> captures,
+            OmegaCloseStatePool.CloseStateSnapshot resSnap)
         {
             // 236.md 5.2a 修复：与四局块 g / 4 对齐，确保同一四局块内 4 局 (席位0/1 × 先/后手) 使用同一副牌表对
             int pairIdx = g / 4;
             int deckRng = Seeds.Combine(seed, pairIdx * 7919 + 101);
-            int idxA = (int)((uint)deckRng % (uint)decks.Length);
-            int idxB = (idxA + 1 + (int)((uint)Seeds.Combine(deckRng, 37) % (uint)(decks.Length - 1))) % decks.Length;
+            int idxA = matchups?[g].First ?? (int)((uint)deckRng % (uint)decks.Length);
+            int idxB = matchups?[g].Second
+                ?? (idxA + 1 + (int)((uint)Seeds.Combine(deckRng, 37) % (uint)(decks.Length - 1))) % decks.Length;
             var d0 = decks[idxA];
             var d1 = decks[idxB];
             string deckPair = string.CompareOrdinal(deckKeys[idxA], deckKeys[idxB]) <= 0
                 ? $"{deckKeys[idxA]}|{deckKeys[idxB]}" : $"{deckKeys[idxB]}|{deckKeys[idxA]}";
             int matchSeed = Seeds.Combine(seed, g * 31 + 17);
+            int resumeSeed = Seeds.Combine(seed, (g / 2) * 31 + 773);
             long epId = ((long)seed << 32) | (uint)g;
             var epLog = new List<OnPolicyStepRecord>(64);
             // 229.md P1-5：独立解耦 mainSeat 与 firstPlayer，保证每 4 局严格 (先手/后手 × 席位0/1) 精确平衡
@@ -345,7 +602,7 @@ internal static class OnPolicyTrajectorySerializer
             int firstPlayer = (g / 2) % 2;
 
             int oppSlot = (g / 4) % oppPool.Count;
-            var gameOppInf = oppPool[oppSlot];
+            var gameOppInf = Opponent(g);
             bool mirrorSelfPlay = ReferenceEquals(gameOppInf, mainInf);
 
             var p0 = new OmegaHistoryPilot(
@@ -360,17 +617,20 @@ internal static class OnPolicyTrajectorySerializer
             ShadowverseFan.KernelV3.Battle.MatchRunner runner = null;
             ShadowverseFan.KernelV3.Battle.BattleState state = null;
             PublicHandTracker[] trackers = null;
-            // Keep the four seat/initiative strata together when choosing a start distribution.
-            var rng = new Random(Seeds.Combine(seed, g / 4 * 991 + 83));
+            if (mirrorSelfPlay)
+                resumeSeed = Seeds.Combine(seed, g * 31 + 773);
             bool isResumed = false;
+            int? captureSeed = null;
+            OmegaReplayTrace prefixTrace = null;
 
-            // 35% 概率从 T5~T9 焦灼中盘断点重开（并完整恢复双方公开手牌追踪器历史）
-            if (closeStateFraction > 0f && closePool.Count >= 8 && rng.NextDouble() < closeStateFraction &&
-                closePool.TrySampleResumedRunner(Seeds.Combine(matchSeed, 773), out var resRunner, out var resSnap))
+            if (resSnap != null)
             {
-                runner = resRunner;
+                // Seat-swapped non-mirror continuations share CRN; mirror self-play uses distinct rollout seeds to avoid 2x duplicate trajectories.
+                matchSeed = resumeSeed;
+                runner = OmegaCloseStatePool.ResumeSnapshot(resSnap, resumeSeed);
                 state = runner.State;
                 isResumed = true;
+                captureSeed = resSnap.CaptureSeed;
                 deckPair = resSnap.DeckSignature;
                 lineage = resSnap.TrainingLineage;
                 if (resSnap.Tracker0 != null && resSnap.Tracker1 != null)
@@ -387,30 +647,42 @@ internal static class OnPolicyTrajectorySerializer
             }
             else
             {
+                if (closePoolPath != null && closeStateFraction > 0f)
+                    prefixTrace = new OmegaReplayTrace();
                 lock (poolLock)
                 {
                     state = pool.CreateBattleState(matchSeed, vw, loadInstalledContent: false, captureBattleLogs: false);
                 }
                 runner = new ShadowverseFan.KernelV3.Battle.MatchRunner(state);
-                var prof0 = DeckRuleResolver.ResolveAndValidate(d0, vw);
-                var prof1 = DeckRuleResolver.ResolveAndValidate(d1, vw);
-                runner.StartWithProfiles(firstPlayer, d0, prof0, d1, prof1);
+                runner.StartWithProfiles(firstPlayer, d0, resolvedDecks[idxA], d1, resolvedDecks[idxB]);
 
                 int openGuard = 0;
                 while (runner.PendingChoice is { } openP && openGuard++ < 32)
                 {
                     var agent = openP.PlayerId == 0 ? p0 : p1;
-                    if (!runner.SubmitChoice(openP.ChoiceId,
-                        agent.ChoosePending(runner, openP, null, Seeds.Combine(matchSeed, 8800 + openGuard)))) break;
+                    var answer = await agent.ChoosePendingAsync(runner, openP, null,
+                        Seeds.Combine(matchSeed, 8800 + openGuard)).ConfigureAwait(false);
+                    prefixTrace?.Choice(openP, answer, opening: true);
+                    if (!runner.SubmitChoice(openP.ChoiceId, answer)) break;
                 }
                 // 换牌前先创建并记录初始手牌槽位，确保 ConfirmMulligan 后 KeptInMulligan 特征严格真实
                 trackers = new[] { new PublicHandTracker(0), new PublicHandTracker(1) };
                 trackers[0].RecordPreMulliganHand(state);
                 trackers[1].RecordPreMulliganHand(state);
 
-                var m0 = p0.SampleMulligan(state, 0, Seeds.Combine(matchSeed, 501), trackers[0]).ToHashSet();
+                List<OnPolicyStepRecord> mulligan0 = mainSeat == 0 || mirrorSelfPlay ? new(1) : null;
+                List<OnPolicyStepRecord> mulligan1 = mainSeat == 1 || mirrorSelfPlay ? new(1) : null;
+                var picks = await Task.WhenAll(
+                    p0.SampleMulliganAsync(state, 0, Seeds.Combine(matchSeed, 501), trackers[0], mulligan0),
+                    p1.SampleMulliganAsync(state, 1, Seeds.Combine(matchSeed, 503), trackers[1], mulligan1))
+                    .ConfigureAwait(false);
+                if (mulligan0 != null) epLog.AddRange(mulligan0);
+                if (mulligan1 != null) epLog.AddRange(mulligan1);
+                var m0 = picks[0].ToHashSet();
+                var m1 = picks[1].ToHashSet();
+                prefixTrace?.Mulligan(state, 0, m0.Order().ToArray());
                 runner.Mulligan(0, state.Players[0].Hand.Where(e => m0.Contains(e.EntityId)).ToArray());
-                var m1 = p1.SampleMulligan(state, 1, Seeds.Combine(matchSeed, 503), trackers[1]).ToHashSet();
+                prefixTrace?.Mulligan(state, 1, m1.Order().ToArray());
                 runner.Mulligan(1, state.Players[1].Hand.Where(e => m1.Contains(e.EntityId)).ToArray());
                 runner.ConfirmMulligan();
                 trackers[0].RecordPostMulliganHand(state);
@@ -418,21 +690,35 @@ internal static class OnPolicyTrajectorySerializer
             }
 
             int guard = 0;
-            var turnBoundaries = new List<(int Turn, int Active, float Life0, float Life1)>();
+            // 262.md P0-7：用单调递增的 turnSegmentId 区分额外回合与双方回合边界，修复 wonThisTurn 与敌方回合抉择偏移
+            var turnBoundaries = new List<(int SegmentId, int PlayerTurn, int Active, float Life0, float Life1)>();
+            var stepSegments = new List<int>(64);
+            for (int mi = 0; mi < epLog.Count; mi++) stepSegments.Add(0);
+            int curSegmentId = 0;
             var lastCapturedTurn = new[] { -1, -1 };
             while (runner.Phase != ShadowverseFan.KernelV3.Battle.MatchPhase.Finished && guard++ < 600)
             {
-                if (turnBoundaries.Count == 0 || turnBoundaries[^1].Turn != state.TurnNumber)
-                    turnBoundaries.Add((state.TurnNumber, runner.ActivePlayer,
+                int activePlayerTurn = state.PlayerTurnNumber(runner.ActivePlayer);
+                if (turnBoundaries.Count == 0
+                    || turnBoundaries[^1].PlayerTurn != activePlayerTurn
+                    || turnBoundaries[^1].Active != runner.ActivePlayer)
+                {
+                    curSegmentId++;
+                    turnBoundaries.Add((curSegmentId, activePlayerTurn, runner.ActivePlayer,
                         state.Players[0].Leader.Life / 20f, state.Players[1].Leader.Life / 20f));
+                }
                 if (runner.IsWaitingForInput && runner.PendingChoice != null)
                 {
                     var pr = runner.PendingChoice;
                     var ag = pr.PlayerId == 0 ? p0 : p1;
                     PublicHandTracker.SyncAndTrimEventLog(state, trackers[0], trackers[1], 64,
                         midAbilityPending: runner.PreAction == null);
-                    if (!runner.SubmitChoice(pr.ChoiceId,
-                        ag.ChoosePending(runner, pr, trackers[pr.PlayerId], Seeds.Combine(matchSeed, guard * 19)))) break;
+                    int beforeChoiceLog = epLog.Count;
+                    var answer = await ag.ChoosePendingAsync(runner, pr, trackers[pr.PlayerId], Seeds.Combine(matchSeed, guard * 19))
+                        .ConfigureAwait(false);
+                    for (int li = beforeChoiceLog; li < epLog.Count; li++) stepSegments.Add(curSegmentId);
+                    prefixTrace?.Choice(pr, answer);
+                    if (!runner.SubmitChoice(pr.ChoiceId, answer)) break;
                     continue;
                 }
                 int active = runner.ActivePlayer;
@@ -441,9 +727,12 @@ internal static class OnPolicyTrajectorySerializer
                 PublicHandTracker.SyncAndTrimEventLog(state, trackers[0], trackers[1], 64);
                 var ag2 = active == 0 ? p0 : p1;
                 int beforeLog = epLog.Count;
-                int idx = ag2.ChooseActionIndex(runner, acts, Seeds.Combine(matchSeed, guard * 19), trackers[active]);
-                // 231.md 维度4 修复：每回合每玩家至多抓拍 1 次，消除高 APM 回合 8x 过采样
-                if (closeStateFraction > 0f && epLog.Count > beforeLog && state.TurnNumber is >= 5 and <= 9 && lastCapturedTurn[active] != state.TurnNumber)
+                int idx = await ag2.ChooseActionIndexAsync(runner, acts, Seeds.Combine(matchSeed, guard * 19), trackers[active])
+                    .ConfigureAwait(false);
+                for (int li = beforeLog; li < epLog.Count; li++) stepSegments.Add(curSegmentId);
+                // 231.md 维度4 + 242.md 维度4 修复：严禁续局游戏二次抓拍入残局池（消除残局套残局漂移），每回合每玩家至多抓拍 1 次
+                int activeOwnTurn = state.Players[active].OwnTurnsStarted;
+                if (!isResumed && closeStateFraction > 0f && epLog.Count > beforeLog && state.TurnNumber is >= 5 and <= 9 && lastCapturedTurn[active] != activeOwnTurn)
                 {
                     for (int li = epLog.Count - 1; li >= beforeLog; li--)
                     {
@@ -453,14 +742,27 @@ internal static class OnPolicyTrajectorySerializer
                                 Seeds.Combine(matchSeed, guard * 29), trackers[0], trackers[1], deckPair, lineage);
                             if (snapshot != null)
                             {
-                                captures.Add(snapshot);
-                                lastCapturedTurn[active] = state.TurnNumber;
+                                // 265.md §3.3.11 & 266.md P0-5：仅当未触发留出卡暴露时写入 closePool 与前缀；污染快照直接丢弃
+                                if (excludedCardIds.Count == 0 || !OmegaTrainingPipeline.CaptureContainsExcludedCard(state, excludedCardIds))
+                                {
+                                    closePool.Store(snapshot);
+                                    if (prefixTrace != null)
+                                    {
+                                        newPrefixes[g] ??= [];
+                                        newPrefixes[g].Add(new(seed, matchSeed, firstPlayer, idxA, idxB, active,
+                                            snapshot.CaptureSeed, snapshot.WinScore, lineage, deckPair, OmegaClosePrefixes.StateHash(state),
+                                            prefixTrace.Events.ToArray()));
+                                    }
+                                }
+                                lastCapturedTurn[active] = activeOwnTurn;
                             }
                             break;
                         }
                     }
                 }
-                if (!runner.Execute(acts[Math.Clamp(idx, 0, acts.Count - 1)])) break;
+                idx = Math.Clamp(idx, 0, acts.Count - 1);
+                prefixTrace?.Action(active, acts, idx);
+                if (!runner.Execute(acts[idx])) break;
             }
 
             bool finished = runner.Phase == ShadowverseFan.KernelV3.Battle.MatchPhase.Finished;
@@ -469,14 +771,17 @@ internal static class OnPolicyTrajectorySerializer
             bool excluded = excludedCardIds.Count > 0 &&
                 (OmegaTrainingPipeline.CaptureContainsExcludedCard(state, excludedCardIds) ||
                  epLog.Any(step => heldOutIndices.Any(index => step.Obs.CardIndices.Contains((short)index) ||
+                     step.Obs.CardIndices.Contains((short)(-2 - index)) ||
                      step.Obs.OwnDeckBag[index] != 0 || step.Obs.ObservedOppBag[index] != 0 ||
                      step.TrueOpponentHiddenBag[index] != 0 || step.TrueHiddenSlotCards.Contains((short)index))));
             matches[g] = new(epId, lineage, oppSlot, mainSeat, isResumed ? -1 : firstPlayer,
                 state.Players[mainSeat].Leader?.Def?.Clan.Name, state.Players[1 - mainSeat].Leader?.Def?.Clan.Name,
-                deckPair, isResumed, outcomeValid && !excluded ? winner : null, excluded);
+                deckPair, isResumed, outcomeValid && !excluded ? winner : null, excluded,
+                isResumed ? resumeSeed : null, captureSeed);
             if (excluded)
             {
                 captures.Clear();
+                newPrefixes[g] = null;
                 OmegaTiming.Count("online-episodes-excluded-unseen-card-exposure", 1);
                 return;
             }
@@ -514,8 +819,12 @@ internal static class OnPolicyTrajectorySerializer
                 }
             }
 
-            // 229.md P1-3：使用引擎真实终局回合与真实终局血量计算 4 维 KataGo 辅助标签（与 GumbelSearchPilot 严格同约定）
+            if (!outcomeValid)
+                return;
+
+            // 229.md P1-3 + 262.md P0-7：使用单调 turnSegmentId 精确计算额外回合与敌方回合抉择的 4 维 KataGo 辅助标签
             int finalTurn = Math.Max(state.TurnNumber, epLog.Count > 0 ? epLog.Max(s => (int)s.TurnNumber) : 1);
+            int finalSegmentId = curSegmentId;
             float finalLife0 = Math.Max(0, state.Players[0].Leader.Life) / 20f;
             float finalLife1 = Math.Max(0, state.Players[1].Leader.Life) / 20f;
 
@@ -523,22 +832,24 @@ internal static class OnPolicyTrajectorySerializer
             for (int i = 0; i < epLog.Count; i++)
             {
                 var st = epLog[i];
-                byte wdl = !outcomeValid ? (byte)1 : winner == -2 ? (byte)1 : (winner == st.Player ? (byte)2 : (byte)0);
-                float rew = !outcomeValid ? 0f : winner == -2 ? 0.5f : (winner == st.Player ? 1f : 0f);
+                int stSeg = i < stepSegments.Count ? stepSegments[i] : 0;
+                byte wdl = winner == -2 ? (byte)1 : (winner == st.Player ? (byte)2 : (byte)0);
+                float rew = winner == -2 ? 0.5f : (winner == st.Player ? 1f : 0f);
 
-                int next = turnBoundaries.FindIndex(turn => turn.Active == st.Player && turn.Turn > st.TurnNumber);
+                int next = turnBoundaries.FindIndex(turn => turn.Active == st.Player && turn.SegmentId > stSeg);
                 var lives = next >= 0 ? (turnBoundaries[next].Life0, turnBoundaries[next].Life1) : (finalLife0, finalLife1);
                 var (nextOwnLife, nextFoeLife) = st.Player == 0 ? lives : (lives.Item2, lives.Item1);
-                float wonThisTurn = outcomeValid && winner == st.Player && st.TurnNumber >= finalTurn && st.PhaseFlag != 1 ? 1f : 0f;
+                float wonThisTurn = winner == st.Player && stSeg == finalSegmentId && st.PhaseFlag != 1 ? 1f : 0f;
                 float ownLifeDelta = Math.Clamp((nextOwnLife - st.OwnLifeNorm) * 2f, -1.5f, 1.5f);
                 float foeLifeLoss = Math.Clamp((st.FoeLifeNorm - nextFoeLife) * 2f, -1.5f, 1.5f);
                 float remTurnsNorm = Math.Clamp((finalTurn - st.TurnNumber) / 10f, 0f, 1.5f);
                 var aux = new[] { wonThisTurn, ownLifeDelta, foeLifeLoss, remTurnsNorm };
-                byte auxValidMask = outcomeValid ? (byte)0b1111 : (byte)0b0000;
+                // Mulligan steps sit at Turn 0 before Turn 1 (20/20 HP); mask trivial life-delta bits 1 & 2.
+                byte auxValidMask = st.PhaseFlag == 1 ? (byte)0b1001 : (byte)0b1111;
 
                 doneList.Add(st with
                 {
-                    OutcomeValid = outcomeValid,
+                    OutcomeValid = true,
                     WdlLabel = wdl,
                     TerminalReward = rew,
                     AuxTargets = aux,
@@ -552,15 +863,40 @@ internal static class OnPolicyTrajectorySerializer
         for (int g = 0; g < games; g++)
             if (perGameSteps[g] != null) allSteps.AddRange(perGameSteps[g]);
 
-        WriteFile(outOtrajPath, encoder.NumCards, allSteps, fingerprint: mainInf.WeightFingerprint, samplingTemperature: temperature, runId: runId);
+        var cuda = mainInf as ManagedCudaInferencer;
+        if (cuda != null && cuda.Counters.CudaItems == 0)
+            throw new InvalidOperationException("The CUDA collector did not evaluate any actor decisions on CUDA.");
+        WriteFile(outOtrajPath, encoder.NumCards, allSteps, fingerprint: behaviorFingerprint, samplingTemperature: temperature, runId: runId);
         OmegaResearchRun.WriteJson(outOtrajPath + ".matches.json", new
         {
             protocol = "omega-onpolicy-match-evidence-v1",
             trajectorySha256 = OmegaResearchRun.HashFile(outOtrajPath),
-            learner = mainInf.WeightFingerprint,
+            learner = behaviorFingerprint,
+            backend = mainInf.BackendName,
+            backendIdentity = mainInf.WeightFingerprint,
+            inference = cuda == null ? null : cuda.Counters,
             opponents = oppPool.Select(inf => inf.WeightFingerprint).ToArray(),
+            opponentBackends = oppPool.Select(inf => inf.BackendName).ToArray(),
+            matchupSchedule = matchups?.Select(pair => new { first = deckKeys[pair.First], second = deckKeys[pair.Second] }),
+            restoredPrefixes,
             matches
         });
+        if (closePoolPath != null && closeStateFraction > 0f && validGames > 0 && allSteps.Count > 0)
+        {
+            if (!failedPrefixSeeds.IsEmpty)
+                carriedPrefixes.RemoveAll(prefix => failedPrefixSeeds.ContainsKey(prefix.CaptureSeed));
+            carriedPrefixes.AddRange(newPrefixes.Where(prefixes => prefixes != null).SelectMany(prefixes => prefixes));
+            var shuffle = new Random(Seeds.Combine(seed, 58713));
+            var collections = carriedPrefixes.GroupBy(prefix => prefix.CollectionSeed).TakeLast(3);
+            var prefixes = collections.SelectMany(collection =>
+            {
+                var entries = collection.ToArray();
+                shuffle.Shuffle(entries.AsSpan());
+                return entries;
+            }).TakeLast(OmegaClosePrefixes.Capacity).ToArray();
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(closePoolPath))!);
+            OmegaResearchRun.WriteJson(closePoolPath, new ClosePrefixPool("omega-close-prefix-v1", engineHash, rosterHash, prefixes));
+        }
         double mainScore = validGames > 0 ? (mainWins + 0.5 * mainDraws) / validGames : 0.5;
         double freshScore = freshGames > 0 ? (freshWins + 0.5 * freshDraws) / freshGames : 0.5;
         double resumedScore = resumedValidGames > 0 ? (resumedWins + 0.5 * resumedDraws) / resumedValidGames : 0.5;
@@ -575,7 +911,7 @@ internal static class OnPolicyTrajectorySerializer
             $"[collect-onpolicy] format={Magic} games={validGames}/{games} steps={allSteps.Count} mainScore={mainScore:F4} " +
             $"fresh={freshGames}(1st={freshFirstGames},2nd={freshSecondGames},score={freshScore:F4}) " +
             $"excluded={matches.Count(match => match.Excluded)} closeResumed={resumedFromClose}(score={resumedScore:F4}) temp={temperature:F3} decks={decks.Length} " +
-            $"oppPool={oppPool.Count} oppScores={oppScoresStr} oppFreshCounts={oppFreshScores} fp={mainInf.WeightFingerprint[..12]} -> {outOtrajPath}");
+            $"oppPool={oppPool.Count} oppScores={oppScoresStr} oppFreshCounts={oppFreshScores} fp={behaviorFingerprint[..12]} -> {outOtrajPath}");
         return validGames > 0 && allSteps.Count > 0 ? 0 : 1;
         }
         finally

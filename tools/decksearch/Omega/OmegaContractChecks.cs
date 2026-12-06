@@ -59,8 +59,76 @@ internal static class OmegaContractChecks
         finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
     }
 
+    private static void CheckEmergentEcologyDoc255()
+    {
+        // 1. Empirical Bayes shrinkage & special-win burst handling
+        var acc = new OmegaEcologyLab.DeckBehaviorAccumulator();
+        var (p0, b0, s0, _) = acc.GetEstimate();
+        Require(s0 == 0 && Math.Abs(p0 - 0.5) < 1e-9 && Math.Abs(b0 - 0.5) < 1e-9, "empty behavior accumulator returns prior 0.5");
+        for (int i = 0; i < 4; i++) acc.RecordGame(true, new OmegaMatchBehavior(Turns: 4, LethalTurnDamage: 20, SpecialWin: false));
+        var (p1, b1, s1, avg1) = acc.GetEstimate();
+        Require(s1 == 4 && Math.Abs(avg1 - 4.0) < 1e-9, "behavior accumulator tracks win turns");
+        Require(Math.Abs(p1 - 0.25) < 1e-6 && Math.Abs(b1 - 0.75) < 1e-6, "empirical bayes shrinkage (m=4, b0=0.5) matches formula");
+
+        // 2. Natural emergent archiving: same-niche replacement, new-archetype weakest replacement, and clone rejection
+        Candidate MakeCand(string key, int baseCardId, int shift = 0)
+        {
+            var cards = new List<(int cardId, int count)>();
+            for (int k = 0; k < 13; k++) cards.Add((baseCardId + k + shift, 3));
+            cards.Add((baseCardId + 13 + shift, 1));
+            var deck = new ShadowverseFan.KernelV3.Packs.ConstructedDeck { LeaderClan = "精灵", Cards = cards };
+            return new Candidate(new AiSettings { Id = "elf", LeaderClan = "精灵" }, deck, null, key);
+        }
+
+        var e0 = MakeCand("e0", 100);
+        var e1 = MakeCand("e1", 200);
+        var e2 = MakeCand("e2", 300);
+        var e3 = MakeCand("e3", 400);
+        var panelA = MakeCand("pA", 900);
+        var panelB = MakeCand("pB", 950);
+        var elites = new List<ArchetypeSlot>
+        {
+            new(0, "elf·席位1", "精灵", "待测#1", 0.5, 0.5, e0),
+            new(1, "elf·席位2", "精灵", "待测#2", 0.5, 0.5, e1),
+            new(2, "elf·席位3", "精灵", "待测#3", 0.5, 0.5, e2),
+            new(3, "elf·席位4", "精灵", "待测#4", 0.5, 0.5, e3),
+        };
+        var panel = new List<ArchetypeSlot>
+        {
+            new(0, "pA", "龙族", "pA", 0.5, 0.5, panelA),
+            new(1, "pB", "巫师", "pB", 0.5, 0.5, panelB),
+        };
+        var eq = new EcologyEquilibrium(0.72, 0.04, 0,
+            new Dictionary<string, double> { ["精灵"] = 1.0 },
+            new Dictionary<string, double> { ["elf·席位1"] = 0.25, ["elf·席位2"] = 0.25, ["elf·席位3"] = 0.25, ["elf·席位4"] = 0.25, ["pA"] = 0.5, ["pB"] = 0.5 },
+            new Dictionary<string, double>(), new HodgeMetrics(1, 0, new Dictionary<string, double>()));
+        var cache = new System.Collections.Concurrent.ConcurrentDictionary<(string A, string B), List<double>>();
+        void SetScore(Candidate a, Candidate b, double score)
+        {
+            bool flip = string.CompareOrdinal(a.Key, b.Key) > 0;
+            cache[flip ? (b.Key, a.Key) : (a.Key, b.Key)] = [flip ? 1.0 - score : score];
+        }
+        SetScore(e0, panelA, 0.60); SetScore(e0, panelB, 0.60); // 0.60
+        SetScore(e1, panelA, 0.50); SetScore(e1, panelB, 0.50); // 0.50
+        SetScore(e2, panelA, 0.45); SetScore(e2, panelB, 0.45); // 0.45
+        SetScore(e3, panelA, 0.30); SetScore(e3, panelB, 0.30); // 0.30 (weakest)
+
+        var beh = new System.Collections.Concurrent.ConcurrentDictionary<string, OmegaEcologyLab.DeckBehaviorAccumulator>(StringComparer.Ordinal);
+        // Same-niche upgrade for e0 (L1 = 6 < 12) should replace e0, NOT e3
+        var upgradeE0 = MakeCand("up0", 100, shift: 1);
+        SetScore(upgradeE0, panelA, 0.70); SetScore(upgradeE0, panelB, 0.70);
+        // Distinct new archetype (L1 = 80 >= 12, high score, different matchup profile) should replace weakest slot e3
+        var newArch = MakeCand("newA", 600);
+        SetScore(newArch, panelA, 0.95); SetScore(newArch, panelB, 0.25); // mean 0.60 > e3 (0.30), far L2
+        OmegaEcologyLab.ApplyEmergentGroupArchiving(elites, 0, [upgradeE0, newArch], panel, eq, cache, beh);
+        Require(elites[0].Candidate.Key == "up0", "same-niche stronger candidate replaces its nearest incumbent");
+        Require(elites[3].Candidate.Key == "newA", "distinct new archetype replaces weakest slot");
+        Require(elites[1].Candidate.Key == "e1" && elites[2].Candidate.Key == "e2", "other slots remain intact");
+    }
+
     public static int Run()
     {
+        CheckEmergentEcologyDoc255();
         using (var gradientAudit = JsonDocument.Parse("""
             {"gradientIsolationProtocol":"heldout-candidate-gradient-v1","gradientIsolationStatus":"passed","heldOutCardIds":[1,2]}
             """))
@@ -189,6 +257,7 @@ internal static class OmegaContractChecks
         state.WriteCounter(0, state.Schema.Counter("max_pp"), 10);
         var actions = Arena.SmartLegalActions(runner);
         CheckCatalogIsolation(state, pool.AllCards.Values.First());
+        CheckPublicSv2Features(encoder, state, pool.AllCards.Values.First(card => card.Kind == CardKind.Follower));
         Require(actions.Count > 1, "fixture offers decisions");
         var profiles = encoder.SemanticProfiles.ToDictionary();
         BootstrapBeamTeacher NewTeacher() => new(pool, test[0].Deck, profiles,
@@ -248,7 +317,7 @@ internal static class OmegaContractChecks
             "fair teacher is invariant to changed hidden truth");
 
         // V3.2 架构契约自检：64 实体槽位（含 ExArea + 8 槽公开动作历史 Token）、40 维特征、中盘池手牌-追踪器一致性、OTRAJ005、公开哈希敌方资源差分
-        Require(OmegaEncoder.MaxEntityTokens == 64 && OmegaEncoder.EntityFeatureDim == 40,
+        Require(OmegaEncoder.MaxEntityTokens == 64 && OmegaEncoder.EntityFeatureDim == 56 && OmegaEncoder.ActionFeatureDim == 28,
             "V3.2 encoder constants locked at 64 entity tokens and 40 entity features");
         {
             ulong h1 = OmegaHistoryPilot.ComputePublicStateHash(state, viewer: 0);
@@ -278,7 +347,7 @@ internal static class OmegaContractChecks
                 "OmegaCloseStatePool preserves both PublicHandTrackers");
         }
         {
-            string tmpOtraj = Path.Combine(Path.GetTempPath(), $"omega_contract_v6_{Guid.NewGuid():N}.otraj6");
+            string tmpOtraj = Path.Combine(root, ".omega-work", $"omega_contract_v6_{Guid.NewGuid():N}.otraj6");
             try
             {
                 var enc = new OmegaEncoder(pool);
@@ -295,8 +364,17 @@ internal static class OmegaContractChecks
                     + 3 * enc.NumCards + OmegaEncoder.MaxActions * (5 + 4 * OmegaEncoder.ActionFeatureDim) + 17 + 4;
                 Require(bytes.Length == 100 + rowBytes && System.Text.Encoding.ASCII.GetString(bytes, 0, 8) == "OTRAJ006",
                     "OnPolicyTrajectorySerializer writes the OTRAJ006 layout");
-                var widePages = enc.EncodeMainPhasePaginated(runner,
-                    Enumerable.Repeat(actions[0], 129).ToArray(), runner.ActivePlayer, tracker);
+                var wideActions = Enumerable.Range(0, 129).Select(i => actions[i % actions.Count]).ToArray();
+                var widePages = enc.EncodeMainPhasePaginated(runner, wideActions, runner.ActivePlayer, tracker);
+                var merged = OmegaActionAudit.MergeActionPages(widePages.Pages);
+                var direct = enc.EncodeFullMainPhase(runner, wideActions, runner.ActivePlayer, tracker);
+                Require(widePages.CanonicalKeys.Length == 0 && direct.ActionCount == merged.ActionCount
+                    && direct.ActionKinds.SequenceEqual(merged.ActionKinds)
+                    && direct.ActionSrcTokens.SequenceEqual(merged.ActionSrcTokens)
+                    && direct.ActionDstTokens.SequenceEqual(merged.ActionDstTokens)
+                    && direct.ActionFeatures.SequenceEqual(merged.ActionFeatures)
+                    && direct.LegalActionMask.SequenceEqual(merged.LegalActionMask),
+                    "Direct wide action encoding matches the merged trajectory pages");
                 using var fixtureModel = new DeterministicFixtureInferencer(enc.NumCards);
                 var widePolicy = OmegaActionAudit.EvaluatePaginated(fixtureModel, widePages);
                 Require(widePolicy.RawLogits.Length == 129 && Math.Abs(widePolicy.RawLogits[0] - 129 * 0.15f) < 1e-5f &&
@@ -321,6 +399,51 @@ internal static class OmegaContractChecks
 
     private static string Fingerprint(IEnumerable<RuntimeEntity> hand, IEnumerable<RuntimeEntity> deck)
         => string.Join(",", hand.Select(e => e.Def.CardId)) + "|" + string.Join(",", deck.Select(e => e.Def.CardId));
+
+    private static void CheckPublicSv2Features(OmegaEncoder encoder, BattleState source, CardDef follower)
+    {
+        var state = source.CloneFastExact(252);
+        var runner = MatchRunner.AttachPlaying(state);
+        int first = state.FirstPlayer, second = 1 - first;
+        state.TurnNumber = state.Rules.ExtraPpEarlyPhaseLastTurn;
+        state.ActivePlayer = first;
+        var board = state.SpawnCard(follower.CardId, ZoneRef.Board, second);
+        var cannotAttack = state.Schema.Keyword("cannot_attack_next_turn");
+        var damageCap = state.Schema.Keyword("damage_cap");
+        board.Keywords.Add(cannotAttack);
+        board.KeywordValues[damageCap] = 0;
+
+        float Feature(int viewer, int token, int feature) =>
+            encoder.EncodeStateOnly(runner, viewer).EntityFeatures[token * OmegaEncoder.EntityFeatureDim + feature];
+
+        Require(Feature(first, 1, OmegaEncoder.EarlyExtraPpFeature) == 1f
+            && Feature(first, 1, OmegaEncoder.LateExtraPpFeature) == 1f
+            && Feature(first, 1, OmegaEncoder.AvailableExtraPpFeature) == 0f
+            && Feature(first, 2, OmegaEncoder.LateExtraPpFeature) == 0f,
+            "opponent Extra PP exposes the available phases and respects the active seat");
+        state.ActivePlayer = second;
+        state.TurnNumber++;
+        Require(Feature(second, 2, OmegaEncoder.EarlyExtraPpFeature) == 0f
+            && Feature(second, 2, OmegaEncoder.LateExtraPpFeature) == 1f
+            && Feature(second, 2, OmegaEncoder.AvailableExtraPpFeature) == 1f,
+            "own Extra PP switches from early to late on the rule boundary");
+        state.Players[second].UsedLateExtraPp = true;
+        Require(Feature(first, 1, OmegaEncoder.AvailableExtraPpFeature) == 0f,
+            "spent late Extra PP is unavailable");
+
+        var features = encoder.EncodeStateOnly(runner, second).EntityFeatures;
+        int width = OmegaEncoder.EntityFeatureDim;
+        int boardSlot = Enumerable.Range(3, OmegaEncoder.MaxEntityTokens - 3)
+            .FirstOrDefault(slot => features[slot * width] == 6f
+                && features[slot * width + OmegaEncoder.CannotAttackNextTurnFeature] == 1f);
+        Require(boardSlot > 0 && features[boardSlot * width + OmegaEncoder.DamageCapFeature] > 0f,
+            "own follower encodes next-turn attack restriction and distinguishes a zero damage cap");
+        board.Keywords.Remove(cannotAttack);
+        board.KeywordValues.Remove(damageCap);
+        Require(Feature(second, boardSlot, OmegaEncoder.CannotAttackNextTurnFeature) == 0f
+            && Feature(second, boardSlot, OmegaEncoder.DamageCapFeature) == 0f,
+            "removed follower effects clear both rule features");
+    }
 
     private static void CheckResourceReferences()
     {
@@ -708,6 +831,19 @@ internal static class OmegaContractChecks
             "search and terminal verification clone the supplied world with a reproducible nonzero seed");
         _ = pilot.MulliganAsync(state, 0).GetAwaiter().GetResult();
         Require(model.Requests.Count > 1, "roster-aware mulligan executes its opening branches and leaf inference");
+
+        using var secondModel = new YieldingPredictor(encoder.NumCards);
+        var secondPilot = new GumbelSearchPilot(pool, encoder, secondModel, decks[3].Deck, simulationBudget: 4,
+            rosterBelief: new OpponentRosterBelief(decks));
+        string openingHash = OmegaClosePrefixes.StateHash(state);
+        _ = secondPilot.MulliganAsync(state, 1).GetAwaiter().GetResult();
+        var leaves = secondModel.Requests.Select(request => JsonSerializer.Deserialize<EncodedObservation>(request))
+            .Where(obs => obs.ActionCount == 0).ToArray();
+        Require(leaves.Length > 0 && leaves.All(obs => obs.EntityFeatures[1] == 0.1f && obs.EntityFeatures[2] == 0f
+            && obs.EntityFeatures[6] > 0f && obs.EntityFeatures[7] > 0f),
+            "second-seat mulligan leaves include both real first turns and their PP growth");
+        Require(state.TurnNumber == 0 && OmegaClosePrefixes.StateHash(state) == openingHash,
+            "mulligan rollouts leave the live opening untouched");
     }
 
     private static void CheckAsyncSearch(ShadowverseFan.KernelV3.Packs.CardPoolRuntime pool,
@@ -756,20 +892,42 @@ internal static class OmegaContractChecks
             int itemBytes = 3 * OmegaEncoder.MaxEntityTokens + 4 * fixture.EntityFeatures.Length +
                 2 * cards + 2 + 4 * OmegaEncoder.MaxActions + 4 * fixture.ActionFeatures.Length;
             int processed = 0;
-            while (processed < 12)
+            while (processed < 14)
             {
                 var header = new byte[12];
                 stream.ReadExactly(header);
                 int count = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
                 int magic = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(header);
-                bool valueOnly = magic == 0x4F4D4733;
-                var request = new byte[itemBytes * count];
+                bool valueOnly = magic == 0x4F4D4736;
+                int stateBytes = itemBytes - 1 - 4 * OmegaEncoder.MaxActions - 4 * fixture.ActionFeatures.Length;
+                int requestItemBytes = valueOnly ? stateBytes : itemBytes;
+                int width = OmegaEncoder.MaxActions;
+                bool policyOnly = false;
+                if (magic is 0x4F4D4735 or 0x4F4D4737)
+                {
+                    var extension = new byte[magic == 0x4F4D4735 ? 8 : 9];
+                    stream.ReadExactly(extension);
+                    width = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(extension);
+                    int mode = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(extension.AsSpan(4));
+                    Require(mode == 2 && width == 128 && (extension.Length == 8 || extension[8] == 1),
+                        "wide policy and shared model request headers");
+                    policyOnly = true;
+                    requestItemBytes = stateBytes + width * (4 + OmegaEncoder.ActionFeatureDim * sizeof(float));
+                }
+                else
+                    Require(valueOnly || magic == 0x4F4D4732, "expected full or compact value frame");
+                var request = new byte[requestItemBytes * count];
                 stream.ReadExactly(request);
                 using var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true);
                 writer.Write(count);
                 for (int i = 0; i < count; i++)
                 {
-                    short tag = System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(request.AsSpan(i * itemBytes));
+                    short tag = System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(request.AsSpan(i * requestItemBytes));
+                    if (policyOnly)
+                    {
+                        for (int j = 0; j < width; j++) writer.Write((float)j);
+                        continue;
+                    }
                     writer.Write(1f - tag / 10f); writer.Write(0f); writer.Write(tag / 10f);
                     if (!valueOnly)
                         for (int j = 0; j < OmegaEncoder.MaxActions + cards + 2 * OmegaEncoder.MaxEntityTokens; j++)
@@ -787,8 +945,24 @@ internal static class OmegaContractChecks
         }).ToArray();
         var batch = client.EvaluateBatchAsync(observations.Take(4).ToArray());
         var singles = observations.Skip(4).Select(client.EvaluateAsync).ToArray();
-        var values = client.EvaluateBatchAsync(observations.Take(4).ToArray(), OmegaOutput.Value);
-        Task.WhenAll(singles.Cast<Task>().Append(batch).Append(values).Append(server)).WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+        var states = observations.Take(4).Select(o => o with
+        {
+            ActionCount = 0, ActionKinds = [], ActionSrcTokens = [],
+            ActionDstTokens = [], ActionFeatures = [], LegalActionMask = [],
+        }).ToArray();
+        var values = client.EvaluateBatchAsync(states, OmegaOutput.Value);
+        const int wideCount = 65;
+        var wide = fixture with
+        {
+            ActionCount = wideCount, ActionKinds = new byte[wideCount], ActionSrcTokens = new byte[wideCount],
+            ActionDstTokens = new byte[wideCount], ActionFeatures = new float[wideCount * OmegaEncoder.ActionFeatureDim],
+            LegalActionMask = Enumerable.Repeat(true, wideCount).ToArray(),
+        };
+        var policies = new[] { client.SubmitAsync(wide, OmegaOutput.Policy), client.SubmitAsync(wide, OmegaOutput.Policy, 1) };
+        Task.WhenAll(singles.Cast<Task>().Concat(policies).Append(batch).Append(values).Append(server))
+            .WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+        Require(policies.All(p => p.Result.PolicyLogits.Length == wideCount && p.Result.PolicyLogits[^1] == 64),
+            "wide transport returns the complete action policy in order");
         Require(batch.Result.Concat(singles.Select(t => t.Result)).Select(p => p.WinProb)
             .SequenceEqual(Enumerable.Range(0, 8).Select(i => i / 10f)),
             "mixed singleton and batch requests preserve prediction ownership");
@@ -894,7 +1068,7 @@ internal static class OmegaContractChecks
                 Require(rejected && memory.Length == 0, "undeclared nonterminal labels are rejected before writing");
                 TrajectorySerializer.AppendMatchSteps(writer, [row], -1, cards, allowTruncated: true);
                 var encoded = memory.ToArray();
-                Require(encoded.AsSpan(0, 8).SequenceEqual("OTRAJ003"u8) && (encoded[23] & 12) == 12,
+                Require(encoded.AsSpan(0, 8).SequenceEqual("OTRAJ008"u8) && (encoded[23] & 12) == 12,
                     "truncated rows explicitly mask terminal-dependent heads");
             }
             using (var memory = new MemoryStream())
@@ -962,7 +1136,7 @@ internal static class OmegaContractChecks
             File.WriteAllBytes(legacyFrame, legacyBytes);
             legacyShards.Assemble(1, 919);
             var upgraded = File.ReadAllBytes(legacy);
-            Require(upgraded.AsSpan(0, 8).SequenceEqual("OTRAJ003"u8) && (upgraded[23] & 12) == 12,
+            Require(upgraded.AsSpan(0, 8).SequenceEqual("OTRAJ008"u8) && (upgraded[23] & 12) == 12,
                 "legacy drill shards retain policy data with ambiguous outcome heads masked");
             string capture = Path.Combine(temp, "parallel-template.otraj");
             var templates = new OmegaTrajectoryShards(capture, cards, new { model = "frozen", seed = 919 });
@@ -1005,10 +1179,11 @@ internal static class OmegaContractChecks
         MatchRunner runner,
         IReadOnlyList<PlayerAction> actions)
     {
-        // 1. V2 20维动作特征 + S0 分页编码与审计
-        Require(OmegaEncoder.ActionFeatureDim == 20, "V2 ActionFeatureDim must be 20");
+        // 1. V4 特征契约 + S0 分页编码与审计
+        Require(OmegaEncoder.EntityFeatureDim == 56 && OmegaEncoder.ActionFeatureDim == 28,
+            "V4 feature contract is 56 entity and 28 action features");
         OmegaActionAudit.Reset();
-        var paginated = encoder.EncodeMainPhasePaginated(runner, actions, 0, maxPages: 0);
+        var paginated = encoder.EncodeMainPhasePaginated(runner, actions, 0, includeCanonicalKeys: true);
         Require(paginated.TotalLegalActions == actions.Count && paginated.CanonicalKeys.Length == actions.Count,
             "S0 paginated encoder preserves every legal action and canonical key");
 
@@ -1018,6 +1193,25 @@ internal static class OmegaContractChecks
         Require(!closePool.TryCapture(runner, 0, 0.05f, 778), "close-state pool rejects one-sided garbage-time state");
         Require(closePool.TrySampleResumedRunner(888, out var resumed, out var snap) && resumed != null && snap != null,
             "close-state pool resamples a fresh playable MatchRunner");
+        var badClosePool = new OmegaCloseStatePool(capacity: 2);
+        badClosePool.Store(snap with
+        {
+            SnapshotState = null,
+            LazyRestore = new Lazy<OmegaCloseStatePool.CloseStateSnapshot>(() => null),
+        });
+        Require(!badClosePool.TrySampleSnapshot(888, out _) && badClosePool.Count == 0,
+            "an invalid lazy restore is removed from the reservoir");
+        badClosePool.Store(snap);
+        Require(badClosePool.TrySampleSnapshot(888, out var pairedSnapshot) && pairedSnapshot.SampledCount >= 2,
+            "a usable snapshot records reuse after an invalid slot is removed");
+        var pairedFirst = OmegaCloseStatePool.ResumeSnapshot(pairedSnapshot, 888);
+        var pairedSecond = OmegaCloseStatePool.ResumeSnapshot(pairedSnapshot, 888);
+        Require(!ReferenceEquals(pairedFirst.State, pairedSecond.State)
+                && OmegaClosePrefixes.StateHash(pairedFirst.State) == OmegaClosePrefixes.StateHash(pairedSecond.State),
+            "paired continuations clone the same snapshot with the same shuffled deck order");
+
+        // 2b. 跨轮残局前缀持久化异常注入测试：跨版本 EngineHash/RosterHash 拒载 + 篡改种子/状态哈希拒载
+        CheckClosePrefixFaultInjection(pool, sampleDeck);
 
         // 3. S3 母子共享种子解耦 + 多卡联动包替换 + 第二驾驶员翻转检测
         int sA = OmegaDeckEditStudy.SharedParentChildSeed("exp-s3", 3, 2);
@@ -1082,6 +1276,80 @@ internal static class OmegaContractChecks
         var tempDist = OmegaHistoryPilot.BuildExactSamplingDistribution(new[] { 0.6f, 0.4f }, stochastic: true, temperature: 0.5f);
         Require(MathF.Abs(tempDist[0] + tempDist[1] - 1f) < 1e-5f && tempDist[0] > 0.65f,
             "227 P1-3: temperature-scaled sampling distribution must sharpen and sum to 1");
+    }
+
+    private static void CheckClosePrefixFaultInjection(
+        ShadowverseFan.KernelV3.Packs.CardPoolRuntime pool,
+        ShadowverseFan.KernelV3.Packs.ConstructedDeck sampleDeck)
+    {
+        var view = pool.ToCardPoolView();
+        var decks = new[] { sampleDeck, sampleDeck };
+        int matchSeed = 918273;
+        var state = pool.CreateBattleState(matchSeed, view, loadInstalledContent: false, captureBattleLogs: false);
+        var runner = new MatchRunner(state);
+        runner.StartWithProfiles(0, sampleDeck, ShadowverseFan.KernelV3.Packs.DeckRuleResolver.ResolveAndValidate(sampleDeck, view),
+            sampleDeck, ShadowverseFan.KernelV3.Packs.DeckRuleResolver.ResolveAndValidate(sampleDeck, view));
+        var trace = new OmegaReplayTrace();
+        while (runner.PendingChoice is { } opening)
+        {
+            var pick = opening.Candidates.Take(opening.MinSelect).ToArray();
+            trace.Choice(opening, pick, opening: true);
+            Require(runner.SubmitChoice(opening.ChoiceId, pick), "fault-injection fixture opening choice failed");
+        }
+        for (int seat = 0; seat < 2; seat++)
+        {
+            trace.Mulligan(state, seat, []);
+            runner.Mulligan(seat, []);
+        }
+        runner.ConfirmMulligan();
+        string validHash = OmegaClosePrefixes.StateHash(state);
+        var validPrefix = new ClosePrefix(1, matchSeed, 0, 0, 1, runner.ActivePlayer, 42, 0.5f, 100L, "0-1", validHash, trace.Events.ToArray());
+
+        // 1. 合法前缀精确恢复（含手牌/牌库与追踪器）
+        var (restored, trackers) = OmegaClosePrefixes.Restore(pool, view, decks, validPrefix);
+        Require(OmegaClosePrefixes.StateHash(restored.State) == validHash && trackers.Length == 2,
+            "OmegaClosePrefixes must restore identical state and trackers for valid prefix");
+
+        // 2. 随机种子篡改异常注入必须拒绝
+        bool seedRejected = false;
+        try { OmegaClosePrefixes.Restore(pool, view, decks, validPrefix with { MatchSeed = matchSeed + 17 }); }
+        catch (InvalidDataException) { seedRejected = true; }
+        Require(seedRejected, "OmegaClosePrefixes must reject tampered MatchSeed");
+
+        // 3. 状态哈希篡改（追踪器/手牌错位模拟）必须拒绝
+        bool hashRejected = false;
+        try { OmegaClosePrefixes.Restore(pool, view, decks, validPrefix with { StateHash = "tampered-hash" }); }
+        catch (InvalidDataException) { hashRejected = true; }
+        Require(hashRejected, "OmegaClosePrefixes must reject tampered StateHash");
+
+        bool eventRejected = false;
+        try { OmegaClosePrefixes.Restore(pool, view, decks, validPrefix with { Events = [null] }); }
+        catch (InvalidDataException) { eventRejected = true; }
+        Require(eventRejected, "invalid replay events must reach the recoverable close-state fallback");
+
+        // 4. 跨版本 EngineHash / RosterHash 错配文件必须拒载
+        string workDir = Path.Combine(Stage1SelfTest.FindGameRoot(), ".omega-work");
+        Directory.CreateDirectory(workDir);
+        string tempFile = Path.Combine(workDir, $"close-prefix-fault-{Guid.NewGuid():N}.json");
+        try
+        {
+            var poolObj = new ClosePrefixPool("omega-close-prefix-v1", "engine-v1", "roster-v1", [validPrefix]);
+            File.WriteAllText(tempFile, System.Text.Json.JsonSerializer.Serialize(poolObj, SearchSettings.JsonOptions));
+            Require(OmegaClosePrefixes.Load(tempFile, "engine-v1", "roster-v1").Length == 1,
+                "OmegaClosePrefixes.Load accepts matching engine and roster hash");
+            bool engineRejected = false;
+            try { OmegaClosePrefixes.Load(tempFile, "engine-v2", "roster-v1"); }
+            catch (InvalidDataException) { engineRejected = true; }
+            Require(engineRejected, "OmegaClosePrefixes.Load must reject mismatched EngineHash");
+            bool rosterRejected = false;
+            try { OmegaClosePrefixes.Load(tempFile, "engine-v1", "roster-v2"); }
+            catch (InvalidDataException) { rosterRejected = true; }
+            Require(rosterRejected, "OmegaClosePrefixes.Load must reject mismatched RosterHash");
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
     }
 
     private sealed class DeterministicFixtureInferencer(int numCards) : IOmegaInferencer

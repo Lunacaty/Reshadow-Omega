@@ -27,7 +27,11 @@ internal sealed class OmegaCloseStatePool
         PublicHandTracker Tracker0 = null,
         PublicHandTracker Tracker1 = null,
         string DeckSignature = "",
-        long TrainingLineage = 0);
+        long TrainingLineage = 0,
+        Lazy<CloseStateSnapshot> LazyRestore = null)
+    {
+        internal int SampledCount { get; set; }
+    }
 
     private readonly int _capacity;
     private readonly int _minTurn;
@@ -37,23 +41,28 @@ internal sealed class OmegaCloseStatePool
     private readonly object _lock = new();
     private readonly List<CloseStateSnapshot> _ring = new();
     private readonly Dictionary<string, int> _deckFreq = new(StringComparer.Ordinal);
-    private int _writeCursor;
+    private readonly Random _reservoirRandom;
+    private readonly PriorityQueue<int, double> _reservoirKeys = new();
     private long _capturedCount;
     private long _sampledCount;
 
     public OmegaCloseStatePool(
         int capacity = 2048,
-        int minTurn = 5,
-        int maxTurn = 9,
+        int minTurn = 3,
+        int maxTurn = 11,
         float minWinScore = 0.20f,
-        float maxWinScore = 0.80f)
+        float maxWinScore = 0.80f,
+        int reservoirSeed = 410254)
     {
         _capacity = Math.Max(16, capacity);
         _minTurn = minTurn;
         _maxTurn = maxTurn;
         _minWinScore = minWinScore;
         _maxWinScore = maxWinScore;
+        _reservoirRandom = new Random(reservoirSeed);
     }
+
+    public int Capacity => _capacity;
 
     public int Count { get { lock (_lock) return _ring.Count; } }
     public long CapturedCount => Volatile.Read(ref _capturedCount);
@@ -63,7 +72,7 @@ internal sealed class OmegaCloseStatePool
     {
         float p = Math.Clamp(winScore, 0.01f, 0.99f);
         float v = p * (1f - p);
-        return v * v * v;
+        return v * v;
     }
 
     /// <summary>尝试在当前合法主阶段决策点记录一个中后期焦灼快照（含双方公开手牌追踪历史，不重洗已在手的手牌）。</summary>
@@ -100,55 +109,185 @@ internal sealed class OmegaCloseStatePool
     {
         lock (_lock)
         {
+            _capturedCount++;
+            // Uniform reservoir eviction in Store(); apply [p(1-p)]^3 / sqrt(1 + freq) weighting once in TrySampleResumedRunner.
+            double key = _reservoirRandom.NextDouble();
+            int slot;
             if (_ring.Count < _capacity)
             {
+                slot = _ring.Count;
                 _ring.Add(snap);
             }
             else
             {
-                string oldSig = _ring[_writeCursor].DeckSignature;
-                if (!string.IsNullOrEmpty(oldSig) && _deckFreq.TryGetValue(oldSig, out int oldCnt))
-                {
-                    if (oldCnt <= 1) _deckFreq.Remove(oldSig);
-                    else _deckFreq[oldSig] = oldCnt - 1;
-                }
-                _ring[_writeCursor] = snap;
+                _reservoirKeys.TryPeek(out slot, out double minimum);
+                if (key <= minimum) return;
+                _reservoirKeys.Dequeue();
+                RemoveDeckFrequencyLocked(_ring[slot].DeckSignature);
+                _ring[slot] = snap;
             }
+            _reservoirKeys.Enqueue(slot, key);
             if (!string.IsNullOrEmpty(snap.DeckSignature))
                 _deckFreq[snap.DeckSignature] = _deckFreq.GetValueOrDefault(snap.DeckSignature) + 1;
-            _writeCursor = (_writeCursor + 1) % _capacity;
+            _weightsDirty = true;
         }
-        Interlocked.Increment(ref _capturedCount);
     }
 
-    /// <summary>按可学习度 [p(1-p)]^3 × Rare-Deck 逆频权重（234.md P0-3）抽样焦灼断点，仅重洗双方牌库。</summary>
+    private void RemoveDeckFrequencyLocked(string signature)
+    {
+        if (string.IsNullOrEmpty(signature) || !_deckFreq.TryGetValue(signature, out int count)) return;
+        if (count == 1) _deckFreq.Remove(signature);
+        else _deckFreq[signature] = count - 1;
+    }
+
+    private void RemoveSlotLocked(int slot)
+    {
+        RemoveDeckFrequencyLocked(_ring[slot].DeckSignature);
+        _reservoirKeys.Remove(slot, out _, out _);
+        int tail = _ring.Count - 1;
+        if (slot != tail)
+        {
+            _ring[slot] = _ring[tail];
+            _reservoirKeys.Remove(tail, out _, out double key);
+            _reservoirKeys.Enqueue(slot, key);
+        }
+        _ring.RemoveAt(tail);
+        _weightsDirty = true;
+    }
+
+    private double[] _slotWeights = Array.Empty<double>();
+    private double[] _fenwick = Array.Empty<double>();
+    private double _totalWeight;
+    private bool _weightsDirty = true;
+
+    private double ComputeSlotWeightLocked(int i)
+    {
+        var snapshot = _ring[i];
+        int freq = string.IsNullOrEmpty(snapshot.DeckSignature) ? 1 : _deckFreq.GetValueOrDefault(snapshot.DeckSignature, 1);
+        double reusePenalty = 1.0 + 0.5 * snapshot.SampledCount;
+        return Math.Max(1e-6, snapshot.LearnabilityWeight) / (Math.Sqrt(1.0 + freq) * reusePenalty);
+    }
+
+    private void FenwickAddLocked(int index0, double delta)
+    {
+        int n = _ring.Count;
+        for (int idx = index0 + 1; idx <= n; idx += idx & -idx)
+            _fenwick[idx] += delta;
+        _totalWeight += delta;
+    }
+
+    private void UpdateSlotWeightLocked(int slot)
+    {
+        if (_weightsDirty || slot < 0 || slot >= _ring.Count || _fenwick.Length <= _ring.Count)
+        {
+            _weightsDirty = true;
+            return;
+        }
+        double nextW = ComputeSlotWeightLocked(slot);
+        double delta = nextW - _slotWeights[slot];
+        _slotWeights[slot] = nextW;
+        FenwickAddLocked(slot, delta);
+    }
+
+    private void RebuildPrefixWeightsLocked()
+    {
+        int n = _ring.Count;
+        if (_slotWeights.Length < n) _slotWeights = new double[Math.Max(n, _capacity)];
+        if (_fenwick.Length < n + 1) _fenwick = new double[Math.Max(n, _capacity) + 1];
+        Array.Clear(_fenwick, 0, n + 1);
+        double acc = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            double w = ComputeSlotWeightLocked(i);
+            _slotWeights[i] = w;
+            acc += w;
+            int idx = i + 1;
+            _fenwick[idx] += w;
+            int parent = idx + (idx & -idx);
+            if (parent <= n) _fenwick[parent] += _fenwick[idx];
+        }
+        _totalWeight = acc;
+        _weightsDirty = false;
+    }
+
+    private int FenwickSampleLocked(double target)
+    {
+        int n = _ring.Count;
+        int pos = 0;
+        int bit = 1;
+        while ((bit << 1) <= n) bit <<= 1;
+        double rem = target;
+        for (; bit > 0; bit >>= 1)
+        {
+            int next = pos + bit;
+            if (next <= n && _fenwick[next] < rem)
+            {
+                rem -= _fenwick[next];
+                pos = next;
+            }
+        }
+        return Math.Min(pos, n - 1);
+    }
+
+    /// <summary>按可学习度 [p(1-p)]^2 × Rare-Deck 逆频权重抽样焦灼断点（263.md 6.3：Fenwick Tree O(log N) 即时更新与抽样）。</summary>
     public bool TrySampleResumedRunner(int resampleSeed, out MatchRunner resumedRunner, out CloseStateSnapshot chosen)
     {
         resumedRunner = null;
-        chosen = null;
+        if (!TrySampleSnapshot(resampleSeed, out chosen)) return false;
+        resumedRunner = ResumeSnapshot(chosen, resampleSeed);
+        return true;
+    }
 
-        CloseStateSnapshot picked;
+    internal bool TrySampleSnapshot(int resampleSeed, out CloseStateSnapshot chosen)
+    {
+        chosen = null;
+        CloseStateSnapshot picked = null;
+        int pickedSlot = -1;
+        var rng = new Random(resampleSeed);
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            int slot;
+            lock (_lock)
+            {
+                if (_ring.Count == 0) return false;
+                if (_weightsDirty) RebuildPrefixWeightsLocked();
+                double r = rng.NextDouble() * _totalWeight;
+                slot = FenwickSampleLocked(r);
+                picked = _ring[slot];
+                pickedSlot = slot;
+            }
+            if (picked.SnapshotState != null) break;
+
+            var materialized = picked.LazyRestore?.Value;
+            lock (_lock)
+            {
+                if (slot >= _ring.Count || !ReferenceEquals(_ring[slot], picked))
+                    slot = _ring.FindIndex(snapshot => ReferenceEquals(snapshot, picked));
+                if (slot >= 0)
+                {
+                    if (materialized?.SnapshotState != null) { _ring[slot] = materialized; pickedSlot = slot; }
+                    else RemoveSlotLocked(slot);
+                }
+            }
+            picked = materialized;
+            if (picked?.SnapshotState != null) break;
+        }
+        if (picked?.SnapshotState == null) return false;
         lock (_lock)
         {
-            if (_ring.Count == 0) return false;
-            double totalW = 0.0;
-            for (int i = 0; i < _ring.Count; i++)
-            {
-                int freq = string.IsNullOrEmpty(_ring[i].DeckSignature) ? 1 : _deckFreq.GetValueOrDefault(_ring[i].DeckSignature, 1);
-                totalW += Math.Max(1e-6, _ring[i].LearnabilityWeight) / Math.Sqrt(1.0 + freq);
-            }
-            var rng = new Random(resampleSeed);
-            double r = rng.NextDouble() * totalW;
-            picked = _ring[^1];
-            double acc = 0.0;
-            for (int i = 0; i < _ring.Count; i++)
-            {
-                int freq = string.IsNullOrEmpty(_ring[i].DeckSignature) ? 1 : _deckFreq.GetValueOrDefault(_ring[i].DeckSignature, 1);
-                acc += Math.Max(1e-6, _ring[i].LearnabilityWeight) / Math.Sqrt(1.0 + freq);
-                if (acc >= r) { picked = _ring[i]; break; }
-            }
+            picked.SampledCount++;
+            if (pickedSlot >= 0 && pickedSlot < _ring.Count && ReferenceEquals(_ring[pickedSlot], picked))
+                UpdateSlotWeightLocked(pickedSlot);
+            else
+                _weightsDirty = true;
         }
+        chosen = picked;
+        Interlocked.Increment(ref _sampledCount);
+        return true;
+    }
 
+    internal static MatchRunner ResumeSnapshot(CloseStateSnapshot picked, int resampleSeed)
+    {
         // 231.md 维度4 修复：精确克隆后仅重洗双方牌库（Deck）顺序，保持已在手的实体与 PublicHandTracker 严格一致
         var freshState = picked.SnapshotState.CloneFastExact(resampleSeed);
         var shufRng = new Random(Seeds.Combine(resampleSeed, 5113));
@@ -161,10 +300,7 @@ internal sealed class OmegaCloseStatePool
                 (deck[i], deck[j]) = (deck[j], deck[i]);
             }
         }
-        resumedRunner = MatchRunner.AttachPlaying(freshState);
-        chosen = picked;
-        Interlocked.Increment(ref _sampledCount);
-        return true;
+        return MatchRunner.AttachPlaying(freshState);
     }
 
     public object ExportStats() => new

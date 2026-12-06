@@ -435,7 +435,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
         int w0Seed = Seeds.Combine(stepSeed, 601);
         var w0RootState = runner.State.CloneDeterminized(me, w0Seed, posterior, publicSlots);
         var w0RootRunner = MatchRunner.AttachPlaying(w0RootState, runner);
-        var rootExpanded = StepAndBranchAll(w0RootState, w0RootRunner, me, summary, w0Seed, maxChoiceBranches: 4);
+        var rootExpanded = StepAndBranchAll(w0RootState, w0RootRunner, me, summary, w0Seed, maxChoiceBranches: 4).ToList();
         if (rootExpanded.Count == 0) return 0;
         if (rootExpanded.Count == 1)
         {
@@ -488,39 +488,64 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
             {
                 if (beam.Any(b => b.Score >= 900_000)) break;
 
-                var nextCandidates = new List<BeamItem>(_beamWidth * 4);
+                // Keep the best ending for each root and only the active frontier.
+                // Retain first-seen order for ties and count every child for seed derivation.
+                var finished = new OrderedDictionary<int, BeamItem>();
+                var firstPosition = new Dictionary<long, int>();
+                var active = new Dictionary<long, BeamItem>();
+                var rank = new SortedSet<(double Score, int ReversePosition, long Key)>();
+                int candidateCount = 0;
                 foreach (var node in beam)
                 {
                     if (node.TurnEnded)
                     {
-                        nextCandidates.Add(node);
+                        AddFinished(node);
+                        candidateCount++;
                         continue;
                     }
 
                     var children = StepAndBranchAll(node.State, node.Runner, me, summary,
-                        Seeds.Combine(wSeed, depth * 131 + nextCandidates.Count), maxChoiceBranches: 2);
+                        Seeds.Combine(wSeed, depth * 131 + candidateCount), maxChoiceBranches: 2);
                     foreach (var ch in children)
                     {
                         double sc = EvaluateState(ch.State, me, summary, ch.TurnEnded, depth);
-                        nextCandidates.Add(new BeamItem(ch.State, ch.Runner, node.RootMacroIdx, sc, ch.TurnEnded, depth));
+                        var item = new BeamItem(ch.State, ch.Runner, node.RootMacroIdx, sc, ch.TurnEnded, depth);
+                        if (item.TurnEnded) AddFinished(item);
+                        else AddActive(item);
+                        candidateCount++;
                     }
                 }
+                beam = finished.Values.Concat(rank.Reverse().Select(x => active[x.Key])).ToList();
 
-                var finishedBestPerRoot = nextCandidates
-                    .Where(x => x.TurnEnded)
-                    .GroupBy(x => x.RootMacroIdx)
-                    .Select(g => g.MaxBy(x => x.Score))
-                    .ToList();
+                void AddFinished(BeamItem item)
+                {
+                    if (!finished.TryGetValue(item.RootMacroIdx, out var previous)
+                        || item.Score.CompareTo(previous.Score) > 0)
+                        finished[item.RootMacroIdx] = item;
+                }
 
-                var activeTop = nextCandidates
-                    .Where(x => !x.TurnEnded)
-                    .GroupBy(x => ComputeTranspositionKey(x.State, me))
-                    .Select(g => g.MaxBy(x => x.Score))
-                    .OrderByDescending(x => x.Score)
-                    .Take(_beamWidth)
-                    .ToList();
-
-                beam = finishedBestPerRoot.Concat(activeTop).ToList();
+                void AddActive(BeamItem item)
+                {
+                    if (_beamWidth == 0) return;
+                    long key = ComputeTranspositionKey(item.State, me);
+                    firstPosition.TryAdd(key, candidateCount);
+                    int reversePosition = -firstPosition[key];
+                    var entry = (item.Score, reversePosition, key);
+                    if (active.TryGetValue(key, out var previous))
+                    {
+                        if (item.Score.CompareTo(previous.Score) <= 0) return;
+                        rank.Remove((previous.Score, reversePosition, key));
+                    }
+                    else if (rank.Count == _beamWidth)
+                    {
+                        var worst = rank.Min;
+                        if (entry.CompareTo(worst) <= 0) return;
+                        rank.Remove(worst);
+                        active.Remove(worst.Key);
+                    }
+                    rank.Add(entry);
+                    active[key] = item;
+                }
             }
 
             for (int i = 0; i < beam.Count; i++)
@@ -608,11 +633,10 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
     private sealed record BeamItem(BattleState State, MatchRunner Runner, int RootMacroIdx, double Score, bool TurnEnded, int Depth);
 
     /// <summary>单遍克隆推进并展开第一层抉择分支（消除先探测再重跑的双倍克隆开销）。</summary>
-    private List<BranchedStep> StepAndBranchAll(BattleState state, MatchRunner runner, int me,
+    private IEnumerable<BranchedStep> StepAndBranchAll(BattleState state, MatchRunner runner, int me,
         DeckSemanticSummary summary, int seed, int maxChoiceBranches)
     {
-        var results = new List<BranchedStep>(12);
-        if (!IsRunnerIdle(runner)) return results;
+        if (!IsRunnerIdle(runner)) yield break;
 
         var actions = Arena.SmartLegalActions(runner, capForFixedPolicy: false);
         // 同名同费手牌并不等价：sv2-01 的《威廉》《暴风破》《符文剑操控师》《做作业啦！》等在魔力增幅后
@@ -638,7 +662,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
             var rootKey = ActionKey.From(act);
             var st1 = state.CloneFastExact(Seeds.Combine(seed, aIdx * 17 + 3));
             var rn1 = MatchRunner.AttachPlaying(st1, runner);
-            var clonedAct = ResolveAction(Arena.SmartLegalActions(rn1, capForFixedPolicy: false), rootKey);
+            var clonedAct = RebindExactAction(rn1, act, rootKey);
             if (clonedAct == null || !rn1.Execute(clonedAct)) continue;
 
             if (rn1.PendingChoice is not { } firstPrompt || rn1.Phase == MatchPhase.Finished)
@@ -646,7 +670,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
                 if (IsRunnerIdle(rn1) || rn1.Phase == MatchPhase.Finished)
                 {
                     bool ended = rn1.Phase == MatchPhase.Finished || rootKey.Kind == PlayerActionKind.EndTurn || rn1.ActivePlayer != me;
-                    results.Add(new BranchedStep(new MacroMovePlan(rootKey, Array.Empty<int[]>()), st1, rn1, ended));
+                    yield return new BranchedStep(new MacroMovePlan(rootKey, Array.Empty<int[]>()), st1, rn1, ended);
                 }
                 continue;
             }
@@ -671,7 +695,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
                 {
                     stBranch = state.CloneFastExact(Seeds.Combine(seed, aIdx * 97 + o + 50));
                     rnBranch = MatchRunner.AttachPlaying(stBranch, runner);
-                    var reAct = ResolveAction(Arena.SmartLegalActions(rnBranch, capForFixedPolicy: false), rootKey);
+                    var reAct = RebindExactAction(rnBranch, act, rootKey);
                     if (reAct == null || !rnBranch.Execute(reAct) || rnBranch.PendingChoice == null) continue;
                     if (!rnBranch.SubmitChoice(rnBranch.PendingChoice.ChoiceId, options[o]) && rnBranch.Phase != MatchPhase.Finished)
                         continue;
@@ -703,12 +727,10 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
                 if (rnBranch.Vm.Status != VmStatus.Faulted && (IsRunnerIdle(rnBranch) || rnBranch.Phase == MatchPhase.Finished))
                 {
                     bool ended = rnBranch.Phase == MatchPhase.Finished || rootKey.Kind == PlayerActionKind.EndTurn || rnBranch.ActivePlayer != me;
-                    results.Add(new BranchedStep(new MacroMovePlan(rootKey, plannedSeq), stBranch, rnBranch, ended));
+                    yield return new BranchedStep(new MacroMovePlan(rootKey, plannedSeq), stBranch, rnBranch, ended);
                 }
             }
         }
-
-        return results;
     }
 
     private bool ExecuteMacroPlan(MatchRunner simRunner, MacroMovePlan plan, DeckSemanticSummary summary)
@@ -1104,6 +1126,21 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
     {
         foreach (var c in plan.PreferredChoices)
             _queuedChoices.Enqueue(c);
+    }
+
+    private static PlayerAction RebindExactAction(MatchRunner clone, PlayerAction action, ActionKey key)
+    {
+        RuntimeEntity Find(RuntimeEntity entity) => entity == null
+            ? null : clone.State.GetLive(entity.EntityId, entity.EntrySerial);
+
+        var subject = Find(action.Subject);
+        var target = Find(action.Target);
+        var materials = action.Materials?.Select(Find).ToArray();
+        if ((action.Subject != null && subject == null) || (action.Target != null && target == null)
+            || (materials != null && materials.Any(material => material == null)))
+            return ResolveAction(Arena.SmartLegalActions(clone, capForFixedPolicy: false), key);
+
+        return new PlayerAction { Kind = action.Kind, Subject = subject, Target = target, Materials = materials };
     }
 
     private static PlayerAction ResolveAction(IReadOnlyList<PlayerAction> legal, ActionKey key)

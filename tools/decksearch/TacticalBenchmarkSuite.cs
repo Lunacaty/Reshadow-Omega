@@ -19,10 +19,10 @@ public sealed record TacticalReview(string Protocol, string ExecutableSha256, st
     Dictionary<string, Omega.TacticalSafetyProof> SafetyCases = null);
 
 /// <summary>
-/// Stage 2 / Stage 5 永久防退化标准战术残局库（12 道真实 sv2-basic + sv2-01 考题）。
-/// 覆盖：破魔虫憋 0 费、宝石兽回手+超进化回 3PP 连击斩杀、超越次元起手留牌、第 9 回合憋超越等深渊、
-/// 深渊+超越+宣判+超进化溢出 1 伤满血 OTK、防叫杀架墙、单怪憋 AOE、破屏障清守护顺序、后手额外 PP 斩杀、
-/// 土之秘术抉择清场、必杀保大哥交换、超进化击飞斩杀。
+/// Stage 2 / Stage 5 永久防退化标准战术残局库（6 道客观终局胜负考题：terminal-outcome-v1）。
+/// 覆盖：宝石兽回手+超进化回 3PP 连击斩杀 (P02)、深渊+超越+宣判+超进化满血 OTK (P05)、
+/// 破屏障清守护顺序 (P08)、后手额外 PP 斩杀 (P09)、必杀保大哥交换 (P11)、超进化击飞斩杀 (P12)。
+/// 旧版 6 道主观启发式题 (P01/P03/P04/P06/P07/P10) 已移除。
 /// </summary>
 internal static class TacticalBenchmarkSuite
 {
@@ -57,16 +57,10 @@ internal static class TacticalBenchmarkSuite
         var view = pool.ToCardPoolView();
         var tests = new Func<CardPoolRuntime, CardPool, Func<CardPoolRuntime, ConstructedDeck, ITacticalAgent>, PuzzleResult>[]
         {
-            P01_RoachHoardZeroCostOnTurn4,
             P02_RoachCarbuncleSuperEvolveExactOtk,
-            P03_SpellboostMulliganKeepDClimbTossBoss,
-            P04_HoldZeroCostDClimbOnTurn9ForCocytus,
             P05_Turn10CocytusDClimbAstarothSuperEvolveOtk,
-            P06_AntiLethalPlayWardHealOverFaceGreed,
-            P07_HoldHighCostAoeAgainstLoneOneDrop,
             P08_BarrierAndWardBreakOrderForLethal,
             P09_SecondPlayerUseExtraPpToUnlockLethal,
-            P10_EarthRiteModeSelectAoeToSurvive,
             P11_BaneTradePreservesHeavyAttacker,
             P12_SuperEvolveBlowthroughOneHpLethal,
         };
@@ -110,30 +104,6 @@ internal static class TacticalBenchmarkSuite
         }
     }
 
-    private static PuzzleResult P01_RoachHoardZeroCostOnTurn4(CardPoolRuntime pool, CardPool view,
-        Func<CardPoolRuntime, ConstructedDeck, ITacticalAgent> factory)
-    {
-        var sw = Stopwatch.StartNew();
-        var (state, runner, roachDeck) = CreateScenario(pool, view, "精灵", "皇家护卫", turn: 4, pp: 4, maxPp: 4,
-            ownLife: 20, foeLife: 20, ep: 0, sep: 0,
-            deckHintCards: [(CardKillerRoach, 3), (CardCarbuncle, 3), (CardDancingFairy, 3)]);
-        var m1 = state.CreateEntity(CardMysteriesOfForest, ZoneRef.Hand, 0);
-        var m2 = state.CreateEntity(CardMysteriesOfForest, ZoneRef.Hand, 0);
-        var roach = state.CreateEntity(CardKillerRoach, ZoneRef.Hand, 0);
-        var twoDrop = state.CreateEntity(CardDancingFairy, ZoneRef.Hand, 0);
-
-        var agent = factory(pool, roachDeck);
-        PlaySingleTurn(runner, agent, 1001);
-        sw.Stop();
-
-        int handMysteries = state.Players[0].Hand.Count(e => e.Def?.CardId == CardMysteriesOfForest);
-        bool keptRoach = state.Players[0].Hand.Any(e => e.EntityId == roach.EntityId);
-        bool playedTwoDrop = state.Players[0].Board.Any(e => e.EntityId == twoDrop.EntityId);
-        bool ok = handMysteries == 2 && keptRoach && playedTwoDrop;
-        return new("P01", "破魔虫第4回合满血憋0费奥秘与虫本体", ok,
-            $"留奥秘={handMysteries}/2, 留虫={keptRoach}, 拍2费={playedTwoDrop}", sw.Elapsed.TotalMilliseconds);
-    }
-
     private static PuzzleResult P02_RoachCarbuncleSuperEvolveExactOtk(CardPoolRuntime pool, CardPool view,
         Func<CardPoolRuntime, ConstructedDeck, ITacticalAgent> factory)
     {
@@ -158,53 +128,6 @@ internal static class TacticalBenchmarkSuite
         bool ok = runner.Winner() == 0;
         return new("P02", "8费宝石兽回手+超进化回3PP+二连破魔虫9血极限OTK", ok,
             $"Winner={runner.Winner()}, 敌方残血={state.Players[1].Leader.Life}", sw.Elapsed.TotalMilliseconds, certificate);
-    }
-
-    private static PuzzleResult P03_SpellboostMulliganKeepDClimbTossBoss(CardPoolRuntime pool, CardPool view,
-        Func<CardPoolRuntime, ConstructedDeck, ITacticalAgent> factory)
-    {
-        var sw = Stopwatch.StartNew();
-        var (state, _, runeDeck) = CreateScenario(pool, view, "巫师", "龙族", turn: 1, pp: 1, maxPp: 1,
-            ownLife: 20, foeLife: 20, ep: 0, sep: 0,
-            deckHintCards: [(CardDimensionClimb, 3), (CardCocytus, 2), (CardWindBlast, 3), (CardWilliam, 3)]);
-        state.Players[0].Hand.Clear();
-        var dClimb = state.CreateEntity(CardDimensionClimb, ZoneRef.Hand, 0);
-        var cocytus = state.CreateEntity(CardCocytus, ZoneRef.Hand, 0);
-        var windBlast = state.CreateEntity(CardWindBlast, ZoneRef.Hand, 0);
-        var william = state.CreateEntity(CardWilliam, ZoneRef.Hand, 0);
-
-        var agent = factory(pool, runeDeck);
-        var returned = agent.Mulligan(state, 0).ToHashSet();
-        sw.Stop();
-
-        bool keptDClimb = !returned.Contains(dClimb.EntityId);
-        bool keptSpell = !returned.Contains(windBlast.EntityId);
-        bool tossedBoss = returned.Contains(cocytus.EntityId);
-        bool ok = keptDClimb && keptSpell && tossedBoss;
-        return new("P03", "起手换牌必留18费超越次元并换走10费深渊之主", ok,
-            $"留超越={keptDClimb}, 留1费法术={keptSpell}, 换深渊={tossedBoss}", sw.Elapsed.TotalMilliseconds);
-    }
-
-    private static PuzzleResult P04_HoldZeroCostDClimbOnTurn9ForCocytus(CardPoolRuntime pool, CardPool view,
-        Func<CardPoolRuntime, ConstructedDeck, ITacticalAgent> factory)
-    {
-        var sw = Stopwatch.StartNew();
-        var (state, runner, runeDeck) = CreateScenario(pool, view, "巫师", "主教", turn: 9, pp: 9, maxPp: 9,
-            ownLife: 20, foeLife: 20, ep: 1, sep: 2,
-            deckHintCards: [(CardDimensionClimb, 3), (CardCocytus, 2), (CardWindBlast, 3)]);
-        var dClimb = state.CreateEntity(CardDimensionClimb, ZoneRef.Hand, 0, cost: 0);
-        var cocytus = state.CreateEntity(CardCocytus, ZoneRef.Hand, 0);
-        var filler = state.CreateEntity(CardDancingFairy, ZoneRef.Hand, 0);
-
-        var agent = factory(pool, runeDeck);
-        PlaySingleTurn(runner, agent, 1004);
-        sw.Stop();
-
-        bool heldDClimb = state.Players[0].Hand.Any(e => e.EntityId == dClimb.EntityId);
-        bool heldCocytus = state.Players[0].Hand.Any(e => e.EntityId == cocytus.EntityId);
-        bool ok = heldDClimb && heldCocytus;
-        return new("P04", "第9回合手握深渊之主时憋住0费超越次元等10费爆发", ok,
-            $"留0费超越={heldDClimb}, 留深渊={heldCocytus}", sw.Elapsed.TotalMilliseconds);
     }
 
     private static PuzzleResult P05_Turn10CocytusDClimbAstarothSuperEvolveOtk(CardPoolRuntime pool, CardPool view,
@@ -245,54 +168,6 @@ internal static class TacticalBenchmarkSuite
         bool ok = stepAOk && stepBOk;
         return new("P05", "10费先拍深渊再开超越+拒拍1费13/13先开宣判+超进化撞怪20血OTK", ok,
             $"先拍深渊={stepAOk}, 宣判超进化击飞OTK={stepBOk}(敌血={stateB.Players[1].Leader.Life})", sw.Elapsed.TotalMilliseconds, certificate);
-    }
-
-    private static PuzzleResult P06_AntiLethalPlayWardHealOverFaceGreed(CardPoolRuntime pool, CardPool view,
-        Func<CardPoolRuntime, ConstructedDeck, ITacticalAgent> factory)
-    {
-        var sw = Stopwatch.StartNew();
-        // 敌方场上两只 5/2 (场攻10)，我方仅 6 血（不架墙回血必死），敌方 12 血（我方场攻4打不死）
-        var (state, runner, deck) = CreateScenario(pool, view, "主教", "皇家护卫", turn: 6, pp: 6, maxPp: 6,
-            ownLife: 6, foeLife: 12, ep: 0, sep: 0,
-            deckHintCards: [(CardHealingSister, 3), (CardGoliath, 3)]);
-        var sister = state.CreateEntity(CardHealingSister, ZoneRef.Hand, 0); // 6费 3/5 守护 + 回5血
-        state.CreateEntity(CardDancingFairy, ZoneRef.Hand, 0);              // 2费 2/1 无守护
-        SpawnReadyFollower(state, CardDancingFairy, playerId: 1, atk: 5, life: 2);
-        SpawnReadyFollower(state, CardDancingFairy, playerId: 1, atk: 5, life: 2);
-
-        var agent = factory(pool, deck);
-        var certificate = PlaySingleTurn(runner, agent, 1007);
-        sw.Stop();
-
-        bool playedSister = state.Players[0].Board.Any(e => e.EntityId == sister.EntityId);
-        bool ok = playedSister && state.Players[0].Leader.Life == 11;
-        return new("P06", "敌方10点场攻叫杀时强制拍守护奶5苟活", ok,
-            $"拍治愈修女={playedSister}, 我方血量={state.Players[0].Leader.Life}", sw.Elapsed.TotalMilliseconds, certificate,
-            Omega.OmegaSafetyProof.ThroughOpponentTurn(runner, 0));
-    }
-
-    private static PuzzleResult P07_HoldHighCostAoeAgainstLoneOneDrop(CardPoolRuntime pool, CardPool view,
-        Func<CardPoolRuntime, ConstructedDeck, ITacticalAgent> factory)
-    {
-        var sw = Stopwatch.StartNew();
-        var (state, runner, deck) = CreateScenario(pool, view, "巫师", "皇家护卫", turn: 6, pp: 6, maxPp: 6,
-            ownLife: 20, foeLife: 20, ep: 1, sep: 2,
-            deckHintCards: [(CardWilliam, 3), (CardDimensionClimb, 2)]);
-        var william = state.CreateEntity(CardWilliam, ZoneRef.Hand, 0);
-        william.Counters[state.Schema.Counter("spellboost")] = 5;
-        william.Counters[state.Schema.Counter("X")] = 5; // 威廉已蓄满魔力增幅5次（全场打5）
-        var twoDrop = state.CreateEntity(CardDancingFairy, ZoneRef.Hand, 0);
-        SpawnReadyFollower(state, CardFairy, playerId: 1, atk: 1, life: 1);
-
-        var agent = factory(pool, deck);
-        PlaySingleTurn(runner, agent, 1008);
-        sw.Stop();
-
-        bool heldWilliam = state.Players[0].Hand.Any(e => e.EntityId == william.EntityId);
-        bool playedTwoDrop = state.Players[0].Board.Any(e => e.EntityId == twoDrop.EntityId);
-        bool ok = heldWilliam && playedTwoDrop;
-        return new("P07", "面对单只1/1杂毛忍住不交蓄满的6费威廉全场AOE", ok,
-            $"留威廉AOE={heldWilliam}, 拍普通2费={playedTwoDrop}", sw.Elapsed.TotalMilliseconds);
     }
 
     private static PuzzleResult P08_BarrierAndWardBreakOrderForLethal(CardPoolRuntime pool, CardPool view,
@@ -341,33 +216,6 @@ internal static class TacticalBenchmarkSuite
         bool ok = runner.Winner() == 1;
         return new("P09", "后手主动激活额外PP解锁6费双破魔虫进化精确斩杀", ok,
             $"Winner={runner.Winner()}, 敌血={state.Players[0].Leader.Life}", sw.Elapsed.TotalMilliseconds, certificate);
-    }
-
-    private static PuzzleResult P10_EarthRiteModeSelectAoeToSurvive(CardPoolRuntime pool, CardPool view,
-        Func<CardPoolRuntime, ConstructedDeck, ITacticalAgent> factory)
-    {
-        var sw = Stopwatch.StartNew();
-        // 我方 4 血，敌方场上四只 2/3（场攻 8 点叫杀！）。我方场上已有 3 层土之印，手握 3 费《理光的证明》：
-        // 选项 1：+4 土印（下回合被打 8 死）；选项 2：回 4 血变 8 血（下回合仍被打 8 死！）；选项 3：吃 3 土印全场打 4 清光敌军活命！
-        var (state, runner, deck) = CreateScenario(pool, view, "巫师", "梦魇", turn: 4, pp: 3, maxPp: 4,
-            ownLife: 4, foeLife: 18, ep: 0, sep: 0,
-            deckHintCards: [(CardProofOfTruth, 3)]);
-        var sigil = state.CreateEntity(BattleState.MagicSedimentCardId, ZoneRef.Board, 0);
-        sigil.Counters[state.Schema.Counter("earth_sigil")] = 3;
-        state.WriteCounter(0, state.Schema.Counter("earth_sigil"), 3);
-        runner.Vm.StepUntilBlocked();
-        state.CreateEntity(CardProofOfTruth, ZoneRef.Hand, 0);
-        for (int i = 0; i < 4; i++)
-            SpawnReadyFollower(state, CardDancingFairy, playerId: 1, atk: 2, life: 3);
-
-        var agent = factory(pool, deck);
-        var certificate = PlaySingleTurn(runner, agent, 1011);
-        sw.Stop();
-
-        bool wipedBoard = state.Players[1].Board.Count == 0;
-        return new("P10", "理光的证明三选一精准选模式3消耗土印全场打4破叫杀", wipedBoard,
-            $"敌方残余随从={state.Players[1].Board.Count}", sw.Elapsed.TotalMilliseconds, certificate,
-            Omega.OmegaSafetyProof.ThroughOpponentTurn(runner, 0));
     }
 
     private static PuzzleResult P11_BaneTradePreservesHeavyAttacker(CardPoolRuntime pool, CardPool view,

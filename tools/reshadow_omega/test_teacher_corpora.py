@@ -26,7 +26,7 @@ class TeacherCorpusContracts(unittest.TestCase):
         rows["own_bag"][0, 0] = 1
         for name, kind in (("stage4_bootstrap.otraj", "bc"), ("stage4_tactical_drills.otraj", "tactical-drills")):
             path = source / name
-            path.write_bytes(b"OTRAJ003" + struct.pack("<qi", 1, 1) + rows.tobytes())
+            path.write_bytes(b"OTRAJ008" + struct.pack("<qi", 1, 1) + rows.tobytes())
             Path(str(path) + ".capture.json").write_text(json.dumps(dict(kind=kind, weights=None, bank=bank,
                 excluded=[104], excludedCores=[[101, 102]], decks=[dict(key="frozen-deck")], games=2, seed=919)))
         return source, rows
@@ -53,7 +53,7 @@ class TeacherCorpusContracts(unittest.TestCase):
             root = Path(directory)
             source, rows = self.fixture(root)
             rows["true_slot_cards"][0, 0] = 3
-            (source / "stage4_bootstrap.otraj").write_bytes(b"OTRAJ003" + struct.pack("<qi", 1, 1) + rows.tobytes())
+            (source / "stage4_bootstrap.otraj").write_bytes(b"OTRAJ008" + struct.pack("<qi", 1, 1) + rows.tobytes())
             with self.assertRaisesRegex(ValueError, "contains a held-out card or core"):
                 qualify(source, 123, root / "invalid")
 

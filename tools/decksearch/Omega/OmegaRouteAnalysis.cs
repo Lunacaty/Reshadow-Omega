@@ -212,7 +212,7 @@ internal static class OmegaRouteAnalysis
     {
         int viewer = runner.ActivePlayer;
         var legal = Arena.SmartLegalActions(runner);
-        var paginated = encoder.EncodeMainPhasePaginated(runner, legal, viewer, maxPages: 0);
+        var paginated = encoder.EncodeMainPhasePaginated(runner, legal, viewer, includeCanonicalKeys: true);
         var rootEval = OmegaActionAudit.EvaluatePaginated(inferencer, paginated);
         ulong rootHash = OmegaHistoryPilot.ComputePublicStateHash(runner.State, viewer);
 

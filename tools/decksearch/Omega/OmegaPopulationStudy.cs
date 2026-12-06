@@ -52,12 +52,13 @@ internal static class OmegaPopulationStudy
         for (int cell = 0; cell < cells.Length; cell++) samples[cell] = new double?[pairsPerCell];
         int invalidMatrix = 0;
         var initialCache = new ConcurrentDictionary<(string A, string B), List<double>>();
+        var initialBelief = new OpponentRosterBelief(entries);
         OmegaPairEvaluation.Run(pools, encoder, profiles, net, initialJobs, 0, 900, initialCache,
             evidenceRoot, "initial-matrix", ref invalidMatrix, default, onBlock: block =>
         {
             samples[block.Index / pairsPerCell][block.Index % pairsPerCell] = block.Winners.All(Valid)
                 ? block.Winners.Average(Score) : null;
-        });
+        }, rosterBelief: initialBelief);
         var matrix = Matrix(null);
         var equilibrium = matrix == null ? null : MetaEcologySolver.Solve(slots, matrix);
         var bootstrap = new List<EcologyEquilibrium>();
@@ -97,7 +98,11 @@ internal static class OmegaPopulationStudy
                     return new OmegaScheduleBlock(g, seeds[g], selected[p0].Key, selected[p1].Key,
                         selected[p0].Deck.LeaderClan, selected[p1].Deck.LeaderClan);
                 }).ToArray();
-                var roundInputs = new { repeat, round, schedule, rosters = selected.Select(OmegaEvidence.DescribeDeck).ToArray() };
+                // Build live Bayesian meta belief from this round's empirical population deck distribution (strictly public prior).
+                var roundBelief = new OpponentRosterBelief(selected
+                    .GroupBy(c => c.Key, StringComparer.Ordinal)
+                    .Select(g => (g.First(), (double)g.Count() / selected.Length)));
+                var roundInputs = new { repeat, round, schedule, rosters = selected.Select(OmegaEvidence.DescribeDeck).ToArray(), metaBelief = roundBelief.Snapshot() };
                 string roundDirectory = Path.Combine(evidenceRoot, "rounds", $"{repeat:D4}-{round:D6}", OmegaEvidence.Fingerprint(roundInputs));
                 using var journal = new OmegaDuelJournal(roundDirectory, OmegaEvidence.Fingerprint(roundInputs), gamesPerBlock: 1);
                 OmegaResearchRun.WriteJson(Path.Combine(roundDirectory, "inputs.json"), roundInputs);
@@ -111,7 +116,7 @@ internal static class OmegaPopulationStudy
                         if (block == null)
                         {
                             var watch = Stopwatch.StartNew();
-                            int winner = await Play(w, selected[p0], selected[p1], seeds[g], first).ConfigureAwait(false);
+                            int winner = await Play(w, selected[p0], selected[p1], seeds[g], first, roundBelief).ConfigureAwait(false);
                             block = new(g, seeds[g], selected[p0].Key, selected[p1].Key,
                                 schedule[g].ClanA, schedule[g].ClanB, [winner], watch.Elapsed.TotalSeconds);
                             journal.Commit(block);
@@ -168,10 +173,10 @@ internal static class OmegaPopulationStudy
             return data;
         }
 
-        async Task<int> Play(int w, Candidate a, Candidate b, int matchSeed, int first)
+        async Task<int> Play(int w, Candidate a, Candidate b, int matchSeed, int first, OpponentRosterBelief metaBelief = null)
         {
-            var p0 = new GumbelSearchPilot(pools[w], encoder, net, a.Deck, simulationBudget: 0, enableExactLethalVerifier: false);
-            var p1 = new GumbelSearchPilot(pools[w], encoder, net, b.Deck, simulationBudget: 0, enableExactLethalVerifier: false);
+            var p0 = new GumbelSearchPilot(pools[w], encoder, net, a.Deck, simulationBudget: 0, enableExactLethalVerifier: false, rosterBelief: metaBelief);
+            var p1 = new GumbelSearchPilot(pools[w], encoder, net, b.Deck, simulationBudget: 0, enableExactLethalVerifier: false, rosterBelief: metaBelief);
             var result = await OmegaTrainingPipeline.PlayAndRecordMatchAsync(pools[w], views[w], null, a, b, p0, p1, matchSeed, first).ConfigureAwait(false);
             return result.Winner;
         }

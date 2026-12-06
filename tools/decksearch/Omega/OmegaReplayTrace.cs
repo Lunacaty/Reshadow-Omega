@@ -136,7 +136,7 @@ internal sealed class OmegaReplayTrace
         return winner;
     }
 
-    private sealed class ReplayAgent(OmegaReplayEvent[] events) : ITacticalAgent, IOmegaOpeningReplay
+    internal sealed class ReplayAgent(OmegaReplayEvent[] events) : ITacticalAgent, IOmegaOpeningReplay
     {
         private int _cursor;
         internal bool Complete => _cursor == events.Length;

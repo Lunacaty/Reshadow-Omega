@@ -331,7 +331,7 @@ internal static class Stage1SelfTest
         if (turnDrawView == null || turnDrawView.SpellboostCountReceived != 1)
             throw new InvalidOperationException($"敌方回合初新抽手牌漏记同回合后续法术增幅：got sb={turnDrawView?.SpellboostCountReceived ?? -1}");
 
-        // 验证公开衍生置入手牌（如《妖精召集令》10111310 生成 2 张《妖精》90011110）被零透视合法识别为 GeneratedOrTutor + KnownCardId，并在信念决定化中完整保留而非篡改为构筑卡
+        // 验证公开衍生置入手牌保持 Generated 来源和已知卡号。
         var convState = runtime.CreateBattleState(4245, view, loadInstalledContent: false, captureBattleLogs: false);
         var convRunner = new MatchRunner(convState);
         var convTracker = new PublicHandTracker(viewerPlayerId: 0);
@@ -345,7 +345,7 @@ internal static class Stage1SelfTest
         convRunner.Execute(playConv);
         while (convRunner.PendingChoice is { } cp) convRunner.SubmitChoice(cp.ChoiceId, cp.Candidates.Take(cp.MinSelect).ToArray());
         var convViews = convTracker.SnapshotHandViews(convState);
-        var pinnedFairies = convViews.Where(v => v.Origin == HandSlotOrigin.GeneratedOrTutor && v.KnownCardId == 90011110).ToArray();
+        var pinnedFairies = convViews.Where(v => v.Origin == HandSlotOrigin.Generated && v.KnownCardId == 90011110).ToArray();
         if (pinnedFairies.Length != 2)
             throw new InvalidOperationException($"公开衍生手牌追踪失败：期望识别 2 张妖精 (90011110)，实测 {pinnedFairies.Length} 张。");
         var convSlotBeliefs = pinnedFairies
@@ -1289,12 +1289,16 @@ internal static class Stage1SelfTest
 
     internal static string FindGameRoot()
     {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null)
+        foreach (string start in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
         {
-            if (File.Exists(Path.Combine(dir.FullName, "ShadowverseFan.csproj")))
-                return dir.FullName;
-            dir = dir.Parent;
+            for (var dir = new DirectoryInfo(start); dir != null; dir = dir.Parent)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "ShadowverseFan.csproj")))
+                    return dir.FullName;
+                string nestedGame = Path.Combine(dir.FullName, "game");
+                if (File.Exists(Path.Combine(nestedGame, "ShadowverseFan.csproj")))
+                    return nestedGame;
+            }
         }
         return Path.GetFullPath("game");
     }

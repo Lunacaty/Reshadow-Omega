@@ -28,7 +28,7 @@ def _tiny_bank(num_cards: int = 8) -> dict:
 
 class TestAudit232Regressions(unittest.TestCase):
     def test_v32_constants_persistent_tree_buffers_and_rnetv214(self):
-        self.assertEqual(FEAT_DIM, 40)
+        self.assertEqual(FEAT_DIM, 56)
         self.assertEqual(MAX_TOKENS, 64)
         bank = _tiny_bank(8)
         m = ReshadowOmegaModel(bank, d_model=32, n_heads=4, n_layers=2)
@@ -41,7 +41,7 @@ class TestAudit232Regressions(unittest.TestCase):
             rnet = os.path.join(td, "v32.rnet")
             m.export_rnet(rnet)
             with open(rnet, "rb") as f:
-                self.assertEqual(f.read(8), b"RNETv215")
+                self.assertEqual(f.read(8), b"RNETv220")
 
     def test_muon_excludes_ada_proj_and_guards_near_zero_grad(self):
         bank = _tiny_bank(8)
@@ -73,16 +73,17 @@ class TestAudit232Regressions(unittest.TestCase):
         adv_sorted, _ = compute_gae_advantages(ep[perm], pl[perm], v[perm], rew[perm], ok[perm], step_indices=step_idx[perm])
         self.assertTrue(torch.allclose(adv_unsorted[perm], adv_sorted, atol=1e-6))
 
-    def test_pfsp_without_replacement_and_elo_update(self):
+    def test_pfsp_without_replacement_and_difficulty_update(self):
         lg = PfspLeague()
         for i in range(4):
             lg.register(f"opp_{i}", f"/tmp/opp_{i}.rnet", role="historical")
         picked = lg.sample_opponents(3, seed=7)
         self.assertEqual(len(picked), 3)
         self.assertEqual(len({o.opponent_id for o in picked}), 3)
-        old_elo = lg.opponents["opp_0"].elo
         lg.record_result("opp_0", 0.9, games=10)
-        self.assertLess(lg.opponents["opp_0"].elo, old_elo)
+        probs = lg.sampling_probabilities()
+        self.assertLess(probs["opp_0"], probs["opp_1"])
+        self.assertGreaterEqual(min(probs.values()), 0.05 / len(probs))
 
     def test_surrogate_one_hot_clan_features(self):
         bank = _tiny_bank(8)

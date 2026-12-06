@@ -13,9 +13,34 @@ internal sealed record OmegaRosterWorld(string Roster, ImmutableDictionary<int, 
     ImmutableArray<OmegaParticleCard> Top = default, ImmutableArray<OmegaParticleCard> Bottom = default, string Style = "frozen-policy")
 {
     private static readonly ConditionalWeakTable<OmegaRosterWorld, string> Keys = new();
-    internal string Key => Keys.GetValue(this, static world => JsonSerializer.Serialize(new { world.Roster, world.Epoch, world.Style,
-        Deck = world.Deck.OrderBy(x => x.Card).ThenBy(x => x.Origin).ThenBy(x => x.Epoch).ToArray(), Top = world.KnownTop, Bottom = world.KnownBottom,
-        Hand = world.Hand.OrderBy(x => x.Key).ToArray(), Departed = world.Departed.OrderBy(x => x.Key).ToArray() }));
+    internal string Key => Keys.GetValue(this, static world =>
+    {
+        var sb = new System.Text.StringBuilder(256);
+        sb.Append(world.Roster).Append('|').Append(world.Epoch).Append('|').Append(world.Style).Append("|D:");
+        var deckArr = world.Deck.ToArray();
+        Array.Sort(deckArr, static (a, b) =>
+        {
+            int c = a.Card.CompareTo(b.Card);
+            if (c != 0) return c;
+            c = a.Origin.CompareTo(b.Origin);
+            return c != 0 ? c : a.Epoch.CompareTo(b.Epoch);
+        });
+        for (int i = 0; i < deckArr.Length; i++)
+            sb.Append(deckArr[i].Card).Append('.').Append((int)deckArr[i].Origin).Append('.').Append(deckArr[i].Epoch).Append(',');
+        sb.Append("|T:");
+        foreach (var t in world.KnownTop)
+            sb.Append(t.Card).Append('.').Append((int)t.Origin).Append('.').Append(t.Epoch).Append(',');
+        sb.Append("|B:");
+        foreach (var b in world.KnownBottom)
+            sb.Append(b.Card).Append('.').Append((int)b.Origin).Append('.').Append(b.Epoch).Append(',');
+        sb.Append("|H:");
+        foreach (var kv in world.Hand.OrderBy(static x => x.Key, StringComparer.Ordinal))
+            sb.Append(kv.Key).Append('=').Append(kv.Value.Card).Append('.').Append((int)kv.Value.Origin).Append('.').Append(kv.Value.Epoch).Append('.').Append(kv.Value.DrawEpoch).Append(',');
+        sb.Append("|P:");
+        foreach (var kv in world.Departed.OrderBy(static x => x.Key, StringComparer.Ordinal))
+            sb.Append(kv.Key).Append('=').Append(kv.Value.Card).Append('.').Append((int)kv.Value.Origin).Append('.').Append(kv.Value.Epoch).Append(',');
+        return sb.ToString();
+    });
     internal ImmutableArray<OmegaParticleCard> KnownTop => Top.IsDefault ? [] : Top;
     internal ImmutableArray<OmegaParticleCard> KnownBottom => Bottom.IsDefault ? [] : Bottom;
     internal int DeckCount => Deck.Length + KnownTop.Length + KnownBottom.Length;

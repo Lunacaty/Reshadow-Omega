@@ -31,13 +31,15 @@ def gpu_slice(role, synchronize=None, directory=None):
     other = "learning" if role == "inference" else "inference"
     quotas = {"inference": 3, "learning": 1}
     started = time.monotonic()
-    waiting = time.perf_counter()
     try:
         with (root / "lease.lock").open("a+") as lease:
             while True:
                 fcntl.flock(lease, fcntl.LOCK_EX)
                 state_path = root / "state.json"
-                state = json.loads(state_path.read_text()) if state_path.exists() else {"role": role, "batches": 0}
+                try:
+                    state = json.loads(state_path.read_text()) if state_path.exists() else {"role": role, "batches": 0}
+                except (OSError, json.JSONDecodeError):
+                    state = {"role": role, "batches": 0}
                 pending_other = False
                 for pending in root.glob(other + ".*.pending"):
                     try:
@@ -45,31 +47,31 @@ def gpu_slice(role, synchronize=None, directory=None):
                         pending_other = True
                     except ProcessLookupError:
                         pending.unlink(missing_ok=True)
+                    except PermissionError:
+                        pending_other = True
                 if not pending_other or state["role"] != role or state["batches"] < quotas[role]:
                     break
                 fcntl.flock(lease, fcntl.LOCK_UN)
                 if time.monotonic() - started > 120:
                     raise TimeoutError("GPU microbatch lease has made no progress for 120 seconds")
                 time.sleep(.001)
-            acquired = time.perf_counter()
             _local.held = True
+            next_batches = state["batches"] + 1 if state["role"] == role else 1
             try:
                 try:
                     yield
                 finally:
-                    if synchronize is not None:
+                    if (
+                        synchronize is not None
+                        and next_batches >= quotas[role]
+                        and (pending_other or any(root.glob(other + ".*.pending")))
+                    ):
                         synchronize()
             finally:
                 _local.held = False
-                completed = time.perf_counter()
-                batches = state["batches"] + 1 if state["role"] == role else 1
                 temporary = root / "state.tmp"
-                temporary.write_text(json.dumps({"role": role, "batches": batches}))
+                temporary.write_text(json.dumps({"role": role, "batches": next_batches}))
                 os.replace(temporary, state_path)
-                with (root / "service.jsonl").open("a") as log:
-                    log.write(json.dumps({"pid": os.getpid(), "role": role,
-                        "waitingSeconds": acquired - waiting, "serviceSeconds": completed - acquired,
-                        "completedUnix": time.time()}) + "\n")
                 fcntl.flock(lease, fcntl.LOCK_UN)
     finally:
         request.unlink(missing_ok=True)

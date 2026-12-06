@@ -26,7 +26,7 @@ internal sealed class OmegaTrajectoryShards
     }
 
     internal int Restore(int index, int seed) => Restore(index, seed, _previous ?? output);
-    private static ReadOnlySpan<byte> Header => "OTRAJ003"u8;
+    private static ReadOnlySpan<byte> Header => "OTRAJ008"u8;
 
     private string PathFor(int index) => Path.Combine(_directory, $"{index:D8}.episode");
     private static long EpisodeId(int index, int seed) => ((long)seed << 32) | (uint)index;
@@ -34,6 +34,9 @@ internal sealed class OmegaTrajectoryShards
     private int RowWidth => 20 + 3 * cards +
         OmegaEncoder.MaxEntityTokens * (5 + 4 * OmegaEncoder.EntityFeatureDim) +
         OmegaEncoder.MaxActions * (8 + 4 * OmegaEncoder.ActionFeatureDim);
+    private int LegacyRowWidth => RowWidth - sizeof(float) * (
+        OmegaEncoder.MaxEntityTokens * (OmegaEncoder.EntityFeatureDim - OmegaEncoder.LegacyEntityFeatureDim) +
+        OmegaEncoder.MaxActions * (OmegaEncoder.ActionFeatureDim - OmegaEncoder.LegacyActionFeatureDim));
 
     internal int Restore(int index, int seed, string previousOutput)
     {
@@ -60,8 +63,11 @@ internal sealed class OmegaTrajectoryShards
         reader.ReadExactly(prefix);
         long id = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(prefix.AsSpan(8));
         int rows = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(prefix.AsSpan(16));
-        if ((!prefix.AsSpan(0, 8).SequenceEqual(Header) && !prefix.AsSpan(0, 8).SequenceEqual("OTRAJ002"u8)) || id != expectedId ||
-            rows <= 0 || reader.Length != 20 + (long)rows * RowWidth)
+        var magic = prefix.AsSpan(0, 8);
+        bool current = magic.SequenceEqual(Header);
+        bool legacy = magic.SequenceEqual("OTRAJ002"u8) || magic.SequenceEqual("OTRAJ003"u8);
+        if ((!current && !legacy) || id != expectedId || rows <= 0 ||
+            (reader.Length != 20 + (long)rows * RowWidth && (!legacy || reader.Length != 20 + (long)rows * LegacyRowWidth)))
             throw new InvalidDataException($"Corrupt trajectory shard: {reader.Name}");
         return rows;
     }
@@ -86,12 +92,38 @@ internal sealed class OmegaTrajectoryShards
         return true;
     }
 
+    private void ExpandLegacyRow(ReadOnlySpan<byte> source, Span<byte> target)
+    {
+        const int entities = OmegaEncoder.MaxEntityTokens;
+        const int actions = OmegaEncoder.MaxActions;
+        const int origin = 4 + 3 * entities;
+        const int oldEntity = sizeof(float) * OmegaEncoder.LegacyEntityFeatureDim;
+        const int newEntity = sizeof(float) * OmegaEncoder.EntityFeatureDim;
+        const int oldAction = sizeof(float) * OmegaEncoder.LegacyActionFeatureDim;
+        const int newAction = sizeof(float) * OmegaEncoder.ActionFeatureDim;
+        int middle = 2 * cards + 3 * actions;
+        int oldActionStart = origin + entities * oldEntity + middle;
+        int newActionStart = origin + entities * newEntity + middle;
+        source[..origin].CopyTo(target);
+        for (int token = 0; token < entities; token++)
+            source.Slice(origin + token * oldEntity, oldEntity).CopyTo(target[(origin + token * newEntity)..]);
+        source.Slice(origin + entities * oldEntity, middle).CopyTo(target[(origin + entities * newEntity)..]);
+        for (int action = 0; action < actions; action++)
+            source.Slice(oldActionStart + action * oldAction, oldAction).CopyTo(target[(newActionStart + action * newAction)..]);
+        source[(oldActionStart + actions * oldAction)..].CopyTo(target[(newActionStart + actions * newAction)..]);
+    }
+
     private bool ExposesExcludedCore(TrajectoryStepRecord row)
     {
         if (_excludedCores.Length == 0) return false;
         var ours = row.Obs.OwnDeckBag.Select((count, card) => (count, card)).Where(x => x.count > 0).Select(x => x.card).ToHashSet();
         var foe = row.TrueOpponentHiddenBag.Select((count, card) => (count, card)).Where(x => x.count > 0).Select(x => x.card).ToHashSet();
         foreach (var x in row.Obs.ObservedOppBag.Select((count, card) => (count, card))) if (x.count > 0) foe.Add(x.card);
+        for (int slot = 0; slot < 4; slot++)
+        {
+            int card = (int)row.Obs.EntityFeatures[OmegaEncoder.CemeteryFeatureStart + slot] - 1;
+            if (card >= 0) (slot < 2 ? ours : foe).Add(card);
+        }
         for (int token = 0; token < OmegaEncoder.MaxEntityTokens; token++)
         {
             int card = row.Obs.CardIndices[token];
@@ -119,7 +151,7 @@ internal sealed class OmegaTrajectoryShards
                 byte[] content = _buffer.ToArray();
                 System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(content.AsSpan(8), EpisodeId(index, seed));
                 int rows = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(content.AsSpan(16));
-                if (rows < 1 || content.Length != 20 + rows * owner.RowWidth)
+                if (rows < 1 || content.Length != 20L + (long)rows * owner.RowWidth)
                     throw new InvalidDataException("Tactical template must commit exactly one complete episode.");
                 Atomic(owner.PathFor(index), stream => stream.Write(content));
             }
@@ -141,18 +173,25 @@ internal sealed class OmegaTrajectoryShards
                 if (!File.Exists(path)) continue;
                 using var reader = File.OpenRead(path);
                 long id = EpisodeId(index, Seeds.Combine(baseSeed, index));
-                ReadFrame(reader, prefix, id);
+                int rows = ReadFrame(reader, prefix, id);
                 if (!episodeIds.Add(id)) throw new InvalidDataException($"Duplicate episode seed: {id}");
                 stream.Write(prefix.AsSpan(8));
-                if (prefix.AsSpan(0, 8).SequenceEqual("OTRAJ002"u8))
+                bool originalFlags = prefix.AsSpan(0, 8).SequenceEqual("OTRAJ002"u8);
+                bool compact = reader.Length == 20 + (long)rows * LegacyRowWidth;
+                if (originalFlags || compact)
                 {
-                    var row = new byte[RowWidth];
+                    var row = new byte[compact ? LegacyRowWidth : RowWidth];
+                    var expanded = compact ? new byte[RowWidth] : row;
                     while (reader.Position < reader.Length)
                     {
                         reader.ReadExactly(row);
-                        row[3] |= 4;
-                        if ((row[3] >> 4) == (byte)LabelSource.TacticalDrill) row[3] |= 8;
-                        stream.Write(row);
+                        if (originalFlags)
+                        {
+                            row[3] |= 4;
+                            if ((row[3] >> 4) == (byte)LabelSource.TacticalDrill) row[3] |= 8;
+                        }
+                        if (compact) ExpandLegacyRow(row, expanded);
+                        stream.Write(expanded);
                     }
                 }
                 else reader.CopyTo(stream);

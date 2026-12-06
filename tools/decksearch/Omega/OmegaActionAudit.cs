@@ -100,14 +100,36 @@ internal static class OmegaActionAudit
     public static string CanonicalActionKey(PlayerAction act, BattleState state)
     {
         int subjId = act.Subject?.EntityId ?? -1;
+        int subjCardId = act.Subject?.Def?.CardId ?? -1;
         int targId = act.Target?.EntityId ?? -1;
         int cost = act.Subject != null && state != null ? state.EffectiveCost(act.Subject) : -1;
         if (act.Materials is { Count: > 0 })
         {
-            var mats = act.Materials.Select(m => m.EntityId).OrderBy(id => id);
-            return $"{(int)act.Kind}:{subjId}:{targId}:c{cost}:m{string.Join(',', mats)}";
+            var mats = act.Materials.Select(m => $"{m.EntityId}#{m.Def?.CardId ?? -1}").OrderBy(id => id, StringComparer.Ordinal);
+            return $"{(int)act.Kind}:{subjId}#{subjCardId}:{targId}:c{cost}:m{string.Join(',', mats)}";
         }
-        return $"{(int)act.Kind}:{subjId}:{targId}:c{cost}";
+        return $"{(int)act.Kind}:{subjId}#{subjCardId}:{targId}:c{cost}";
+    }
+
+    /// <summary>
+    /// 265.md §3.2.7：对手 IS-MCTS 动态节点动作键。暗手起源动作去掉跨决定化世界漂移的 EntityId，
+    /// 按 (Kind, CardId, Cost, TargetKey, MaterialCardIds) 规范化，消除重复动作边与重复策略推理。
+    /// </summary>
+    public static string CanonicalOpponentActionKey(PlayerAction act, BattleState state)
+    {
+        int subjCardId = act.Subject?.Def?.CardId ?? -1;
+        bool subjHiddenHand = act.Subject?.Zone == ZoneRef.Hand;
+        int subjId = subjHiddenHand ? -2 : (act.Subject?.EntityId ?? -1);
+        bool targHiddenHand = act.Target?.Zone == ZoneRef.Hand;
+        int targId = targHiddenHand ? -(act.Target?.Def?.CardId ?? 2) : (act.Target?.EntityId ?? -1);
+        int cost = act.Subject != null && state != null ? state.EffectiveCost(act.Subject) : -1;
+        if (act.Materials is { Count: > 0 })
+        {
+            var mats = act.Materials.Select(m => m.Zone == ZoneRef.Hand ? $"h#{m.Def?.CardId ?? -1}" : $"{m.EntityId}#{m.Def?.CardId ?? -1}")
+                .OrderBy(id => id, StringComparer.Ordinal);
+            return $"{(int)act.Kind}:{subjId}#{subjCardId}:{targId}:c{cost}:m{string.Join(',', mats)}";
+        }
+        return $"{(int)act.Kind}:{subjId}#{subjCardId}:{targId}:c{cost}";
     }
 
     /// <summary>
@@ -116,6 +138,10 @@ internal static class OmegaActionAudit
     public static PaginatedPolicyResult EvaluatePaginated(
         IOmegaInferencer inferencer,
         PaginatedEncodedObservation paginated)
+        => EvaluatePaginatedAsync(inferencer, paginated).GetAwaiter().GetResult();
+
+    internal static async Task<PaginatedPolicyResult> EvaluatePaginatedAsync(
+        IOmegaInferencer inferencer, PaginatedEncodedObservation paginated, OmegaOutput output = OmegaOutput.Full)
     {
         int total = paginated.TotalLegalActions;
         if (paginated.Pages.Length == 0 || total == 0)
@@ -130,7 +156,7 @@ internal static class OmegaActionAudit
                 paginated.Audit);
         }
 
-        var first = inferencer.Evaluate(MergeActionPages(paginated.Pages));
+        var first = await inferencer.EvaluateAsync(MergeActionPages(paginated.Pages), output).ConfigureAwait(false);
         if (first.PolicyLogits.Length < total)
             throw new InvalidDataException($"Expected {total} policy logits, got {first.PolicyLogits.Length}.");
         var rawAll = first.PolicyLogits.AsSpan(0, total).ToArray();

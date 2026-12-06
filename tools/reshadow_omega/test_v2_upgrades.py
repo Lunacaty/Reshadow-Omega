@@ -111,10 +111,10 @@ class TestOmegaV2Upgrades(unittest.TestCase):
         self.ast_bank = make_synthetic_ast_bank(self.num_cards)
 
     def test_v2_model_forward_heads_and_rnetv212_export(self):
-        self.assertEqual(ACT_FEAT_DIM, 20)
+        self.assertEqual(ACT_FEAT_DIM, 28)
         model = ReshadowOmegaModel(self.ast_bank, d_model=64, n_heads=4, n_layers=2, arch_version=2).to(self.device)
         batch = make_synthetic_batch(4, self.num_cards, self.device)
-        pol_l, wdl_l, wdl_p, d_post_l, d_post, slot_l, aux_p = model(
+        pol_l, wdl_l, wdl_p, d_post_l, d_post, slot_l, aux_p, critic = model(
             batch["card_indices"],
             batch["pad_mask"],
             batch["entity_feats"],
@@ -127,6 +127,7 @@ class TestOmegaV2Upgrades(unittest.TestCase):
             batch["act_feats"],
             batch["legal_mask"],
             training_mode=True,
+            return_context=True,
         )
         self.assertEqual(pol_l.shape, (4, MAX_ACTIONS))
         self.assertEqual(wdl_l.shape, (4, 3))
@@ -134,8 +135,8 @@ class TestOmegaV2Upgrades(unittest.TestCase):
 
         true_hid = torch.zeros((4, self.num_cards), device=self.device)
         true_hid[:, 4:8] = 1.0
-        priv_wdl = model.compute_privileged_wdl(true_hid)
-        m_log, r_log = model.compute_hl_gauss_logits()
+        priv_wdl = model.compute_privileged_wdl(true_hid, context=critic)
+        m_log, r_log = model.compute_hl_gauss_logits(critic)
         self.assertEqual(priv_wdl.shape, (4, 3))
         self.assertEqual(m_log.shape, (4, 15))
         self.assertEqual(r_log.shape, (4, 15))
@@ -151,7 +152,7 @@ class TestOmegaV2Upgrades(unittest.TestCase):
             with open(out_rnet, "rb") as f:
                 magic = f.read(8)
                 hdr = struct.unpack("<iiiiiiiiii", f.read(40))
-            self.assertEqual(magic, b"RNETv215")
+            self.assertEqual(magic, b"RNETv220")
             self.assertEqual(hdr[0], self.num_cards)
             self.assertEqual(hdr[5], ACT_FEAT_DIM)
 

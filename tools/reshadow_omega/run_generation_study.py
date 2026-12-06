@@ -141,13 +141,13 @@ def completed_result(directory):
 def episode_info(path):
     with Path(path).open("rb") as f:
         header = f.read(20)
-    if len(header) != 20 or header[:8] != b"OTRAJ003":
-        raise ValueError("Work requires a complete OTRAJ003 episode")
+    if len(header) != 20 or header[:8] not in (b"OTRAJ003", b"OTRAJ008"):
+        raise ValueError("Work requires a complete OTRAJ003 or OTRAJ008 episode")
     episode, rows = struct.unpack("<qi", header[8:])
     size = Path(path).stat().st_size - 20
     if rows <= 0 or size <= 0 or size % rows:
         raise ValueError("Corrupt work episode")
-    return {"path": str(path), "episode": episode, "rows": rows, "rowWidth": size // rows,
+    return {"path": str(path), "episode": episode, "rows": rows, "rowWidth": size // rows, "wireFormat": header[:8].decode("ascii"),
             "sha256": digest(path)}
 
 
@@ -168,11 +168,12 @@ def quota_replacements(fresh, stale, fraction):
 def assemble(path, episodes):
     if not episodes or len({e["episode"] for e in episodes}) != len(episodes):
         raise ValueError("A release requires complete, unique episodes")
-    if len({e["rowWidth"] for e in episodes}) != 1:
+    formats = {e.get("wireFormat", "OTRAJ003") for e in episodes}
+    if len({e["rowWidth"] for e in episodes}) != 1 or len(formats) != 1:
         raise ValueError("Episode tensor contracts differ")
     temporary = Path(str(path) + ".tmp")
     with temporary.open("wb") as output:
-        output.write(b"OTRAJ003")
+        output.write(next(iter(formats)).encode("ascii"))
         for episode in sorted(episodes, key=lambda e: e["episode"]):
             if digest(episode["path"]) != episode["sha256"]:
                 raise ValueError("Episode changed before release")

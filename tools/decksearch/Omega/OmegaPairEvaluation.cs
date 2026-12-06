@@ -13,7 +13,8 @@ internal static class OmegaPairEvaluation
         IReadOnlyList<OmegaPairJob> jobs, int simulations, int maxDecisions,
         ConcurrentDictionary<(string A, string B), List<double>> scores,
         string evidenceRoot, string phase, ref int invalidPairs, CancellationToken cancellation,
-        Action<int> onGamesAdded = null, Action<OmegaDuelBlock> onBlock = null, bool recordReplays = false)
+        Action<int> onGamesAdded = null, Action<OmegaDuelBlock> onBlock = null, bool recordReplays = false,
+        OpponentRosterBelief rosterBelief = null)
     {
         if (jobs.Count == 0) return 0;
         var schedule = jobs.Select((j, i) => new OmegaScheduleBlock(i, j.Seed,
@@ -23,6 +24,7 @@ internal static class OmegaPairEvaluation
             schedule, simulations, maxDecisions, recordReplays,
             weights = model.WeightFingerprint, bank = OmegaEvidence.Fingerprint(encoder.BuildAstBank()),
             decks = jobs.Select(j => new { a = OmegaEvidence.DescribeDeck(j.A), b = OmegaEvidence.DescribeDeck(j.B) }).ToArray(),
+            roster = rosterBelief?.Snapshot(),
             runtime = OmegaEvidence.RuntimeIdentity()
         };
         string fingerprint = OmegaEvidence.Fingerprint(inputs);
@@ -51,19 +53,22 @@ internal static class OmegaPairEvaluation
                     {
                         var watch = Stopwatch.StartNew();
                         var winners = new int[2];
+                        var behaviors = new OmegaMatchBehavior[2];
                         var replays = recordReplays ? new OmegaReplayReference[2] : null;
                         if (syncMode)
                         {
                             for (int first = 0; first < 2; first++)
                             {
                                 var a = new GumbelSearchPilot(pools[worker], encoder, model, job.A.Deck,
-                                    simulationBudget: simulations, enableExactLethalVerifier: simulations > 0, sharedProfiles: profiles, skipForcedPredictions: true);
+                                    simulationBudget: simulations, enableExactLethalVerifier: simulations > 0, sharedProfiles: profiles, skipForcedPredictions: true,
+                                    rosterBelief: rosterBelief, rosterParticles: rosterBelief != null && simulations > 0);
                                 var b = new GumbelSearchPilot(pools[worker], encoder, model, job.B.Deck,
-                                    simulationBudget: simulations, enableExactLethalVerifier: simulations > 0, sharedProfiles: profiles, skipForcedPredictions: true);
+                                    simulationBudget: simulations, enableExactLethalVerifier: simulations > 0, sharedProfiles: profiles, skipForcedPredictions: true,
+                                    rosterBelief: rosterBelief, rosterParticles: rosterBelief != null && simulations > 0);
                                 var trace = recordReplays ? new OmegaReplayTrace() : null;
                                 var (_, winner) = OmegaTrainingPipeline.PlayAndRecordMatch(
                                     pools[worker], views[worker], null, job.A, job.B, a, b, job.Seed, first,
-                                    maxDecisions: maxDecisions, replayTrace: trace);
+                                    maxDecisions: maxDecisions, replayTrace: trace, onBehavior: beh => behaviors[first] = beh);
                                 winners[first] = winner;
                                 if (trace != null && OmegaEvaluationProtocol.IsValid(winner))
                                     replays[first] = trace.Save(directory, $"{index:D8}-{first}-{Guid.NewGuid():N}",
@@ -76,13 +81,15 @@ internal static class OmegaPairEvaluation
                             async Task RunSeatAsync(int first)
                             {
                                 var a = new GumbelSearchPilot(pools[worker], encoder, model, job.A.Deck,
-                                    simulationBudget: simulations, enableExactLethalVerifier: simulations > 0, sharedProfiles: profiles, skipForcedPredictions: true);
+                                    simulationBudget: simulations, enableExactLethalVerifier: simulations > 0, sharedProfiles: profiles, skipForcedPredictions: true,
+                                    rosterBelief: rosterBelief, rosterParticles: rosterBelief != null && simulations > 0);
                                 var b = new GumbelSearchPilot(pools[worker], encoder, model, job.B.Deck,
-                                    simulationBudget: simulations, enableExactLethalVerifier: simulations > 0, sharedProfiles: profiles, skipForcedPredictions: true);
+                                    simulationBudget: simulations, enableExactLethalVerifier: simulations > 0, sharedProfiles: profiles, skipForcedPredictions: true,
+                                    rosterBelief: rosterBelief, rosterParticles: rosterBelief != null && simulations > 0);
                                 var trace = recordReplays ? new OmegaReplayTrace() : null;
                                 var (_, winner) = await OmegaTrainingPipeline.PlayAndRecordMatchAsync(
                                     pools[worker], views[worker], null, job.A, job.B, a, b, job.Seed, first,
-                                    maxDecisions: maxDecisions, cancellation: token, replayTrace: trace).ConfigureAwait(false);
+                                    maxDecisions: maxDecisions, cancellation: token, replayTrace: trace, onBehavior: beh => behaviors[first] = beh).ConfigureAwait(false);
                                 winners[first] = winner;
                                 if (trace != null && OmegaEvaluationProtocol.IsValid(winner))
                                     replays[first] = trace.Save(directory, $"{index:D8}-{first}-{Guid.NewGuid():N}",
@@ -91,7 +98,7 @@ internal static class OmegaPairEvaluation
                             await Task.WhenAll(RunSeatAsync(0), RunSeatAsync(1)).ConfigureAwait(false);
                         }
                         block = new(index, fixture.Seed, fixture.DeckA, fixture.DeckB,
-                            fixture.ClanA, fixture.ClanB, winners, watch.Elapsed.TotalSeconds, replays);
+                            fixture.ClanA, fixture.ClanB, winners, watch.Elapsed.TotalSeconds, replays, behaviors);
                         journal.Commit(block);
                         OmegaTiming.Count("ecology-new-games", 2);
                     }

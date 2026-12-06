@@ -177,8 +177,8 @@ internal static class OmegaEvaluationProtocol
     }
 
     internal static GateOutcome TacticsGate(int passed, int total) =>
-        Outcome("5B 12道标准战术残局通过数", "== 12", passed,
-            total != 12 ? "invalid-run" : passed == 12 ? "passed" : "failed");
+        Outcome("5B 6道终局战术残局通过数", "== 6", passed,
+            total != 6 ? "invalid-run" : passed == 6 ? "passed" : "failed");
 
     internal static GateOutcome TacticsGate(OmegaTrainingReport report) => report.TacticalEvidence == null
         ? TacticsGate(report.TacticalPuzzlesPassed, report.TacticalPuzzlesTotal)

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 
 namespace ShadowverseFan.DeckSearch;
@@ -13,6 +14,23 @@ internal static class Program
                 return Omega.OmegaContractChecks.Run();
             if (args is ["--omega-verify-replay", var actionReplay])
                 return Omega.OmegaReplayTrace.Run(actionReplay);
+            if (args is ["--omega-reanalyze", var teacher, var roster, var prefixes, var targets,
+                var limit, var budget, var reanalyzeSeed, var reanalyzeWorkers, .. var reanalyzeOptions])
+            {
+                var (temperature, cudaAst, cudaModel) = reanalyzeOptions switch
+                {
+                    [] => (1f, (string)null, (string)null),
+                    ["--temperature", var sampling] => (float.Parse(sampling, CultureInfo.InvariantCulture), null, null),
+                    ["--temperature", var sampling, "--cuda", var ast, var checkpoint]
+                        => (float.Parse(sampling, CultureInfo.InvariantCulture), ast, checkpoint),
+                    _ => throw new ArgumentException("Expected --temperature TEMP [--cuda AST_BANK CHECKPOINT]."),
+                };
+                string root = Stage1SelfTest.FindGameRoot();
+                var pool = Omega.OmegaTrainingPipeline.CreateStandardSubsetSettings(root).LoadPool(root);
+                return Omega.OmegaSearchReanalysis.Collect(pool, teacher, roster, prefixes, targets,
+                    int.Parse(limit), int.Parse(budget), int.Parse(reanalyzeSeed), int.Parse(reanalyzeWorkers),
+                    temperature, cudaAst, cudaModel);
+            }
             if (args is ["--omega-challenge-study", var challengeCfg])
             {
                 string root = Stage1SelfTest.FindGameRoot();
@@ -44,8 +62,23 @@ internal static class Program
                 string oppRnet = args.Length >= 9 ? args[8] : null;
                 float closeFrac = args.Length >= 10 ? float.Parse(args[9], System.Globalization.CultureInfo.InvariantCulture) : 0.35f;
                 string rostersPath = args.Length >= 11 ? args[10] : null;
+                string cudaAst = null, cudaCheckpoint = null, matchupPath = null, closePoolPath = null;
+                for (int i = 11; i < args.Length; i++)
+                {
+                    if (args[i] == "--cuda" && cudaAst == null && i + 2 < args.Length)
+                    {
+                        cudaAst = args[++i];
+                        cudaCheckpoint = args[++i];
+                    }
+                    else if (args[i] == "--matchup-weights" && matchupPath == null && i + 1 < args.Length)
+                        matchupPath = args[++i];
+                    else if (args[i] == "--close-pool" && closePoolPath == null && i + 1 < args.Length)
+                        closePoolPath = args[++i];
+                    else throw new ArgumentException("Expected --cuda AST_BANK CHECKPOINT, --matchup-weights PATH or --close-pool PATH.");
+                }
                 return Omega.OnPolicyTrajectorySerializer.CollectRealSelfPlay(
-                    pool, args[1], args[2], int.Parse(args[3]), int.Parse(args[4]), temp, sims, workers, oppRnet, closeFrac, rostersPath);
+                    pool, args[1], args[2], int.Parse(args[3]), int.Parse(args[4]), temp, sims, workers, oppRnet, closeFrac, rostersPath,
+                    cudaAst, cudaCheckpoint, matchupPath, closePoolPath);
             }
             if (args.Length >= 3 && args[0] == "--omega-loss-diagnosis")
             {
@@ -54,7 +87,8 @@ internal static class Program
                 int games = args.Length >= 4 ? int.Parse(args[3]) : 24;
                 int seed = args.Length >= 5 ? int.Parse(args[4]) : 20261203;
                 int sims = args.Length >= 6 ? int.Parse(args[5]) : 8;
-                return Omega.OmegaLossDiagnosis.Run(pool, args[1], args[2], games, seed, sims);
+                int workers = args.Length >= 7 ? int.Parse(args[6]) : 0;
+                return Omega.OmegaLossDiagnosis.Run(pool, args[1], args[2], games, seed, sims, workers);
             }
             if (args is ["--omega-matrix-work", var matrixWeights, var matrixOutput, var matrixGames, var matrixWorkers, var matrixSeed])
                 return Omega.OmegaMatrixWork.Run(matrixWeights, matrixOutput, int.Parse(matrixGames), int.Parse(matrixWorkers), int.Parse(matrixSeed));
@@ -107,8 +141,11 @@ internal static class Program
                 string astBank = Path.Combine(workDir, "sv2_01_ast_bank.json");
                 enc.SaveAstBankJson(astBank);
                 Omega.IOmegaInferencer inf;
-                if (args.Length >= 2 && File.Exists(args[1]))
+                if (args.Length > 3 || args.Length == 3 && args[2] != "--require-all")
+                    throw new ArgumentException("Use --puzzle-omega [weights.rnet [--require-all]].");
+                if (args.Length >= 2)
                 {
+                    if (!File.Exists(args[1])) throw new FileNotFoundException("Puzzle model weights not found.", args[1]);
                     inf = new Omega.NativeSimdInferencer(args[1]);
                 }
                 else
@@ -127,7 +164,9 @@ internal static class Program
                     Console.WriteLine($"[Omega Puzzle Result] {res.Count(x => x.Passed)}/{res.Count}");
                     var review = TacticalBenchmarkSuite.Review(res, Omega.OmegaResearchRun.HashFile(astBank));
                     Omega.OmegaResearchRun.WriteJson(Path.Combine(workDir, "tactical-review.json"), review);
-                    var gate = Omega.OmegaEvaluationProtocol.TacticsGate(review);
+                    var gate = args.Length == 3
+                        ? Omega.OmegaEvaluationProtocol.TacticsGate(res.Count(x => x.Passed), res.Count)
+                        : Omega.OmegaEvaluationProtocol.TacticsGate(review);
                     Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(gate, SearchSettings.JsonOptions));
                     return gate.Passed ? 0 : 1;
                 }
