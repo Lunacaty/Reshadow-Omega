@@ -228,11 +228,17 @@ def _special_batch_loss(student, decisions, outputs, targets, temperature, zero_
         batch = {key: torch.cat([decisions[i][1][key][:1] for i in indices])
                  for key in keys if key in decisions[indices[0]][1]}
         support = torch.cat([decisions[i][2] for i in indices])
-        output = tuple(
+        # 267.md P0-3：当 prefix_conditioned=False 时 policy 为 [1, A] 而 support 为 [K, A]，拼接前按 support 展开防维度崩溃
+        output_cols = list(zip(*(outputs[i] for i in indices)))
+        pol_parts = [
+            col.expand(decisions[idx][2].shape[0], -1) if (col.shape[0] == 1 and decisions[idx][2].shape[0] > 1) else col
+            for idx, col in zip(indices, output_cols[0])
+        ]
+        output = (torch.cat(pol_parts),) + tuple(
             tuple(torch.cat(parts) for parts in zip(*columns))
             if isinstance(columns[0], tuple)
             else (torch.cat(columns) if columns[0] is not None else None)
-            for columns in zip(*(outputs[i] for i in indices))
+            for columns in output_cols[1:]
         )
         target = tuple(torch.cat(columns) if columns[0] is not None else None
                        for columns in zip(*(targets[i] for i in indices)))
@@ -521,20 +527,29 @@ def main():
                             slot_candidates=candidates, teacher_tables=[tbl],
                             predictions=preds)
                         key = (si, decision)
+                        def _compact_slot_target(val):
+                            # 267.md P1-5：修复紧凑 9 槽 (9 != 64) 导致槽位压缩死代码的问题，立省 50%-80% 蒸馏缓存内存
+                            if val.ndim != 3:
+                                return val
+                            if val.shape[1] == hidden.shape[1]:
+                                return val[hidden]
+                            c_ord = torch.topk(hidden.to(torch.int8), k=val.shape[1], dim=1, largest=True, sorted=False).indices
+                            return val[hidden.gather(1, c_ord)]
+
                         if t_idx == 0:
                             stored = []
                             for i, value in enumerate(target):
                                 if value is None:
                                     stored.append(None)
                                 else:
-                                    v = (value[hidden] if (i == 3 and value.shape[1] == hidden.shape[1]) else value)
+                                    v = _compact_slot_target(value) if i == 3 else value
                                     stored.append((v.float() * tw).cpu() if v.is_floating_point() else v.cpu())
                             cache[key] = stored
                         else:
                             stored = cache[key]
                             for i, value in enumerate(target):
                                 if value is not None and stored[i] is not None and value.is_floating_point():
-                                    v = (value[hidden] if (i == 3 and value.shape[1] == hidden.shape[1]) else value)
+                                    v = _compact_slot_target(value) if i == 3 else value
                                     stored[i].add_(v.float().cpu(), alpha=tw)
             del teacher, tbl
             if device.type == "cuda":

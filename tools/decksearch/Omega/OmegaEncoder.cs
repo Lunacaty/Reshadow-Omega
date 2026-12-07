@@ -100,6 +100,7 @@ internal sealed class OmegaEncoder
         public readonly SymbolId<KeywordTag> DamageCapKeyword = schema.Keyword("damage_cap");
         public readonly SymbolId<KeywordTag> DrainKeyword = schema.Keyword("drain");
         public readonly SymbolId<KeywordTag> FreeEvolveKeyword = schema.Keyword("free_evolve");
+        public readonly SymbolId<KeywordTag> FreeSuperEvolveKeyword = schema.Keyword("free_super_evolve");
         public readonly SymbolId<KeywordTag> ImmuneCombatDamageKeyword = schema.Keyword("immune_combat_damage");
         public readonly SymbolId<KeywordTag> ImmuneDamageKeyword = schema.Keyword("immune_damage");
         public readonly SymbolId<KeywordTag> IntimidateKeyword = schema.Keyword("intimidate");
@@ -1359,7 +1360,7 @@ internal sealed class OmegaEncoder
 
                 case DealDamageNode d:
                 {
-                    int dv = d.Amount is { Op: NumOp.Const } c ? c.Value : 3;
+                    int dv = EvalNumSafe(s, scope, d.Amount, fallback: 3);
                     harm += dv * 0.8;
                     bool hitsFoeBoard = d.Target == null
                         || (d.Target.Owner != ZoneScope.Self && d.Target.Zone == ZoneRef.Board);
@@ -1372,7 +1373,7 @@ internal sealed class OmegaEncoder
 
                 case RestoreLifeNode r:
                 {
-                    int rv = r.Amount is { Op: NumOp.Const } rc ? rc.Value : 3;
+                    int rv = EvalNumSafe(s, scope, r.Amount, fallback: 3);
                     aid += rv * 0.6;
                     // 只有能落到主战者身上的回血才算苟活线；给随从回血只计入 aid。
                     bool healsLeader = r.Target == null
@@ -1463,6 +1464,15 @@ internal sealed class OmegaEncoder
         catch { return true; }
     }
 
+    /// <summary>267.md P1-3：数值表达式安全求值，常量直接返回，动态表达式走 VmEval 并在异常时回退。</summary>
+    private static int EvalNumSafe(BattleState s, VmScope scope, NumExpr expr, int fallback)
+    {
+        if (expr == null) return fallback;
+        if (expr.Op == NumOp.Const) return expr.Value;
+        try { return new VmEval(s).EvalNum(expr, scope); }
+        catch { return fallback; }
+    }
+
     private static float Symlog(float v) => MathF.Sign(v) * MathF.Log(1f + MathF.Abs(v)) / 3.5f;
 
     private (
@@ -1541,10 +1551,52 @@ internal sealed class OmegaEncoder
         feats[36] = s.HasEffectiveKeyword(own.Leader, ids.BarrierKeyword) ? 1f : 0f;
         if (runner != null)
         {
-            bool foeBlocked = s.HasEffectiveKeyword(foe.Leader, ids.ImmuneDamageKeyword)
-                || s.HasEffectiveKeyword(foe.Leader, ids.ImmuneCombatDamageKeyword)
-                || (foe.Leader.KeywordValues.TryGetValue(ids.DamageCapKeyword, out int fCap) && fCap <= 0);
-            var threat = boardThreat ?? EvaluateFaceThreat(s, runner, viewer, foeDamageBlocked: foeBlocked);
+            bool foeImmuneCombatFace = s.HasEffectiveKeyword(foe.Leader, ids.ImmuneDamageKeyword)
+                || s.HasEffectiveKeyword(foe.Leader, ids.ImmuneCombatDamageKeyword);
+            bool foeImmuneAbilityFace = s.HasEffectiveKeyword(foe.Leader, ids.ImmuneDamageKeyword);
+            bool hasFoeDamageCap = foe.Leader.KeywordValues.TryGetValue(ids.DamageCapKeyword, out int fCap);
+            bool foeBlocked = foeImmuneCombatFace || (hasFoeDamageCap && fCap <= 0);
+            (int VisibleDamage, int MinFaceDamage, int WardLife, int DamageIgnoringWard, bool HasCombatImmuneWard) threat;
+            if (boardThreat.HasValue)
+            {
+                threat = boardThreat.Value;
+            }
+            else
+            {
+                // 267.md P1-3：EncodeStateOnly 路径同样计算 EffectiveFaceDamage，与主阶段 feats[38] 口径完全对齐
+                var foeMods = s.QueryDamageModifiers(foe.Leader).ToList();
+                int EvalEffectiveFaceDamage(int rawDmg, DamageSourceMask srcMask)
+                {
+                    if (rawDmg <= 0) return 0;
+                    bool immune = (srcMask & DamageSourceMask.Combat) != 0 ? foeImmuneCombatFace : foeImmuneAbilityFace;
+                    if (immune) return 0;
+                    int dealt = rawDmg;
+                    if (foeMods.Count > 0)
+                    {
+                        var eval = new VmEval(s);
+                        for (int mi = 0; mi < foeMods.Count; mi++)
+                        {
+                            var (dm, scope) = foeMods[mi];
+                            if (dm.Kind != DamageAuraKind.TakenDelta || (dm.SourceMask & srcMask) == 0) continue;
+                            int x;
+                            try { x = eval.EvalNum(dm.Amount, scope); } catch { continue; }
+                            dealt = dm.IsReduction ? dealt - x : dealt + x;
+                        }
+                        if (dealt <= 0) return 0;
+                        for (int mi = 0; mi < foeMods.Count; mi++)
+                        {
+                            var (dm, scope) = foeMods[mi];
+                            if (dm.Kind != DamageAuraKind.TakenCap || (dm.SourceMask & srcMask) == 0) continue;
+                            int x;
+                            try { x = eval.EvalNum(dm.Amount, scope); } catch { continue; }
+                            if (x >= 0 && dealt > x) dealt = x;
+                        }
+                    }
+                    if (hasFoeDamageCap) dealt = Math.Min(dealt, Math.Max(0, fCap));
+                    return Math.Max(0, dealt);
+                }
+                threat = EvaluateFaceThreat(s, runner, viewer, effectiveFaceDamage: EvalEffectiveFaceDamage, foeDamageBlocked: foeBlocked);
+            }
             bool foeBarrier = s.HasEffectiveKeyword(foe.Leader, ids.BarrierKeyword);
             int minPop = threat.MinFaceDamage != int.MaxValue ? threat.MinFaceDamage : 0;
             int throughWardDmg = threat.HasCombatImmuneWard ? 0 : (threat.DamageIgnoringWard - threat.WardLife - (foeBarrier ? minPop : 0));
@@ -1561,17 +1613,32 @@ internal sealed class OmegaEncoder
                 if (list[i].Kind == kind) n++;
             return n;
         }
-        bool HasLeaderDamageProtection(RuntimeEntity leader)
+        // 267.md P1-3：将主战者减伤/伤害上限从 1 bit 细化为连续强度 [0, 1]（免伤=1.0、交战免伤=0.75、上限/减伤按强度分级）
+        float LeaderDamageProtectionStrength(RuntimeEntity leader)
         {
-            if (leader == null) return false;
-            if (s.HasEffectiveKeyword(leader, ids.ImmuneDamageKeyword)
-                || s.HasEffectiveKeyword(leader, ids.ImmuneCombatDamageKeyword)
-                || s.HasEffectiveKeyword(leader, ids.DamageCapKeyword))
-                return true;
-            foreach (var m in s.QueryDamageModifiers(leader))
-                if (m.Node.Kind == DamageAuraKind.TakenCap || (m.Node.Kind == DamageAuraKind.TakenDelta && m.Node.IsReduction))
-                    return true;
-            return false;
+            if (leader == null) return 0f;
+            if (s.HasEffectiveKeyword(leader, ids.ImmuneDamageKeyword)) return 1.0f;
+            float best = s.HasEffectiveKeyword(leader, ids.ImmuneCombatDamageKeyword) ? 0.75f : 0f;
+            if (leader.KeywordValues.TryGetValue(ids.DamageCapKeyword, out int cap))
+            {
+                if (cap <= 0) return 1.0f;
+                best = Math.Max(best, Math.Clamp(0.70f / (1f + 0.25f * cap), 0.15f, 0.70f));
+            }
+            foreach (var (dm, scope) in s.QueryDamageModifiers(leader))
+            {
+                if (dm.Kind == DamageAuraKind.TakenCap)
+                {
+                    int cVal = EvalNumSafe(s, scope, dm.Amount, fallback: 3);
+                    if (cVal <= 0) return 1.0f;
+                    best = Math.Max(best, Math.Clamp(0.70f / (1f + 0.25f * cVal), 0.15f, 0.70f));
+                }
+                else if (dm.Kind == DamageAuraKind.TakenDelta && dm.IsReduction)
+                {
+                    int rVal = EvalNumSafe(s, scope, dm.Amount, fallback: 1);
+                    best = Math.Max(best, Math.Clamp(0.15f + 0.10f * Math.Min(rVal, 5), 0.15f, 0.65f));
+                }
+            }
+            return best;
         }
 
         feats[26] = Symlog(s.ReadCounter(viewer, ids.EvolveCountCounter));
@@ -1589,8 +1656,8 @@ internal sealed class OmegaEncoder
         feats[47] = Symlog(CountKind(foe.PlayedSnapshotsThisMatch, CardKind.Spell));
         feats[48] = Symlog(own.DestroyedThisTurn.Count);
         feats[49] = Symlog(own.DestroyedLastOpponentTurn.Count);
-        feats[50] = HasLeaderDamageProtection(own.Leader) ? 1f : 0f;
-        feats[51] = HasLeaderDamageProtection(foe.Leader) ? 1f : 0f;
+        feats[50] = LeaderDamageProtectionStrength(own.Leader);
+        feats[51] = LeaderDamageProtectionStrength(foe.Leader);
         entityIdToToken[own.Leader.EntityId] = 0;
 
         // 统计双方 DestroyedThisMatch 随从费用桶 (1..8+)，精确支持 Reanimate(X) 与破坏轴决策
@@ -2039,7 +2106,8 @@ internal sealed class OmegaEncoder
         feats[o + 44] = has(ids.ImmuneCombatDamageKeyword) ? 1f : 0f;
         feats[o + 45] = has(ids.UntargetableKeyword) ? 1f : 0f;
         feats[o + 46] = has(ids.CannotBeDestroyedKeyword) ? 1f : 0f;
-        feats[o + 47] = has(ids.FreeEvolveKeyword) ? 1f : 0f;
+        // 267.md P1-3：补齐 free_super_evolve 编码（1.0=免费超进化，0.5=免费进化，0.0=无）
+        feats[o + 47] = has(ids.FreeSuperEvolveKeyword) ? 1.0f : (has(ids.FreeEvolveKeyword) ? 0.5f : 0.0f);
         feats[o + 48] = Symlog(s.ReadEntityCounter(e, ids.XCounter));
         if (e.Def?.Kind == CardKind.Follower && e.Zone == ZoneRef.Board)
         {

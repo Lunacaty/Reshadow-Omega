@@ -1362,17 +1362,25 @@ def ppo_train_epoch(
         pol_is_weight_all[train_indices] = sub_w
 
     n = int(train_indices.numel())
-    # 264.md §3.2.3：保留 263 分块交错排布，先打乱满 batch_size 整块，尾部短块固定放末尾，防止宽动作行混入普通批
-    if has_pages and n > 0:
-        is_wide_all = tensors["page_count"][train_indices] > 1
-        if bool(is_wide_all.any()):
-            single_tr = train_indices[~is_wide_all]
+    # 264.md §3.2.3 + 267.md P1-5：三桶分块交错排布（纯主阶段 / 单页换牌抉择 / 宽页），
+    # 让 85%-95% 纯主阶段 batch 完全跳过 GPU nonzero() 同步与 Epoch-1 极小批 ema.shadow 前向
+    if n > 0:
+        is_wide_all = (tensors["page_count"][train_indices] > 1) if has_pages else torch.zeros(n, dtype=torch.bool)
+        is_struct_single_all = (
+            (structured[train_indices] & tensors["is_online"][train_indices] & (~is_wide_all))
+            if structured is not None else torch.zeros(n, dtype=torch.bool)
+        )
+        if bool(is_wide_all.any()) or bool(is_struct_single_all.any()):
+            ord_tr = train_indices[(~is_wide_all) & (~is_struct_single_all)]
+            spec_tr = train_indices[is_struct_single_all]
             wide_tr = train_indices[is_wide_all]
-            single_tr = single_tr[torch.randperm(len(single_tr))] if len(single_tr) > 1 else single_tr
-            wide_tr = wide_tr[torch.randperm(len(wide_tr))] if len(wide_tr) > 1 else wide_tr
             full_chunks = []
             tail_chunks = []
-            for src in (single_tr, wide_tr):
+            for src in (ord_tr, spec_tr, wide_tr):
+                if len(src) == 0:
+                    continue
+                if len(src) > 1:
+                    src = src[torch.randperm(len(src))]
                 for i in range(0, len(src), batch_size):
                     c = src[i:i + batch_size]
                     (full_chunks if len(c) == batch_size else tail_chunks).append(c)
@@ -1490,6 +1498,7 @@ def ppo_train_epoch(
                             apply_id_dropout=False,
                             zero_shot_mask=zero_shot_mask,
                             precomputed_tables=None,
+                            output_mode=2,
                             return_context=True,
                             compute_aux=False,
                             detach_heads=True,
@@ -1953,7 +1962,7 @@ def ppo_train_epoch(
                 loss.backward()
             if zs_dev is not None and model.ast_enc.id_residual.grad is not None:
                 model.ast_enc.id_residual.grad[zs_dev] = 0.0
-            norms = [torch.nn.utils.clip_grad_norm_(params, limit, error_if_nonfinite=not use_amp)
+            norms = [torch.nn.utils.clip_grad_norm_(params, limit, error_if_nonfinite=not use_amp).to(device)
                      for params, limit in ((adam_params, 1.0), (muon_params, 10.0), (private_params, 1.0)) if params]
             # 249.md 2.1/2.2 修复：每步做单次融合标量同步，杜绝 BF16 下 75% 批次漏检 NaN/Inf 毒化权重、
             # 杜绝过时 ema_kl_val 双重触发 KL-LR 刹车，以及避免自适应熵控变慢 4x。
@@ -1964,8 +1973,11 @@ def ppo_train_epoch(
                 raise RuntimeError("Non-finite PPO loss, KL or gradient norm")
             if updated and not actor_stopped:
                 ema_kl_val = cur_kl if ema_kl_val is None else (0.7 * ema_kl_val + 0.3 * cur_kl)
+                # 268.md P1-3：极小尾批单步 KL 尖峰仅参与 ema_kl_val，不直接一票否决后续整轮 Actor 更新
+                min_spike_rows = max(1, batch_size // 4)
                 if target_kl is not None and target_kl > 0.0 and (
-                    (batches >= 3 and ema_kl_val > target_kl) or cur_kl > 2.5 * target_kl
+                    (batches >= 3 and ema_kl_val > target_kl)
+                    or (len(idx) >= min_spike_rows and cur_kl > 2.5 * target_kl)
                 ):
                     totals["early_stopped"] = cur_kl
                     totals["skipped_updates"] += 1
@@ -2001,7 +2013,7 @@ def ppo_train_epoch(
                        "dual_clip_frac": dual_clip_b,
                        "phase_grad_main": phase_gn_main, "phase_grad_mulligan": phase_gn_mull,
                        "phase_grad_choice": phase_gn_choice, "explained_variance": ev_b}
-            if search_indices is not None:
+            if search_indices is not None and not actor_stopped:
                 metrics.update(search_kl=search_kl, search_value_loss=search_value_loss)
                 totals["search_roots"] += len(search_indices)
                 totals["search_batches"] += 1
@@ -2041,6 +2053,7 @@ def ppo_train_epoch(
         "ppo", "entropy", "magnet_kl", "approx_kl",
         "clip_frac", "clip_frac_upper", "clip_frac_lower", "dual_clip_frac",
         "phase_grad_main", "phase_grad_mulligan", "phase_grad_choice",
+        "belief", "belief_slots", "belief_count",
     }
     out_stats = {}
     for k, v in totals.items():
@@ -2145,8 +2158,13 @@ def compute_ema_td_lambda_wdl(
 
     wdl_lbl = tensors["wdl_label"].clamp(0, 2).long().cpu()
     one_hot = F.one_hot(wdl_lbl, num_classes=3).float()
-    pub_targets = one_hot.clone()
-    priv_targets = one_hot.clone()
+    # 267.md P1-4：对齐 smoothed_wdl_cross_entropy 的 2% 对称终局标签平滑，防止 ema_td 终局/强制步过拟合尖峰
+    opp_oh = F.one_hot(2 - wdl_lbl, num_classes=3).float()
+    draw_sym = torch.tensor([0.5, 0.0, 0.5], dtype=torch.float32).expand_as(one_hot)
+    smooth_other = torch.where((wdl_lbl == 1).unsqueeze(-1), draw_sym, opp_oh)
+    smoothed_term = 0.98 * one_hot + 0.02 * smooth_other
+    pub_targets = smoothed_term.clone()
+    priv_targets = smoothed_term.clone()
 
     file_idx = tensors["file_idx"].tolist() if "file_idx" in tensors else [0] * n
     run_id = tensors["run_id"].tolist() if "run_id" in tensors else [0] * n
@@ -2159,30 +2177,36 @@ def compute_ema_td_lambda_wdl(
     def trajectory(row):
         return (file_idx[row], run_id[row], lineage_id[row], episode_id[row], player[row])
 
-    # 265.md §3.2.5：与 GAE 对齐，跳过强制单动作步（action_count<=1 且 page_count<=1），避免多余 (1-lambda) bootstrap 衰减
+    # 265.md §3.2.5 + 267.md P1-4：跳过强制单动作步的 (1-lambda) 衰减，并在递推后令其继承同局下一自由步的软目标
     free_step_mask = (
         (tensors["action_count"] > 1) | ((tensors["page_count"] > 1) if "page_count" in tensors else False)
         if "action_count" in tensors else torch.ones(n, dtype=torch.bool)
     )
     groups: Dict[Tuple[int, int, int, int, int], List[Tuple[int, int, int]]] = defaultdict(list)
+    forced_groups: Dict[Tuple[int, int, int, int, int], List[Tuple[int, int]]] = defaultdict(list)
     for row in online_rows.tolist():
+        traj = trajectory(row)
         if bool(free_step_mask[row]):
-            groups[trajectory(row)].append((step_idx[row], page_idx[row], row))
+            groups[traj].append((step_idx[row], page_idx[row], row))
+        else:
+            forced_groups[traj].append((step_idx[row], row))
 
     lam_cross = float(np.clip(td_lambda, 0.0, 1.0))
     lam_intra = float(np.clip(intra_turn_lambda, 0.0, 1.0))
-    for entries in groups.values():
+    for traj, entries in groups.items():
         entries.sort(key=lambda item: (item[0], item[1], item[2]))
         step_groups: List[List[int]] = []
+        free_steps: List[int] = []
         last_step = None
         for s_idx, _, r_idx in entries:
             if s_idx != last_step:
                 step_groups.append([r_idx])
+                free_steps.append(s_idx)
                 last_step = s_idx
             else:
                 step_groups[-1].append(r_idx)
-        g_pub = one_hot[step_groups[-1][0]].clone()
-        g_priv = one_hot[step_groups[-1][0]].clone()
+        g_pub = smoothed_term[step_groups[-1][0]].clone()
+        g_priv = smoothed_term[step_groups[-1][0]].clone()
         for r_idx in step_groups[-1]:
             pub_targets[r_idx] = g_pub
             priv_targets[r_idx] = g_priv
@@ -2198,6 +2222,15 @@ def compute_ema_td_lambda_wdl(
             for r_idx in step_groups[t_pos]:
                 pub_targets[r_idx] = g_pub
                 priv_targets[r_idx] = g_priv
+        forced = forced_groups.get(traj)
+        if forced:
+            import bisect
+            for f_step, f_row in forced:
+                pos = bisect.bisect_right(free_steps, f_step)
+                if pos < len(step_groups):
+                    nxt_head = step_groups[pos][0]
+                    pub_targets[f_row] = pub_targets[nxt_head]
+                    priv_targets[f_row] = priv_targets[nxt_head]
 
     if "page_count" in tensors:
         wide_heads = {(trajectory(row), step_idx[row]): row for row in online_rows.tolist()

@@ -96,4 +96,70 @@ internal static class OmegaClosePrefixes
             throw new InvalidDataException("Close-state prefix did not restore an identical actionable snapshot.");
         return (runner, trackers);
     }
+
+    private static bool ReplayEventsEqual(OmegaReplayEvent a, OmegaReplayEvent b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a == null || b == null) return false;
+        if (a.Kind != b.Kind || a.Player != b.Player || a.Context != b.Context ||
+            a.Action != b.Action || a.PlayedCardId != b.PlayedCardId)
+            return false;
+        if (a.Values == null && b.Values == null) return true;
+        if (a.Values == null || b.Values == null || a.Values.Length != b.Values.Length) return false;
+        for (int i = 0; i < a.Values.Length; i++)
+            if (a.Values[i] != b.Values[i]) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// 267.md P1-2：同一对局后续残局前缀复用已有 MatchRunner 与 PublicHandTracker 增量推进，
+    /// 避免每次重新 Restore 导致 IncrementalFilter 的 ReferenceEquals 恒为 false。
+    /// </summary>
+    internal static bool TryAdvance(
+        MatchRunner runner, PublicHandTracker[] trackers, ClosePrefix prev, ClosePrefix next)
+    {
+        if (runner == null || trackers == null || prev?.Events == null || next?.Events == null)
+            return false;
+        if (prev.Deck0 != next.Deck0 || prev.Deck1 != next.Deck1 ||
+            prev.FirstPlayer != next.FirstPlayer || prev.MatchSeed != next.MatchSeed ||
+            next.Events.Length < prev.Events.Length)
+            return false;
+        for (int i = 0; i < prev.Events.Length; i++)
+            if (!ReplayEventsEqual(prev.Events[i], next.Events[i]))
+                return false;
+        if (next.Events.Length == prev.Events.Length)
+            return runner.Phase != MatchPhase.Finished && !runner.IsWaitingForInput &&
+                   runner.ActivePlayer == next.Viewer && StateHash(runner.State) == next.StateHash;
+        var delta = new OmegaReplayEvent[next.Events.Length - prev.Events.Length];
+        Array.Copy(next.Events, prev.Events.Length, delta, 0, delta.Length);
+        var state = runner.State;
+        var replay = new OmegaReplayTrace.ReplayAgent(delta);
+        try
+        {
+            while (!replay.Complete && runner.Phase != MatchPhase.Finished)
+            {
+                if (runner.PendingChoice is { } prompt)
+                {
+                    PublicHandTracker.SyncAndTrimEventLog(state, trackers[0], trackers[1], 64,
+                        midAbilityPending: runner.PreAction == null);
+                    if (!runner.SubmitChoice(prompt.ChoiceId, replay.AnswerPendingChoice(runner, prompt)))
+                        return false;
+                }
+                else
+                {
+                    var actions = Arena.SmartLegalActions(runner, capForFixedPolicy: false);
+                    PublicHandTracker.SyncAndTrimEventLog(state, trackers[0], trackers[1], 64);
+                    if (!runner.Execute(actions[replay.ChooseActionIndex(runner, actions, 0)]))
+                        return false;
+                }
+            }
+            PublicHandTracker.SyncAndTrimEventLog(state, trackers[0], trackers[1], 64);
+            return replay.Complete && runner.Phase != MatchPhase.Finished && !runner.IsWaitingForInput &&
+                   runner.ActivePlayer == next.Viewer && StateHash(state) == next.StateHash;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
 }

@@ -51,19 +51,38 @@ internal static class OmegaSearchReanalysis
             new ParallelOptions { MaxDegreeOfParallelism = workers }, async (group, _) =>
         {
             var pilotsByActor = new OmegaHistoryPilot[2];
+            MatchRunner sharedRunner = null;
+            PublicHandTracker[] sharedTrackers = null;
+            ClosePrefix lastPrefix = null;
             for (int gi = 0; gi < group.Length; gi++)
             {
                 var (prefix, i) = group[gi];
                 MatchRunner runner;
                 PublicHandTracker[] trackers;
-                try
+                // 267.md P1-2：优先在同一 (Lineage, MatchSeed, FirstPlayer) 分组内增量推进已有 runner/trackers，真正激活增量粒子过滤
+                if (sharedRunner != null && OmegaClosePrefixes.TryAdvance(sharedRunner, sharedTrackers, lastPrefix, prefix))
                 {
-                    (runner, trackers) = OmegaClosePrefixes.Restore(pool, view, decks, prefix, createStateLock, resolvedDecks);
+                    runner = sharedRunner;
+                    trackers = sharedTrackers;
+                    lastPrefix = prefix;
                 }
-                catch (Exception)
+                else
                 {
-                    Interlocked.Increment(ref skippedBadPrefixes);
-                    continue;
+                    try
+                    {
+                        (runner, trackers) = OmegaClosePrefixes.Restore(pool, view, decks, prefix, createStateLock, resolvedDecks);
+                        sharedRunner = runner;
+                        sharedTrackers = trackers;
+                        lastPrefix = prefix;
+                    }
+                    catch (Exception)
+                    {
+                        sharedRunner = null;
+                        sharedTrackers = null;
+                        lastPrefix = null;
+                        Interlocked.Increment(ref skippedBadPrefixes);
+                        continue;
+                    }
                 }
                 if (runner.State.TurnNumber is < 3 or > 12 || OmegaTrainingPipeline.CaptureContainsExcludedCard(runner.State, heldOut))
                     continue;
@@ -73,7 +92,8 @@ internal static class OmegaSearchReanalysis
                 int actor = runner.ActivePlayer;
                 pilotsByActor[actor] ??= new OmegaHistoryPilot(encoder, inferencer, simulationBudget: simulations,
                     leafBatchSize: 8, maxSearchDepth: 8, useGumbelNoise: true, maxSearchTurns: 1,
-                    opponentRoster: rosterBelief, particleNullFallbackProb: 0.0);
+                    opponentRoster: rosterBelief, particleNullFallbackProb: 0.0,
+                    maskedZeroShotCardIds: heldOut, pool: pool, exactLethalNodeLimit: 128);
                 var pilot = pilotsByActor[actor];
                 await pilot.ChooseActionIndexAsync(runner, actions, Seeds.Combine(seed, i + 1), trackers[actor]).ConfigureAwait(false);
                 if (pilot.LastSimulationsSucceeded < Math.Min(simulations, 2))

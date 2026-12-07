@@ -1658,7 +1658,7 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         return (rootValue + totalN * empiricalMeanQ) / (1.0 + totalN);
     }
 
-    private static PlayerAction TrySelectImmediateBoardLethalAction(
+    internal static PlayerAction TrySelectImmediateBoardLethalAction(
         BattleState state,
         IReadOnlyList<PlayerAction> legalActions,
         int defender)
@@ -1953,7 +1953,7 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         return res;
     }
 
-    private async Task<(int Index, List<int[]> Choices)> TryFindExactEngineTerminalWinAsync(
+    internal async Task<(int Index, List<int[]> Choices)> TryFindExactEngineTerminalWinAsync(
         MatchRunner realRunner,
         IReadOnlyList<PlayerAction> rootLegal,
         float[] rootLogPrior,

@@ -695,15 +695,36 @@ internal static class OmegaTrainingPipeline
         encoder.SaveAstBankJson(astBankPath);
 
         var exclusions = ReadTrainingExclusions(masterPool);
-        var heldOutCardIds = exclusions.CardIds.ToHashSet();
+        var curatedLadderDecks = LoadCuratedLadderDecks(gameRoot, masterPool, masterView, settings);
+        HashSet<int> heldOutCardIds;
+        int[][] excludedCores;
+        if (curatedLadderDecks.Count > 0)
+        {
+            var usedInLadder = curatedLadderDecks
+                .SelectMany(d => d.Deck.Cards.Select(x => x.cardId))
+                .ToHashSet();
+            heldOutCardIds = masterPool.AllCards.Values
+                .Where(c => !c.IsToken && c.PackId is ("sv2-01" or "传说揭幕") && c.Rarity >= 3 && !usedInLadder.Contains(c.CardId))
+                .OrderBy(c => c.CardId)
+                .Take(10)
+                .Select(c => c.CardId)
+                .ToHashSet();
+            excludedCores = [];
+            ProgressDocLogger.Log(repoRoot, $"[Roster] 已载入 {curatedLadderDecks.Count} 套真实天梯构筑（每职业2套真实+2套自由生成），零样本留出卡 {heldOutCardIds.Count} 张（与真实构筑零重叠）。");
+        }
+        else
+        {
+            heldOutCardIds = exclusions.CardIds.ToHashSet();
+            excludedCores = exclusions.CoreCombinations;
+        }
         var (trainDecks, heldOutDecks) = BuildDisjointTrainAndHoldoutDecks(masterPool, masterView, settings, encoder,
-            heldOutCardIds, exclusions.CoreCombinations);
+            heldOutCardIds, excludedCores, curatedLadderDecks);
         OmegaResearchRun.WriteJson(Path.Combine(workDir, "rosters.json"), new
         {
             train = trainDecks.Select(d => new { d.Key, d.Deck }),
             holdout = heldOutDecks.Select(d => new { d.Key, d.Deck }),
             heldOutCardIds = heldOutCardIds.Order(),
-            heldOutCoreCombinations = exclusions.CoreCombinations
+            heldOutCoreCombinations = excludedCores
         });
         var zeroShotIndices = heldOutCardIds
             .Where(cid => encoder.CardIdToIndex.ContainsKey(cid))
@@ -980,9 +1001,9 @@ internal static class OmegaTrainingPipeline
             "ReshadowZero V5 (HistoryTree N=32, 1-Turn)",
             "Legacy Greedy Pilot",
             workerPools, heldOutDecks, pairCount: evaluationBlocks, baseSeed: 365000,
-            makeChallenger: (_, _) => new OmegaHistoryPilot(encoder, finalInferencer,
+            makeChallenger: (rt, _) => new OmegaHistoryPilot(encoder, finalInferencer,
                 simulationBudget: 32, leafBatchSize: 8, maxSearchDepth: 16, maxSearchTurns: 1, enableEnemyResponse: true,
-                useAutoregressiveChoice: false),
+                useAutoregressiveChoice: false, pool: rt, exactLethalNodeLimit: 128),
             makeDefender: (_, d) => new LegacyPilotAdapter(new Pilot(d.Ai, 77)),
             evidenceDirectory: Path.Combine(workDir, "duels", "zeroVsLegacy"),
             evidenceFiles: [astBankPath, finalProdCkpt, finalProdRnet, Path.Combine(repoRoot, "tools", "reshadow_omega", "omega_core.py")]);
@@ -993,9 +1014,9 @@ internal static class OmegaTrainingPipeline
             "ReshadowZero V5 (HistoryTree N=32, 1-Turn)",
             "Pure ReshadowNet (0-Search)",
             workerPools, heldOutDecks, pairCount: evaluationBlocks, baseSeed: 395000,
-            makeChallenger: (_, _) => new OmegaHistoryPilot(encoder, finalInferencer,
+            makeChallenger: (rt, _) => new OmegaHistoryPilot(encoder, finalInferencer,
                 simulationBudget: 32, leafBatchSize: 8, maxSearchDepth: 16, maxSearchTurns: 1, enableEnemyResponse: true,
-                useAutoregressiveChoice: false),
+                useAutoregressiveChoice: false, pool: rt, exactLethalNodeLimit: 128),
             makeDefender: (rt, d) => new GumbelSearchPilot(rt, encoder, finalInferencer, d.Deck,
                 simulationBudget: 0, enableExactLethalVerifier: false),
             evidenceDirectory: Path.Combine(workDir, "duels", "zeroVsPureNet"),
@@ -1007,9 +1028,9 @@ internal static class OmegaTrainingPipeline
             "ReshadowZero V5 (HistoryTree N=32, 1-Turn)",
             "Gen-0 Symbolic Beam Teacher (w=5,d=4)",
             workerPools, heldOutDecks, pairCount: evaluationBlocks, baseSeed: 710000,
-            makeChallenger: (_, _) => new OmegaHistoryPilot(encoder, finalInferencer,
+            makeChallenger: (rt, _) => new OmegaHistoryPilot(encoder, finalInferencer,
                 simulationBudget: 32, leafBatchSize: 8, maxSearchDepth: 16, maxSearchTurns: 1, enableEnemyResponse: true,
-                useAutoregressiveChoice: false),
+                useAutoregressiveChoice: false, pool: rt, exactLethalNodeLimit: 128),
             makeDefender: (rt, d) => new BootstrapBeamTeacher(rt, d.Deck, sharedProfiles,
                 beamWidth: 5, maxDepth: 4, bridgeTopK: 0, determinizations: 1),
             evidenceDirectory: Path.Combine(workDir, "duels", "zeroVsTeacher"),
@@ -1019,9 +1040,9 @@ internal static class OmegaTrainingPipeline
 
         // Gate 5B: 战术残局 100% 通过
         var puzzleRes = TacticalBenchmarkSuite.EvaluateAll(masterPool,
-            (_, _) => new OmegaHistoryPilot(encoder, finalInferencer,
+            (rt, _) => new OmegaHistoryPilot(encoder, finalInferencer,
                 simulationBudget: 32, leafBatchSize: 8, maxSearchDepth: 16, maxSearchTurns: 1, enableEnemyResponse: true,
-                useAutoregressiveChoice: false), verbose: verbose);
+                useAutoregressiveChoice: false, pool: rt, exactLethalNodeLimit: 128), verbose: verbose);
         int puzzlesPassed = puzzleRes.Count(p => p.Passed);
         string failedP = puzzlesPassed < puzzleRes.Count
             ? " 未过: " + string.Join(", ", puzzleRes.Where(x => !x.Passed).Select(x => $"{x.Id}({x.Detail})"))
@@ -1234,9 +1255,60 @@ internal static class OmegaTrainingPipeline
             throw new InvalidOperationException("CUDA training or evaluation recorded a fault or SIMD fallback.");
     }
 
+    internal static List<Candidate> LoadCuratedLadderDecks(
+        string gameRoot, CardPoolRuntime masterPool, CardPool masterView, SearchSettings settings)
+    {
+        var result = new List<Candidate>();
+        string dir = Environment.GetEnvironmentVariable("OMEGA_LADDER_DECKS_DIR");
+        if (string.IsNullOrWhiteSpace(dir))
+            dir = Path.Combine(gameRoot, "decks", "ladder-sv2-01");
+        if (!Directory.Exists(dir)) return result;
+
+        var aiByClan = settings.Ais.ToDictionary(a => a.LeaderClan, StringComparer.OrdinalIgnoreCase);
+        foreach (var file in Directory.GetFiles(dir, "*.deck.json").OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+        {
+            string fname = Path.GetFileName(file);
+            if (fname.StartsWith("official", StringComparison.OrdinalIgnoreCase)) continue;
+            using var doc = JsonDocument.Parse(File.ReadAllText(file));
+            var root = doc.RootElement;
+            string clan = root.TryGetProperty("leader_clan", out var lc) ? lc.GetString() :
+                          root.TryGetProperty("leaderClan", out var lc2) ? lc2.GetString() : null;
+            if (string.IsNullOrWhiteSpace(clan) || !aiByClan.TryGetValue(clan, out var ai)) continue;
+            string name = root.TryGetProperty("name", out var nm) ? nm.GetString() : Path.GetFileNameWithoutExtension(fname);
+            string deckId = root.TryGetProperty("deck_id", out var did) ? did.GetString() : Path.GetFileNameWithoutExtension(fname);
+            if (!root.TryGetProperty("cards", out var cardsEl) || cardsEl.ValueKind != JsonValueKind.Array) continue;
+
+            var cards = new List<(int cardId, int count)>();
+            bool allKnown = true;
+            foreach (var item in cardsEl.EnumerateArray())
+            {
+                int cid = item.TryGetProperty("card_id", out var ci) ? ci.GetInt32() : item.GetProperty("cardId").GetInt32();
+                int cnt = item.GetProperty("count").GetInt32();
+                if (!masterPool.AllCards.ContainsKey(cid)) { allKnown = false; break; }
+                cards.Add((cid, cnt));
+            }
+            if (!allKnown || cards.Sum(x => x.count) < masterView.BaseRules.MinDeckSize) continue;
+
+            var deck = new ConstructedDeck
+            {
+                DeckId = deckId ?? fname,
+                Name = name ?? fname,
+                PoolId = masterPool.PoolId,
+                LeaderClan = clan,
+                Cards = cards,
+            };
+            var frozen = OmegaEvidence.FrozenDeck(deck);
+            var profile = DeckRuleResolver.ResolveAndValidate(frozen, masterView);
+            string key = $"{clan}|ladder|{deckId}|{string.Join(",", cards.OrderBy(x => x.cardId).Select(x => $"{x.cardId}x{x.count}"))}";
+            result.Add(new Candidate(ai, frozen, profile, key));
+        }
+        return result;
+    }
+
     internal static (List<Candidate> TrainDecks, List<Candidate> HeldOutDecks) BuildDisjointTrainAndHoldoutDecks(
         CardPoolRuntime masterPool, CardPool masterView, SearchSettings settings, OmegaEncoder encoder,
-        IReadOnlySet<int> zeroShotExcludedIds = null, int[][] excludedCores = null)
+        IReadOnlySet<int> zeroShotExcludedIds = null, int[][] excludedCores = null,
+        IReadOnlyList<Candidate> curatedTrainDecks = null)
     {
         var trainGenerators = settings.Ais
             .Select(ai => new SynergyDeckGenerator(masterPool, masterView, ai, encoder.SemanticProfiles, extraExcludedCardIds: zeroShotExcludedIds))
@@ -1251,28 +1323,59 @@ internal static class OmegaTrainingPipeline
         var heldOutDecks = new List<Candidate>(21);
         var trainKeys = new HashSet<string>();
 
-        (double Pace, double Burst)[] trainAnchors =
+        (double Pace, double Burst)[] defaultAnchors =
         [
             (0.12, 0.15), (0.28, 0.30), (0.45, 0.42),
             (0.62, 0.55), (0.76, 0.78), (0.88, 0.92),
+        ];
+        (double Pace, double Burst)[] supplementAnchors =
+        [
+            (0.25, 0.25), (0.75, 0.75),
         ];
         (double Pace, double Burst)[] holdoutAnchors =
         [
             (0.22, 0.24), (0.52, 0.48), (0.80, 0.86),
         ];
+        bool useCurated = curatedTrainDecks is { Count: > 0 };
         for (int gIdx = 0; gIdx < settings.Ais.Length; gIdx++)
         {
             var tGen = trainGenerators[gIdx];
             var hGen = holdoutGenerators[gIdx];
-            foreach (var (pace, burst) in trainAnchors)
+            if (useCurated)
             {
-                for (int rep = 0; rep < 2; rep++)
+                string clan = settings.Ais[gIdx].LeaderClan;
+                var clanCurated = curatedTrainDecks
+                    .Where(c => string.Equals(c.Ai.LeaderClan, clan, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                foreach (var c in clanCurated)
                 {
+                    if (trainKeys.Add(c.Key)) trainDecks.Add(c);
+                }
+                // 每个职业补足到 4 套（2 套真实天梯构筑 + 2 套不同节奏风格的自由生成构筑）
+                int need = Math.Max(0, 4 - clanCurated.Count);
+                for (int s = 0; s < need; s++)
+                {
+                    var (pace, burst) = supplementAnchors[s % supplementAnchors.Length];
                     for (int tries = 0; tries < 32; tries++)
                     {
                         var d = tGen.SampleTabulaRasa(trainRng, pace, burst);
                         if (d != null && !ContainsExcludedCore(d, excludedCores) && trainKeys.Add(d.Key))
                         { trainDecks.Add(d); break; }
+                    }
+                }
+            }
+            else
+            {
+                foreach (var (pace, burst) in defaultAnchors)
+                {
+                    for (int rep = 0; rep < 2; rep++)
+                    {
+                        for (int tries = 0; tries < 32; tries++)
+                        {
+                            var d = tGen.SampleTabulaRasa(trainRng, pace, burst);
+                            if (d != null && !ContainsExcludedCore(d, excludedCores) && trainKeys.Add(d.Key))
+                            { trainDecks.Add(d); break; }
+                        }
                     }
                 }
             }
@@ -2136,22 +2239,23 @@ internal static class OmegaTrainingPipeline
                 // （EnumerateDiscoverPool）仍可能刷出它们；不掩码就会按「已见卡正下标」编码，并污染 loss_bel_slot。
                 var zsMask = zeroShotExcludedIds != null ? new HashSet<int>(zeroShotExcludedIds) : null;
                 int anchorSims = Math.Max(4, stage5Sims * 3 / 5);
-                ITacticalAgent a0 = new GumbelSearchPilot(rt, encoder, currentModel, d0.Deck,
-                    simulationBudget: stage5Sims, maxSampledActions: 6, addGumbelNoise: true,
-                    enableExactLethalVerifier: true, maskedZeroShotCardIds: zsMask, trajectorySink: steps,
-                    exactLethalNodeLimit: lethalNodes);
+                // 267.md P0-2：Stage 5 自对弈统一迁至 OmegaHistoryPilot（接入精确斩杀验证器），消除训评搜索器割裂
+                ITacticalAgent a0 = new OmegaHistoryPilot(encoder, currentModel,
+                    simulationBudget: stage5Sims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: 1,
+                    enableEnemyResponse: true, useGumbelNoise: true, useAutoregressiveChoice: false,
+                    maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes, trajectorySink: steps);
 
                 int mode = episode % 20;
                 ITacticalAgent a1 = mode < 11
-                    ? new GumbelSearchPilot(rt, encoder, currentModel, d1.Deck,
-                        simulationBudget: stage5Sims, maxSampledActions: 6, addGumbelNoise: true,
-                        enableExactLethalVerifier: true, maskedZeroShotCardIds: zsMask, trajectorySink: steps,
-                        exactLethalNodeLimit: lethalNodes)
+                    ? new OmegaHistoryPilot(encoder, currentModel,
+                        simulationBudget: stage5Sims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: 1,
+                        enableEnemyResponse: true, useGumbelNoise: true, useAutoregressiveChoice: false,
+                        maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes, trajectorySink: steps)
                     : mode < 16
-                        ? new GumbelSearchPilot(rt, encoder, historicalAnchorModel, d1.Deck,
-                            simulationBudget: anchorSims, maxSampledActions: 6, addGumbelNoise: false,
-                            enableExactLethalVerifier: true, maskedZeroShotCardIds: zsMask,
-                            exactLethalNodeLimit: lethalNodes)
+                        ? new OmegaHistoryPilot(encoder, historicalAnchorModel,
+                            simulationBudget: anchorSims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: 1,
+                            enableEnemyResponse: true, useGumbelNoise: false, useAutoregressiveChoice: false,
+                            maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes)
                         : new BootstrapBeamTeacher(rt, d1.Deck, sharedProfiles, beamWidth: 5, maxDepth: 4, bridgeTopK: 1, determinizations: 1);
 
                 var (_, winner) = Environment.GetEnvironmentVariable("OMEGA_SYNCHRONOUS_MATCHES") == "1"

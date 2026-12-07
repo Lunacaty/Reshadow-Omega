@@ -1075,6 +1075,7 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
             PlayerActionKind.Attack when a.Target?.Zone == ZoneRef.Leader => 4.2 + (a.Subject?.Attack ?? 0) * 0.5,
             PlayerActionKind.PlayCard when a.Subject?.Def?.Kind == CardKind.Follower => 3.0 + (a.Subject.Def.BaseCost) * 0.5,
             PlayerActionKind.Attack => 2.6 + (a.Target?.Attack ?? 0) * 0.4,
+            PlayerActionKind.FuseCards => 0.85,
             PlayerActionKind.EndTurn => 0.2,
             _ => 0.1,
         });
@@ -1117,8 +1118,9 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
             hc.Add((b.Def?.CardId ?? 0, b.Attack, b.Life, b.AttackedThisTurn, b.IsEvolved, b.IsSuperEvolved));
         foreach (var b in foe.Board)
             hc.Add((b.Def?.CardId ?? 0, b.Attack, b.Life, s.HasEffectiveKeyword(b, s.Schema.Keyword("barrier"))));
+        var fuseCountKey = s.Schema.Counter("fuse_count");
         foreach (var h in own.Hand.OrderBy(x => x.Def?.CardId ?? 0).ThenBy(x => s.EffectiveCost(x)))
-            hc.Add((h.Def?.CardId ?? 0, s.EffectiveCost(h)));
+            hc.Add((h.Def?.CardId ?? 0, s.EffectiveCost(h), s.ReadEntityCounter(h, fuseCountKey), h.FusedThisTurn));
         return hc.ToHashCode();
     }
 

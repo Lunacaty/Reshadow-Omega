@@ -152,6 +152,7 @@ internal sealed class Arena(CardPoolRuntime runtime, int maxDecisions)
                     PlayerActionKind.Evolve => 3,
                     PlayerActionKind.Attack when a.Target?.Zone == ZoneRef.Leader => 4,
                     PlayerActionKind.PlayCard => 5,
+                    PlayerActionKind.FuseCards => 5,
                     PlayerActionKind.Attack => 6,
                     PlayerActionKind.EngageAmulet => 7,
                     _ => 8,

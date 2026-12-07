@@ -199,6 +199,7 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         public float[] ActNorm = new float[OmegaEncoder.MaxActions * d];
         public float[] ActQkv = new float[OmegaEncoder.MaxActions * 3 * d];
         public float[] ActAttnOut = new float[OmegaEncoder.MaxActions * d];
+        public byte[] ActRelKeys = new byte[OmegaEncoder.MaxActions * OmegaEncoder.MaxActions];
         public readonly float[] PolHid = new float[d / 2];
         public readonly float[] CondVec = new float[d];
         public readonly float[] AdaBuf = new float[2 * d];
@@ -215,6 +216,8 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
                 ActQkv = new float[actN * 3 * dim];
                 ActAttnOut = new float[actN * dim];
             }
+            if (actN * actN > ActRelKeys.Length)
+                ActRelKeys = new byte[actN * actN];
         }
     }
 
@@ -1079,7 +1082,8 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
             var actDstPos = actN <= 64 ? stackalloc bool[actN] : new bool[actN];
             for (int a = 0; a < actN; a++)
                 actDstPos[a] = obs.ActionDstTokens[a] > 0 || obs.ActionFeatures[a * aDim + OmegaEncoder.ExplicitDestinationFeature] > 0.5f;
-            var actRelKeys = new byte[actN * actN];
+            // 268.md P1-4：复用 ThreadScratch.ActRelKeys 消除每次推理堆分配与宽动作 LOH GC
+            var actRelKeys = sc.ActRelKeys;
             for (int qi = 0; qi < actN; qi++)
             {
                 if (!obs.LegalActionMask[qi]) continue;
