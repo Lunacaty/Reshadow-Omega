@@ -220,6 +220,11 @@ def _train_pipeline(args, batch_scope):
     if device.type == "cuda":
         torch.set_float32_matmul_precision("highest" if args.deterministic else "high")
         torch.backends.cudnn.allow_tf32 = not args.deterministic
+        env_bs = os.environ.get("OMEGA_TRAIN_BATCH_SIZE")
+        if env_bs:
+            args.batch_size = max(16, int(env_bs))
+        elif args.batch_size > 128 and torch.cuda.get_device_properties(device).total_memory <= 17 * (1024 ** 3):
+            args.batch_size = 128
         if getattr(args, "auto_prefetch_training", False) and not args.preload_training and not os.environ.get("OMEGA_GPU_SLICE_DIRECTORY"):
             args.prefetch_training = True
     if args.prefetch_training and device.type != "cuda":
@@ -947,6 +952,8 @@ def _train_pipeline(args, batch_scope):
             checkpoint(epoch + 1, 0, None)
         print("TRAIN_EPOCH " + json.dumps({"epoch": epoch, "epochs": args.epochs,
             "optimizerBatches": optimizer_steps, "elapsedSec": round(time.time() - t0, 2), **val_m}), flush=True)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         next_batch = 0
         if early_stop_patience > 0 and no_improve_epochs >= early_stop_patience:
             print(f"[train_omega] early stopping at epoch {epoch} (no improvement for {no_improve_epochs} epochs)", flush=True)
