@@ -26,15 +26,17 @@ internal sealed class OmegaTrajectoryShards
     }
 
     internal int Restore(int index, int seed) => Restore(index, seed, _previous ?? output);
-    private static ReadOnlySpan<byte> Header => "OTRAJ008"u8;
+    private static ReadOnlySpan<byte> Header => "OTRAJ010"u8;
 
     private string PathFor(int index) => Path.Combine(_directory, $"{index:D8}.episode");
     private static long EpisodeId(int index, int seed) => ((long)seed << 32) | (uint)index;
 
-    private int RowWidth => 20 + 3 * cards +
+    private const int Otraj010TailBytes = 56;
+    private int RowWidth => 20 + Otraj010TailBytes + 3 * cards +
         OmegaEncoder.MaxEntityTokens * (5 + 4 * OmegaEncoder.EntityFeatureDim) +
         OmegaEncoder.MaxActions * (8 + 4 * OmegaEncoder.ActionFeatureDim);
-    private int LegacyRowWidth => RowWidth - sizeof(float) * (
+    private int Otraj008RowWidth => RowWidth - Otraj010TailBytes;
+    private int LegacyRowWidth => Otraj008RowWidth - sizeof(float) * (
         OmegaEncoder.MaxEntityTokens * (OmegaEncoder.EntityFeatureDim - OmegaEncoder.LegacyEntityFeatureDim) +
         OmegaEncoder.MaxActions * (OmegaEncoder.ActionFeatureDim - OmegaEncoder.LegacyActionFeatureDim));
 
@@ -65,9 +67,12 @@ internal sealed class OmegaTrajectoryShards
         int rows = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(prefix.AsSpan(16));
         var magic = prefix.AsSpan(0, 8);
         bool current = magic.SequenceEqual(Header);
+        bool v008 = magic.SequenceEqual("OTRAJ008"u8);
         bool legacy = magic.SequenceEqual("OTRAJ002"u8) || magic.SequenceEqual("OTRAJ003"u8);
-        if ((!current && !legacy) || id != expectedId || rows <= 0 ||
-            (reader.Length != 20 + (long)rows * RowWidth && (!legacy || reader.Length != 20 + (long)rows * LegacyRowWidth)))
+        bool validLen = (current && reader.Length == 20 + (long)rows * RowWidth)
+            || (v008 && reader.Length == 20 + (long)rows * Otraj008RowWidth)
+            || (legacy && reader.Length == 20 + (long)rows * LegacyRowWidth);
+        if ((!current && !v008 && !legacy) || id != expectedId || rows <= 0 || !validLen)
             throw new InvalidDataException($"Corrupt trajectory shard: {reader.Name}");
         return rows;
     }

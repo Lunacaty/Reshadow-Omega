@@ -34,6 +34,7 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
     private readonly float _temperature;
     private readonly bool _enableEnemyResponse;
     private readonly bool _fastLeafEval;
+    private readonly int _maxSearchMs;
     private readonly bool _useAutoregressiveChoice;
     private readonly double _particleNullFallbackProb;
     private readonly HashSet<int> _maskedZeroShotCardIds;
@@ -42,9 +43,29 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
     private readonly List<TrajectoryStepRecord> _trajectorySink;
     private readonly GumbelSearchPilot _lethalVerifier;
     private readonly Queue<int[]> _queuedVerifiedChoices = new();
+    private readonly bool _recordChoicePolicy;
     private readonly long _episodeId;
     private int _loggedDecisionCounter;
     private Random _evaluationRng;
+
+    // 跨步同回合精确观测张量缓存（KV-Cache 式零损置换表）：
+    // 仅以完整神经网络输入张量哈希 ComputePolicyObservationHash 为键，
+    // 顺序改变若导致任何规则/状态/合法动作差异则哈希必不同、绝不误命中；
+    // 换回合、换视角或换对局（BattleState 引用变化）时自动清空，且设 4096 硬上限防内存膨胀。
+    private readonly Dictionary<ulong, (float Loss, float Draw, float Win)> _turnTransposition = new();
+    private readonly Dictionary<ulong, float[]> _turnPolicyCache = new();
+    private BattleState _cacheStateRef;
+    private int _cacheViewer = -1;
+    private int _cacheTurn = -1;
+    // 回合内子树复用（Intra-Turn Tree Reuse）：走完本回合第 1 步后，把对应子节点直接提升为下一步根节点，
+    // 零额外算力把回合内有效搜索深度翻 3~5 倍（解决连击/斩杀出牌顺序算不透的问题）。
+    private HistoryNode _lastRootNode;
+    private int _lastChosenActIdx = -1;
+    private readonly bool _enableTreeReuse = Environment.GetEnvironmentVariable("OMEGA_DISABLE_TREE_REUSE") != "1";
+    // 自适应 2 回合前瞻（OMEGA_TWO_TURN_MIN_TURN=5）：从指定回合起自动把 maxSearchTurns 从 1 扩到 2，
+    // 让搜索树直接看见“本回合留牌/留必杀/留进化/融大造物 → 下回合反杀或斩杀”的跨回合收益。
+    private readonly int _twoTurnMinTurn = int.TryParse(Environment.GetEnvironmentVariable("OMEGA_TWO_TURN_MIN_TURN"), out int tmt)
+        ? Math.Clamp(tmt, 0, 30) : 0;
 
     // 262.md P0-4：对齐 GumbelCVisit=12.0，防止 1-visit 单决定化噪声乘以 12.5 掀翻先验
     private const double GumbelCVisit = 12.0;
@@ -167,6 +188,7 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
     }
 
     public int LastTranspositionHits { get; private set; }
+    internal bool LastRootReused { get; private set; }
     public int LastBatchedWaves { get; private set; }
     public int LastSimulationsRun { get; private set; }
     public int LastSimulationsRequested { get; private set; }
@@ -201,8 +223,11 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         double particleNullFallbackProb = 0.2,
         HashSet<int> maskedZeroShotCardIds = null,
         CardPoolRuntime pool = null,
-        int exactLethalNodeLimit = 128,
-        List<TrajectoryStepRecord> trajectorySink = null)
+        int exactLethalNodeLimit = 512,
+        List<TrajectoryStepRecord> trajectorySink = null,
+        bool? fastLeafEval = null,
+        int maxSearchMs = 0,
+        bool recordChoicePolicy = false)
     {
         _encoder = encoder;
         _inferencer = inferencer;
@@ -213,7 +238,7 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         // 263.md 5.2：低预算 (sims<=32) 收紧单树波宽上限为 3，避免同波次多 walker 撞在同一未展开子节点上
         int effectiveLeafBatch = _simulationBudget is > 0 and <= 32 ? Math.Min(leafBatchSize, 3) : leafBatchSize;
         _leafBatchSize = Math.Clamp(effectiveLeafBatch, 1, 64);
-        _maxSearchDepth = Math.Clamp(maxSearchDepth, 1, 24);
+        _maxSearchDepth = Math.Clamp(maxSearchDepth, 1, 36);
         _maxSearchTurns = Math.Clamp(maxSearchTurns, 0, 4);
         _cPuct = cPuct;
         _virtualLoss = virtualLoss;
@@ -222,6 +247,7 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         _temperature = Math.Max(1e-3f, temperature);
         _onPolicyLog = onPolicyLog;
         _trajectorySink = trajectorySink;
+        _recordChoicePolicy = recordChoicePolicy;
         _episodeId = episodeId;
         _enableEnemyResponse = enableEnemyResponse;
         _useAutoregressiveChoice = useAutoregressiveChoice;
@@ -233,9 +259,11 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
                 simulationBudget: _simulationBudget, enableExactLethalVerifier: true,
                 maskedZeroShotCardIds: maskedZeroShotCardIds, exactLethalNodeLimit: exactLethalNodeLimit);
         }
-        // 261.md 4.1：按预算分档控制叶尾展开——高预算多回合搜索/重分析 (N>=64, turns>=1) 默认快叶直读价值头，低预算 (N<=32) 保留 258 轻量尾补全
+        // 261.md 4.1：按预算分档控制叶尾展开——高预算多回合搜索/重分析 (N>=64, turns>=1) 默认快叶直读价值头，低预算 (N<=32) 保留 258 轻量尾补全；
+        // 也允许调用方（如单线程 CPU 游戏客户端）显式开启 fastLeafEval 避免叶尾展开卡顿。
         string fastLeafEnv = Environment.GetEnvironmentVariable("OMEGA_FAST_LEAF_EVAL");
-        _fastLeafEval = fastLeafEnv == "1" || (fastLeafEnv != "0" && _simulationBudget >= 64 && _maxSearchTurns >= 1);
+        _fastLeafEval = fastLeafEval ?? (fastLeafEnv == "1" || (fastLeafEnv != "0" && _simulationBudget >= 64 && _maxSearchTurns >= 1));
+        _maxSearchMs = Math.Max(0, maxSearchMs);
         if (_onPolicyLog != null && _simulationBudget > 0)
             throw new InvalidOperationException("On-policy PPO logging requires simulationBudget=0; route search-improved policies to distillation.");
     }
@@ -245,7 +273,7 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
 
     internal void InitializeMatchSampling(int seed)
     {
-        if (UsesSampledPolicy)
+        if (UsesSampledPolicy || _recordChoicePolicy)
             _evaluationRng = new Random(seed);
     }
 
@@ -275,9 +303,16 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         double logp = 0;
         for (int i = 0; i + 1 < obs.ActionCount; i += 2)
         {
-            var policy = (i == 0 || !_useAutoregressiveChoice) ? pred : await _inferencer.EvaluateAsync(
-                WithSelectionPrefix(obs, order, i / 2, obs.ActionCount / 2), OmegaOutput.Policy).ConfigureAwait(false);
-            var pick = SelectFromLogits(policy.PolicyLogits, [i, i + 1], rng, _temperature);
+            var decision = i == 0 || !_useAutoregressiveChoice
+                ? obs : WithSelectionPrefix(obs, order, i / 2, obs.ActionCount / 2);
+            var policy = decision == obs ? pred : await _inferencer.EvaluateAsync(decision, OmegaOutput.Policy).ConfigureAwait(false);
+            int[] allowed = [i, i + 1];
+            var pick = SelectFromLogits(policy.PolicyLogits, allowed, rng, _temperature);
+            if (_recordChoicePolicy && seed.HasValue && _trajectorySink != null)
+            {
+                RecordPhaseDecision(state, player, decision, phase: 1, turnNumber: 0,
+                    allowed, policy.PolicyLogits, pick.Action);
+            }
             order[pick.Action] = (byte)(i / 2 + 1);
             actionLogp[pick.Action] = (float)pick.Logp;
             logp += pick.Logp;
@@ -287,7 +322,7 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         if (seed.HasValue && obs.ActionCount > 0)
             LogDecision(state, player, tracker, obs, 1, Array.FindIndex(order, rank => rank == 1), logp,
                 pred.WinScore, order, actionLogp: actionLogp, log: log);
-        if (_simulationBudget > 0 && _trajectorySink != null && obs.ActionCount > 0)
+        if (_trajectorySink != null && obs.ActionCount > 0 && (!_recordChoicePolicy || !seed.HasValue))
             RecordUnsearchedPhaseTrajectoryStep(state, player, obs, phaseFlag: 1, turnNumber: 0);
         return selected.ToArray();
     }
@@ -305,7 +340,17 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         {
             var queued = _queuedVerifiedChoices.Dequeue();
             if (queued.Length >= prompt.MinSelect && queued.Length <= maximum && queued.All(c => candidates.Contains(c)))
+            {
+                if (_recordChoicePolicy && recordTrajectory && _trajectorySink != null
+                    && prompt.MinSelect == 1 && maximum == 1 && candidates.Length > 1)
+                {
+                    var decision = _encoder.EncodePendingChoice(runner, prompt, candidates, _maskedZeroShotCardIds, tracker, fullActionSet: true);
+                    int chosen = Array.IndexOf(candidates, queued[0]);
+                    RecordPhaseDecision(runner.State, prompt.PlayerId, decision, phase: 2, runner.State.TurnNumber,
+                        Enumerable.Range(0, candidates.Length).ToArray(), logits: null, chosen);
+                }
                 return queued;
+            }
             _queuedVerifiedChoices.Clear();
         }
         // The VM executes mode branches in mode-number order regardless of submission order.
@@ -355,9 +400,15 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         {
             bool mayStop = _useAutoregressiveChoice && prompt.MinSelect < maximum && selected.Count >= prompt.MinSelect;
             if (mayStop) remaining.Add(candidates.Length);
-            var policy = (selected.Count == 0 || !_useAutoregressiveChoice) ? pred : await _inferencer.EvaluateAsync(
-                WithSelectionPrefix(obs, order, selected.Count, maximum), OmegaOutput.Policy).ConfigureAwait(false);
+            var decision = selected.Count == 0 || !_useAutoregressiveChoice
+                ? obs : WithSelectionPrefix(obs, order, selected.Count, maximum);
+            var policy = decision == obs ? pred : await _inferencer.EvaluateAsync(decision, OmegaOutput.Policy).ConfigureAwait(false);
             var pick = SelectFromLogits(policy.PolicyLogits, remaining, rng, _temperature);
+            if (_recordChoicePolicy && seed.HasValue && recordTrajectory && _trajectorySink != null && remaining.Count > 1)
+            {
+                RecordPhaseDecision(runner.State, prompt.PlayerId, decision, phase: 2, runner.State.TurnNumber,
+                    remaining, policy.PolicyLogits, pick.Action);
+            }
             if (mayStop) remaining.RemoveAt(remaining.Count - 1);
             order[pick.Action] = (byte)(selected.Count + 1);
             actionLogp[pick.Action] = (float)pick.Logp;
@@ -371,7 +422,7 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
             LogDecision(runner.State, prompt.PlayerId, tracker, obs, 2,
                 Array.FindIndex(order, rank => rank == 1), logp, pred.WinScore, order, prompt.MinSelect, maximum,
                 midAbilityPending: runner.PreAction == null, actionLogp: actionLogp);
-        if (recordTrajectory && _simulationBudget > 0 && _trajectorySink != null && obs.ActionCount > 1)
+        if (recordTrajectory && _trajectorySink != null && obs.ActionCount > 1 && (!_recordChoicePolicy || !seed.HasValue))
             RecordUnsearchedPhaseTrajectoryStep(runner.State, prompt.PlayerId, obs, phaseFlag: 2, turnNumber: runner.State.TurnNumber);
         return selected.ToArray();
     }
@@ -440,6 +491,7 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         PublicHandTracker handTracker = null)
     {
         LastTranspositionHits = 0;
+        LastRootReused = false;
         LastBatchedWaves = 0;
         LastSimulationsRun = 0;
         LastSimulationsRequested = 0;
@@ -490,8 +542,10 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
             var sampleWorld = await CreateParticleSamplerAsync(runner.State, viewer, handTracker, rootEval.OpponentDeckPosterior).ConfigureAwait(false);
             if (_lethalVerifier != null)
             {
+                int lethalWallMs = _maxSearchMs > 0 ? Math.Max(250, _maxSearchMs / 3) : 0;
                 var (exactWinIdx, winChoices) = await _lethalVerifier.TryFindExactEngineTerminalWinAsync(
-                    runner, legalActions, rootEval.RawLogits, viewer, stepSeed, beliefPrior, slotBeliefs, sampleWorld).ConfigureAwait(false);
+                    runner, legalActions, rootEval.RawLogits, viewer, stepSeed, beliefPrior, slotBeliefs, sampleWorld,
+                    maxWallMs: lethalWallMs).ConfigureAwait(false);
                 if (exactWinIdx >= 0 && exactWinIdx < legalActions.Count)
                 {
                     foreach (var ch in winChoices) _queuedVerifiedChoices.Enqueue(ch);
@@ -511,8 +565,65 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
                     return exactWinIdx;
                 }
             }
-            var rootNode = new HistoryNode("ROOT", rootEval.PolicyProbs, rootEval.RawLogits, paginated.CanonicalKeys, viewer);
-            var transposition = new Dictionary<ulong, (float Loss, float Draw, float Win)>();
+            // 训练自博弈根节点 Dirichlet 探索噪声 + 最低先验保底：
+            // 仅作用于 rootNode.Priors（驱动 PUCT 试探被教师压成 0.1% 的冷门长线动作如拍引擎护符），
+            // 绝不污染 rootNode.RawLogits（确保 Completed-Q 蒸馏目标纯净），且评估/实战（_useGumbelNoise=false）完全不触发。
+            float[] rootPriors = rootEval.PolicyProbs;
+            if (_useGumbelNoise && rootPriors.Length > 1)
+            {
+                double eps = double.TryParse(Environment.GetEnvironmentVariable("OMEGA_ROOT_DIRICHLET_EPS"),
+                    System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double envEps)
+                    ? Math.Clamp(envEps, 0.0, 0.5) : 0.20;
+                if (eps > 1e-6)
+                {
+                    double alpha = double.TryParse(Environment.GetEnvironmentVariable("OMEGA_ROOT_DIRICHLET_ALPHA"),
+                        System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double envAlpha)
+                        ? Math.Clamp(envAlpha, 0.05, 2.0) : 0.35;
+                    rootPriors = MixDirichletNoise(rootPriors, eps, alpha, Seeds.Combine(stepSeed, 7919));
+                }
+            }
+            int curTurnNum = runner.State.PlayerTurnNumber(viewer);
+            bool sameTurnContext = ReferenceEquals(_cacheStateRef, runner.State) && _cacheViewer == viewer && _cacheTurn == curTurnNum;
+            if (!sameTurnContext || _turnTransposition.Count > 4096 || _turnPolicyCache.Count > 2048)
+            {
+                _turnTransposition.Clear();
+                _turnPolicyCache.Clear();
+                _lastRootNode = null;
+                _lastChosenActIdx = -1;
+                _cacheStateRef = runner.State;
+                _cacheViewer = viewer;
+                _cacheTurn = curTurnNum;
+            }
+            HistoryNode rootNode = null;
+            if (_enableTreeReuse && sameTurnContext && _lastRootNode != null && _lastChosenActIdx >= 0)
+            {
+                ulong curRootHash = ComputeFastViewerNodeHash(runner.State, viewer);
+                if (_lastRootNode.Children.TryGetValue((_lastChosenActIdx, curRootHash), out var reused)
+                    && reused.ActiveSeat == viewer
+                    && reused.Priors.Length == rootPriors.Length
+                    && reused.ActionKeys.Length == paginated.CanonicalKeys.Length)
+                {
+                    bool keysMatch = true;
+                    for (int ki = 0; ki < paginated.CanonicalKeys.Length; ki++)
+                    {
+                        if (!string.Equals(reused.ActionKeys[ki], paginated.CanonicalKeys[ki], StringComparison.Ordinal))
+                        {
+                            keysMatch = false;
+                            break;
+                        }
+                    }
+                    if (keysMatch)
+                    {
+                        Array.Copy(rootPriors, reused.Priors, rootPriors.Length);
+                        reused.RawLogits = rootEval.RawLogits;
+                        Array.Clear(reused.VirtualInFlight);
+                        rootNode = reused;
+                        LastRootReused = true;
+                    }
+                }
+            }
+            rootNode ??= new HistoryNode("ROOT", rootPriors, rootEval.RawLogits, paginated.CanonicalKeys, viewer);
+            var transposition = _turnTransposition;
             var rootWdlSums = new (double Loss, double Draw, double Win)[legalActions.Count];
 
             // 231.md 维度3 修复：标准 Gumbel(0,1) 噪声采样（确定性绑定 stepSeed），实现真正的 Gumbel Sequential Halving
@@ -527,22 +638,30 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
                 }
             }
 
-            // 262.md P0-4 + 267.md P0-2：N<=32 收紧 maxM 至 Clamp(budget/8, 2, 4) 避免首轮 1-visit 噪声淘汰；N>32 维持 Clamp(budget/4, 2, 8)
-            int maxM = _simulationBudget >= 4
-                ? Math.Min(legalActions.Count, _simulationBudget <= 32
-                    ? Math.Clamp(_simulationBudget / 8, 2, 4)
-                    : Math.Clamp(_simulationBudget / 4, 2, 8))
-                : Math.Min(legalActions.Count, Math.Max(1, _simulationBudget));
+            // 放宽根节点候选宽度：Sequential Halving 总模拟次数由 _simulationBudget 硬锁定，放宽 maxM 几乎零额外算力，
+            // 却能让排在第 3~8 名的正确出牌顺序（如先铺小怪再吃群体 Buff）真正进入搜索树比较。
+            // N=16/20 -> maxM=8 (8->4->2 折半), N>=32 -> 8..12；也支持 OMEGA_ROOT_MAX_M 显式覆盖。
+            int defaultMaxM = _simulationBudget >= 4
+                ? (_simulationBudget <= 28
+                    ? Math.Clamp(_simulationBudget / 2, 2, 8)
+                    : Math.Clamp(_simulationBudget / 3, 8, 12))
+                : Math.Max(1, _simulationBudget);
+            if (int.TryParse(Environment.GetEnvironmentVariable("OMEGA_ROOT_MAX_M"), out int envMaxM) && envMaxM >= 2)
+                defaultMaxM = Math.Clamp(envMaxM, 2, 16);
+            int maxM = Math.Min(legalActions.Count, defaultMaxM);
             var activeCandidates = Enumerable.Range(0, legalActions.Count)
                 .OrderByDescending(i => gumbelNoise[i] + rootEval.RawLogits[i])
                 .Take(maxM)
                 .ToList();
+
+            // Phase 0：禁用旧版按动作类型硬加探索槽（OMEGA_EXPLORE_SLOTS），保持纯策略/搜索分布干净无定向动作偏置。
 
             int rounds = Math.Max(1, (int)Math.Ceiling(Math.Log2(Math.Max(2, activeCandidates.Count))));
             int simsDone = 0;
 
             for (int r = 0; r < rounds && simsDone < _simulationBudget && activeCandidates.Count > 0; r++)
             {
+                if (_maxSearchMs > 0 && searchWatch.ElapsedMilliseconds >= _maxSearchMs) break;
                 int remBudget = _simulationBudget - simsDone;
                 int visitsPerCand = Math.Max(1, remBudget / Math.Max(1, (rounds - r) * activeCandidates.Count));
                 var roundBatch = new List<int>(activeCandidates.Count * visitsPerCand);
@@ -552,6 +671,7 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
                 // 每轮按 _leafBatchSize 切片批量评估
                 for (int offset = 0; offset < roundBatch.Count && simsDone < _simulationBudget; offset += _leafBatchSize)
                 {
+                    if (_maxSearchMs > 0 && searchWatch.ElapsedMilliseconds >= _maxSearchMs) break;
                     int waveSize = Math.Min(_leafBatchSize, Math.Min(roundBatch.Count - offset, _simulationBudget - simsDone));
                     var pendingLeaves = new List<(List<(HistoryNode Node, int ActIdx)> Path, List<(HistoryNode Node, int Action)> AvailabilityUpdates, HistoryNode ExpandParent, int ExpandActIdx, ulong ExpandPostHash, string ExpandKey, EncodedObservation[] LeafPages, int LeafActivePlayer, string[] LeafActionKeys, (float Loss, float Draw, float Win)? ImmediateWdl, EncodedObservation EvalStateObs, int EvalStateActive)>(waveSize);
 
@@ -560,9 +680,13 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
 
                     // 261.md 4.1 修复：波次内锁步前沿批处理，合并所有 PendingChoice 与敌方 NeedsActionPriors 为单次 EvaluateBatchAsync
                     int rootViewerTurnsStarted = runner.State.Players[viewer].OwnTurnsStarted;
-                    bool AtTurnHorizon(MatchRunner sim) => _maxSearchTurns > 0 && sim.ActivePlayer == viewer
-                        && sim.State.Players[viewer].OwnTurnsStarted - rootViewerTurnsStarted >= _maxSearchTurns;
-                    int depthLimit = _maxSearchTurns > 0 ? 24 : _maxSearchDepth;
+                    int effectiveMaxTurns = (_maxSearchTurns == 1 && _twoTurnMinTurn > 0 && curTurnNum >= _twoTurnMinTurn)
+                        ? 2 : _maxSearchTurns;
+                    bool AtTurnHorizon(MatchRunner sim) => effectiveMaxTurns > 0 && sim.ActivePlayer == viewer
+                        && sim.State.Players[viewer].OwnTurnsStarted - rootViewerTurnsStarted >= effectiveMaxTurns;
+                    int depthLimit = effectiveMaxTurns >= 2
+                        ? Math.Max(48, _maxSearchDepth)
+                        : (effectiveMaxTurns > 0 ? Math.Max(32, _maxSearchDepth) : _maxSearchDepth);
 
                     var walkers = new List<(int RootActIdx, MatchRunner SimRunner, PublicHandTracker SimTracker, List<(HistoryNode Node, int ActIdx)> Path, List<(HistoryNode Node, int Action)> AvailabilityUpdates, HistoryNode CurNode, int Depth, bool SimFailed, bool Done, bool NeedsOwnTail, bool NeedsEnemyTail, (float Loss, float Draw, float Win)? ImmediateWdl, EncodedObservation[] LeafPages, int LeafActive, string[] LeafKeys, HistoryNode ExpandParent, int ExpandActIdx, ulong ExpandPostHash, string ExpandKey)>(waveSize);
                     for (int w = 0; w < waveSize; w++)
@@ -781,14 +905,35 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
 
                         if (needPriors.Count > 0)
                         {
-                            LastBatchedWaves++;
-                            var priorObs = new EncodedObservation[needPriors.Count];
-                            for (int pi = 0; pi < needPriors.Count; pi++) priorObs[pi] = needPriors[pi].Merged;
-                            var priorPreds = await _inferencer.EvaluateBatchAsync(priorObs, OmegaOutput.Policy).ConfigureAwait(false);
+                            var missPriors = new List<(HistoryNode Child, PaginatedEncodedObservation Pag, EncodedObservation Merged, ulong Hash)>(needPriors.Count);
                             for (int pi = 0; pi < needPriors.Count; pi++)
                             {
-                                var (_, child, pag, _) = needPriors[pi];
-                                child.AddActionPriors(pag.CanonicalKeys, priorPreds[pi].PolicyLogits);
+                                var (_, child, pag, merged) = needPriors[pi];
+                                ulong ph = ComputePolicyObservationHash(merged, child.ActiveSeat, pag.CanonicalKeys, pag.Pages);
+                                if (_turnPolicyCache.TryGetValue(ph, out var cachedLogits) && cachedLogits.Length == pag.CanonicalKeys.Length)
+                                {
+                                    LastTranspositionHits++;
+                                    child.AddActionPriors(pag.CanonicalKeys, cachedLogits);
+                                }
+                                else
+                                {
+                                    missPriors.Add((child, pag, merged, ph));
+                                }
+                            }
+                            if (missPriors.Count > 0)
+                            {
+                                LastBatchedWaves++;
+                                var priorObs = new EncodedObservation[missPriors.Count];
+                                for (int pi = 0; pi < missPriors.Count; pi++) priorObs[pi] = missPriors[pi].Merged;
+                                var priorPreds = await _inferencer.EvaluateBatchAsync(priorObs, OmegaOutput.Policy).ConfigureAwait(false);
+                                for (int pi = 0; pi < missPriors.Count; pi++)
+                                {
+                                    var (child, pag, _, ph) = missPriors[pi];
+                                    var logits = priorPreds[pi].PolicyLogits;
+                                    if (logits != null && logits.Length == pag.CanonicalKeys.Length)
+                                        _turnPolicyCache[ph] = logits;
+                                    child.AddActionPriors(pag.CanonicalKeys, logits);
+                                }
                             }
                         }
                     }
@@ -1039,15 +1184,18 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
                         return gumbelNoise[a] + rootNode.RawLogits[a] + finalQScale * q + termBonus;
                     })
                     .First();
+
+                // Phase 0：移除根节点定向行为覆盖（原 exploreFuseIdx / exploreEndTurnIdx / exploreRandomIdx 强行覆写 gumbelWinner）。
             }
             if (rootNode.TotalVisits > 0)
             {
                 double prior = 0, weightedLoss = 0, weightedDraw = 0, weightedWin = 0;
                 for (int a = 0; a < rootWdlSums.Length; a++)
                 {
-                    if (rootNode.Visits[a] == 0) continue;
+                    double wdlMass = rootWdlSums[a].Loss + rootWdlSums[a].Draw + rootWdlSums[a].Win;
+                    if (wdlMass <= 1e-6) continue;
                     prior += rootNode.Priors[a];
-                    double weight = rootNode.Priors[a] / rootNode.Visits[a];
+                    double weight = rootNode.Priors[a] / wdlMass;
                     weightedLoss += weight * rootWdlSums[a].Loss;
                     weightedDraw += weight * rootWdlSums[a].Draw;
                     weightedWin += weight * rootWdlSums[a].Win;
@@ -1064,9 +1212,10 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
                     double prob = a < baseProbs.Length ? baseProbs[a] : 0.0;
                     if (prob <= 1e-9) continue;
                     wSum += prob;
-                    if (rootNode.Visits[a] > 0)
+                    double wdlMass = rootWdlSums[a].Loss + rootWdlSums[a].Draw + rootWdlSums[a].Win;
+                    if (wdlMass > 1e-6)
                     {
-                        double inv = 1.0 / rootNode.Visits[a];
+                        double inv = 1.0 / wdlMass;
                         loss += prob * rootWdlSums[a].Loss * inv;
                         draw += prob * rootWdlSums[a].Draw * inv;
                         win += prob * rootWdlSums[a].Win * inv;
@@ -1080,6 +1229,11 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
                 }
                 if (wSum > 1e-9)
                     LastSearchWdl = ((float)(loss / wSum), (float)(draw / wSum), (float)(win / wSum));
+            }
+            if (_enableTreeReuse)
+            {
+                _lastRootNode = rootNode;
+                _lastChosenActIdx = gumbelWinner;
             }
         }
 
@@ -1124,7 +1278,38 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         _trajectorySink.Add(new TrajectoryStepRecord(
             viewer, turnNumber, state.Players[viewer].Leader.Life / 20f,
             state.Players[1 - viewer].Leader.Life / 20f, phaseFlag, obs, null, bag, slots,
-            Source: LabelSource.PolicyPrior, RootBudget: 0, PolicyTargetValid: false, SearchWdl: null));
+            Source: LabelSource.PolicyPrior, RootBudget: 0, PolicyTargetValid: false, SearchWdl: null,
+            PolicyHeadIdx: (byte)(_inferencer is HeadScopedInferencer scope ? scope.HeadIdx : 0)));
+    }
+
+    private void RecordPhaseDecision(BattleState state, int viewer, EncodedObservation obs, byte phase, int turnNumber,
+        IReadOnlyList<int> allowed, float[] logits, int chosen)
+    {
+        var probabilities = new float[obs.ActionCount];
+        bool sampled = logits != null;
+        if (sampled)
+        {
+            float max = allowed.Max(i => logits[i]);
+            double sum = 0;
+            foreach (int index in allowed)
+            {
+                probabilities[index] = (float)Math.Exp((logits[index] - max) / _temperature);
+                sum += probabilities[index];
+            }
+            foreach (int index in allowed) probabilities[index] = (float)(probabilities[index] / sum);
+        }
+        else
+        {
+            probabilities[chosen] = 1f;
+        }
+        var (bag, slots) = TrajectorySerializer.CaptureGroundTruthForBelief(state, viewer, _encoder, obs);
+        _trajectorySink.Add(new TrajectoryStepRecord(viewer, turnNumber, state.Players[viewer].Leader.Life / 20f,
+            state.Players[1 - viewer].Leader.Life / 20f, phase, obs, probabilities,
+            bag, slots, Source: sampled ? LabelSource.PolicyPrior : LabelSource.SampledLethal,
+            RootBudget: sampled ? 0 : _simulationBudget,
+            BehaviorActionProbability: sampled ? probabilities[chosen] : null,
+            PolicyHeadIdx: (byte)(_inferencer is HeadScopedInferencer scope ? scope.HeadIdx : 0),
+            ChosenActionIdx: sampled ? (short)chosen : (short)-1));
     }
 
     private void LogDecision(BattleState state, int viewer, PublicHandTracker tracker, EncodedObservation obs,
@@ -1452,6 +1637,73 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
                 recordTrajectory: false).ConfigureAwait(false);
             if (!simRunner.SubmitChoice(p.ChoiceId, ans)) break;
         }
+    }
+
+    /// <summary>
+    /// 标准 Dirichlet(alpha) 根节点探索混合（确定性 RNG，仅训练自博弈期作用于 Priors）。
+    /// 使用 Marsaglia-Tsang Gamma 采样，保证在合法动作数多时仍能给被教师压低的动作提供非零试探机会。
+    /// </summary>
+    private static float[] MixDirichletNoise(float[] priors, double eps, double alpha, int seed)
+    {
+        int n = priors.Length;
+        var rng = new Random(seed);
+        var noise = new double[n];
+        double sum = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            double g = SampleGamma(rng, alpha);
+            noise[i] = g;
+            sum += g;
+        }
+        if (sum <= 1e-12)
+        {
+            double u = 1.0 / n;
+            for (int i = 0; i < n; i++) noise[i] = u;
+        }
+        else
+        {
+            for (int i = 0; i < n; i++) noise[i] /= sum;
+        }
+        var mixed = new float[n];
+        double floor = Math.Min(0.015, 0.25 / n);
+        double msum = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            double v = (1.0 - eps) * Math.Max(0.0, priors[i]) + eps * noise[i];
+            if (v < floor) v = floor;
+            mixed[i] = (float)v;
+            msum += v;
+        }
+        if (msum > 1e-12)
+            for (int i = 0; i < n; i++) mixed[i] = (float)(mixed[i] / msum);
+        return mixed;
+    }
+
+    private static double SampleGamma(Random rng, double shape)
+    {
+        if (shape < 1.0)
+        {
+            double u = Math.Clamp(rng.NextDouble(), 1e-12, 1.0 - 1e-12);
+            return SampleGamma(rng, shape + 1.0) * Math.Pow(u, 1.0 / shape);
+        }
+        double d = shape - 1.0 / 3.0;
+        double c = 1.0 / Math.Sqrt(9.0 * d);
+        for (int iter = 0; iter < 64; iter++)
+        {
+            double x, v;
+            do
+            {
+                double u1 = Math.Clamp(rng.NextDouble(), 1e-12, 1.0 - 1e-12);
+                double u2 = Math.Clamp(rng.NextDouble(), 1e-12, 1.0 - 1e-12);
+                x = Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2.0 * Math.PI * u2);
+                v = 1.0 + c * x;
+            } while (v <= 0.0);
+            v = v * v * v;
+            double u = Math.Clamp(rng.NextDouble(), 1e-12, 1.0 - 1e-12);
+            if (u < 1.0 - 0.0331 * (x * x) * (x * x)) return d * v;
+            if (Math.Log(u) < 0.5 * x * x + d * (1.0 - v + Math.Log(v))) return d * v;
+        }
+        return d;
     }
 
     /// <summary>Danihelka Completed-Q 改进策略分布：已访问动作使用真实 Q，未访问动作使用 v_mix 混合估值。</summary>

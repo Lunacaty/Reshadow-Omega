@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -519,6 +519,553 @@ internal static class OmegaTrainingPipeline
         return totalSteps;
     }
 
+    /// <summary>
+    /// 独立轻量考核入口（纯 CPU NativeSIMD，零 GPU 占用）：
+    /// 让指定 .rnet 纯裸网络 (0-Search) 与旧贪心 AI 在 14 套真实天梯构筑上打 blocks*4 局并输出 JSON。
+    /// </summary>
+    public static int RunQuickHeadToHeadEval(string rnetA, string rnetB, int blocks = 32, int sims = 0, int workers = 16)
+    {
+        if (!File.Exists(rnetA) || !File.Exists(rnetB))
+        {
+            Console.Error.WriteLine($"[HeadToHead] 找不到模型文件：{rnetA} 或 {rnetB}");
+            return 1;
+        }
+        var sw = Stopwatch.StartNew();
+        string gameRoot = Stage1SelfTest.FindGameRoot();
+        var settings = CreateStandardSubsetSettings(gameRoot);
+        var workerPools = LoadPoolsParallel(() => settings.LoadPool(gameRoot), Math.Clamp(workers, 1, 24));
+        var masterPool = workerPools[0];
+        var masterView = masterPool.ToCardPoolView();
+
+        string dir = Path.GetDirectoryName(Path.GetFullPath(rnetA)) ?? "";
+        string astBank = Path.Combine(dir, "sv2_01_ast_bank.json");
+        Dictionary<string, int> vocab = null;
+        if (File.Exists(astBank))
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(astBank));
+            if (doc.RootElement.TryGetProperty("tokenVocab", out var tv))
+            {
+                vocab = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var prop in tv.EnumerateObject()) vocab[prop.Name] = prop.Value.GetInt32();
+            }
+        }
+        var encoder = vocab != null ? new OmegaEncoder(masterPool, vocab) : new OmegaEncoder(masterPool);
+        var ladder = LoadCuratedLadderDecks(gameRoot, masterPool, masterView, settings);
+        using var infA = new NativeSimdInferencer(rnetA);
+        using var infB = new NativeSimdInferencer(rnetB);
+        string nameA = Path.GetFileNameWithoutExtension(rnetA);
+        string nameB = Path.GetFileNameWithoutExtension(rnetB);
+        var summary = EvaluatePairedDuel(
+            $"{nameA} (N={sims})",
+            $"{nameB} (N={sims})",
+            workerPools,
+            ladder,
+            pairCount: Math.Max(1, blocks),
+            baseSeed: 360000,
+            makeChallenger: (rt, d) => new GumbelSearchPilot(rt, encoder, infA, d.Deck,
+                simulationBudget: sims, enableExactLethalVerifier: sims > 0),
+            makeDefender: (rt, d) => new GumbelSearchPilot(rt, encoder, infB, d.Deck,
+                simulationBudget: sims, enableExactLethalVerifier: sims > 0));
+        Console.WriteLine($"[HeadToHead] {nameA} vs {nameB} (N={sims}, {blocks * 4} 局): {summary.Interval.Mean:P1} [{summary.Interval.Low95:P1}, {summary.Interval.High95:P1}] ({sw.Elapsed.TotalSeconds:F1}s)");
+        return 0;
+    }
+
+    public static int RunQuickVsLegacyEval(string rnetPath, int blocks = 32, int workers = 6, string outJson = null)
+    {
+        if (!File.Exists(rnetPath))
+        {
+            Console.Error.WriteLine($"[QuickEval] 找不到模型文件：{rnetPath}");
+            return 1;
+        }
+        var sw = Stopwatch.StartNew();
+        string gameRoot = Stage1SelfTest.FindGameRoot();
+        var settings = CreateStandardSubsetSettings(gameRoot);
+        var workerPools = LoadPoolsParallel(() => settings.LoadPool(gameRoot), Math.Clamp(workers, 1, 16));
+        var masterPool = workerPools[0];
+        var masterView = masterPool.ToCardPoolView();
+
+        string dir = Path.GetDirectoryName(Path.GetFullPath(rnetPath)) ?? "";
+        string astBank = Path.Combine(dir, "sv2_01_ast_bank.json");
+        Dictionary<string, int> vocab = null;
+        if (File.Exists(astBank))
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(astBank));
+            if (doc.RootElement.TryGetProperty("tokenVocab", out var tv))
+            {
+                vocab = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var prop in tv.EnumerateObject()) vocab[prop.Name] = prop.Value.GetInt32();
+            }
+        }
+        var encoder = vocab != null ? new OmegaEncoder(masterPool, vocab) : new OmegaEncoder(masterPool);
+        var ladder = LoadCuratedLadderDecks(gameRoot, masterPool, masterView, settings);
+        if (ladder.Count < 2)
+        {
+            Console.Error.WriteLine("[QuickEval] 真实天梯构筑不足 2 套。");
+            return 1;
+        }
+        using var inf = new NativeSimdInferencer(rnetPath);
+        string label = Path.GetFileNameWithoutExtension(rnetPath);
+        var summary = EvaluatePairedDuel(
+            $"{label} PureNet (0-Search)",
+            "Legacy Greedy Pilot",
+            workerPools,
+            ladder,
+            pairCount: Math.Max(1, blocks),
+            baseSeed: 350000,
+            makeChallenger: (rt, d) => new GumbelSearchPilot(rt, encoder, inf, d.Deck,
+                simulationBudget: 0, enableExactLethalVerifier: false),
+            makeDefender: (_, d) => new LegacyPilotAdapter(new Pilot(d.Ai, 77)));
+        double elapsed = sw.Elapsed.TotalSeconds;
+        Console.WriteLine($"[QuickEval] {label} vs Legacy ({blocks * 4} 局): {summary.Interval.Mean:P1} [{summary.Interval.Low95:P1}, {summary.Interval.High95:P1}] ({elapsed:F1}s)");
+        if (!string.IsNullOrWhiteSpace(outJson))
+        {
+            OmegaResearchRun.WriteJson(outJson, new
+            {
+                label,
+                rnet = Path.GetFileName(rnetPath),
+                games = blocks * 4,
+                winRate = Math.Round(summary.Interval.Mean, 4),
+                low95 = Math.Round(summary.Interval.Low95, 4),
+                high95 = Math.Round(summary.Interval.High95, 4),
+                elapsedSec = Math.Round(elapsed, 1),
+                updatedAt = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss UTC")
+            });
+        }
+        return 0;
+    }
+
+    public static int RunBo10Benchmarks(string rnetChallenger, string rnetDefender, int sims = 0, int workers = 4, string outJson = null)
+    {
+        if (!File.Exists(rnetChallenger) || !File.Exists(rnetDefender))
+        {
+            Console.Error.WriteLine($"[Bo10] 找不到模型文件：{rnetChallenger} 或 {rnetDefender}");
+            return 1;
+        }
+        var sw = Stopwatch.StartNew();
+        string gameRoot = Stage1SelfTest.FindGameRoot();
+        var settings = CreateStandardSubsetSettings(gameRoot);
+        int wCount = Math.Clamp(workers, 1, 8);
+        var workerPools = LoadPoolsParallel(() => settings.LoadPool(gameRoot), wCount);
+        var views = workerPools.Select(p => p.ToCardPoolView()).ToArray();
+        var masterPool = workerPools[0];
+        var masterView = views[0];
+
+        string dir = Path.GetDirectoryName(Path.GetFullPath(rnetChallenger)) ?? "";
+        string astBank = Path.Combine(dir, "sv2_01_ast_bank.json");
+        Dictionary<string, int> vocab = null;
+        if (File.Exists(astBank))
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(astBank));
+            if (doc.RootElement.TryGetProperty("tokenVocab", out var tv))
+            {
+                vocab = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var prop in tv.EnumerateObject()) vocab[prop.Name] = prop.Value.GetInt32();
+            }
+        }
+        var encoder = vocab != null ? new OmegaEncoder(masterPool, vocab) : new OmegaEncoder(masterPool);
+        var ladder = LoadCuratedLadderDecks(gameRoot, masterPool, masterView, settings);
+
+        // 按文件名映射真实中文名（与 OmegaLadderLeague 一致）
+        string ladderDir = Path.Combine(gameRoot, "decks", "ladder-sv2-01");
+        var byName = new Dictionary<string, Candidate>(StringComparer.Ordinal);
+        if (Directory.Exists(ladderDir))
+        {
+            var dfiles = Directory.GetFiles(ladderDir, "*.deck.json")
+                .Where(f => !Path.GetFileName(f).StartsWith("official", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            for (int k = 0; k < Math.Min(ladder.Count, dfiles.Length); k++)
+            {
+                try
+                {
+                    using var dj = JsonDocument.Parse(File.ReadAllText(dfiles[k]));
+                    if (dj.RootElement.TryGetProperty("name", out var np))
+                    {
+                        string nm = np.GetString() ?? "";
+                        if (!string.IsNullOrWhiteSpace(nm)) byName[nm] = ladder[k];
+                    }
+                }
+                catch { }
+            }
+        }
+        foreach (var c in ladder)
+            if (!string.IsNullOrWhiteSpace(c.Deck.Name)) byName.TryAdd(c.Deck.Name, c);
+
+        var specs = new (string Key, string DeckA, string DeckB)[]
+        {
+            ("roach_vs_sword", "虫妖", "中速皇"),
+            ("artifact_vs_sword", "造物鱼", "中速皇"),
+            ("roach_vs_rune", "虫妖", "混土增幅法"),
+        };
+
+        using var infA = new NativeSimdInferencer(rnetChallenger);
+        using var infB = new NativeSimdInferencer(rnetDefender);
+
+        const int gamesPerMatchup = 10; // BO10: 5先5后
+        var jobs = new List<(int SpecIdx, int GameIdx, Candidate A, Candidate B, int Seed, int First)>();
+        for (int s = 0; s < specs.Length; s++)
+        {
+            if (!byName.TryGetValue(specs[s].DeckA, out var dA) || !byName.TryGetValue(specs[s].DeckB, out var dB))
+            {
+                Console.Error.WriteLine($"[Bo10] 找不到卡组：{specs[s].DeckA} 或 {specs[s].DeckB}");
+                return 1;
+            }
+            for (int g = 0; g < gamesPerMatchup; g++)
+                jobs.Add((s, g, dA, dB, 910000 + s * 100 + g, g % 2));
+        }
+
+        var wins = new int[specs.Length];
+        var losses = new int[specs.Length];
+        var draws = new int[specs.Length];
+        int cursor = -1;
+
+        bool dumpWins = Environment.GetEnvironmentVariable("OMEGA_BO10_DUMP_WINS") == "1";
+        object dumpLock = new();
+        Parallel.For(0, wCount, w =>
+        {
+            var rt = workerPools[w];
+            var vw = views[w];
+            int idx;
+            while ((idx = Interlocked.Increment(ref cursor)) < jobs.Count)
+            {
+                var job = jobs[idx];
+                var pA = new GumbelSearchPilot(rt, encoder, infA, job.A.Deck,
+                    simulationBudget: sims, enableExactLethalVerifier: sims > 0);
+                var pB = new GumbelSearchPilot(rt, encoder, infB, job.B.Deck,
+                    simulationBudget: sims, enableExactLethalVerifier: sims > 0);
+                var trace = (dumpWins && job.SpecIdx == 2) ? new OmegaReplayTrace() : null;
+                var (_, winner) = PlayAndRecordMatch(rt, vw, null, job.A, job.B, pA, pB, job.Seed, firstPlayer: job.First, replayTrace: trace);
+                if (winner == 0) Interlocked.Increment(ref wins[job.SpecIdx]);
+                else if (winner == 1) Interlocked.Increment(ref losses[job.SpecIdx]);
+                else Interlocked.Increment(ref draws[job.SpecIdx]);
+                if (trace != null && winner == 0)
+                {
+                    lock (dumpLock)
+                    {
+                        Console.WriteLine($"=== [WIN] 虫妖 vs 混土法 Game #{job.GameIdx + 1} (first={job.First}, seed={job.Seed}) ===");
+                        int turn = 1;
+                        int combo = 0;
+                        foreach (var ev in trace.Events)
+                        {
+                            if (ev.Kind != "action") continue;
+                            string ak = ev.Action?.ToString() ?? "";
+                            if (ev.Player == 0)
+                            {
+                                string cname = (ev.PlayedCardId.HasValue && masterPool.AllCards.TryGetValue(ev.PlayedCardId.Value, out var def)) ? def.Name : "";
+                                bool isPlay = ev.PlayedCardId.HasValue;
+                                if (isPlay && cname.Contains("破魔虫"))
+                                    Console.WriteLine($"  [T{turn}] ★ 破魔虫！(前置连击={combo}) {ak}");
+                                else if (isPlay || ak.Contains("Evolve") || ak.Contains("Engage") || ak.Contains("EndTurn") || ak.Contains("Attack"))
+                                    Console.WriteLine($"  [T{turn}] {ak} {cname}");
+                                if (isPlay) combo++;
+                                if (ak.Contains("EndTurn")) { turn++; combo = 0; }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        string label = Path.GetFileNameWithoutExtension(rnetChallenger);
+        string defender = Path.GetFileNameWithoutExtension(rnetDefender);
+        double elapsed = sw.Elapsed.TotalSeconds;
+
+        object Pack(int i) => new
+        {
+            wins = wins[i],
+            losses = losses[i],
+            draws = draws[i],
+            games = gamesPerMatchup,
+            winRate = Math.Round((wins[i] + 0.5 * draws[i]) / gamesPerMatchup, 3)
+        };
+
+        Console.WriteLine($"[Bo10] {label} vs {defender} (N={sims}, {elapsed:F1}s): 虫vs皇={wins[0]}-{losses[0]} | 鱼vs皇={wins[1]}-{losses[1]} | 虫vs法={wins[2]}-{losses[2]}");
+        if (!string.IsNullOrWhiteSpace(outJson))
+        {
+            OmegaResearchRun.WriteJson(outJson, new
+            {
+                label,
+                defender,
+                sims,
+                roach_vs_sword = Pack(0),
+                artifact_vs_sword = Pack(1),
+                roach_vs_rune = Pack(2),
+                elapsedSec = Math.Round(elapsed, 1),
+                updatedAt = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss UTC")
+            });
+        }
+        return 0;
+    }
+
+    public static int RunMatchupAudit(
+        string rnetA, string rnetB, string deckAName, string deckBName,
+        int games = 20, int sims = 0, int workers = 8, string outJson = null)
+    {
+        if (!File.Exists(rnetA) || !File.Exists(rnetB))
+        {
+            Console.Error.WriteLine($"[MatchupAudit] 找不到模型文件：{rnetA} 或 {rnetB}");
+            return 1;
+        }
+        var sw = Stopwatch.StartNew();
+        string gameRoot = Stage1SelfTest.FindGameRoot();
+        var settings = CreateStandardSubsetSettings(gameRoot);
+        int wCount = Math.Clamp(workers, 1, 12);
+        var workerPools = LoadPoolsParallel(() => settings.LoadPool(gameRoot), wCount);
+        var views = workerPools.Select(p => p.ToCardPoolView()).ToArray();
+        var masterPool = workerPools[0];
+        var masterView = views[0];
+
+        string dir = Path.GetDirectoryName(Path.GetFullPath(rnetA)) ?? "";
+        string astBank = Path.Combine(dir, "sv2_01_ast_bank.json");
+        Dictionary<string, int> vocab = null;
+        if (File.Exists(astBank))
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(astBank));
+            if (doc.RootElement.TryGetProperty("tokenVocab", out var tv))
+            {
+                vocab = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var prop in tv.EnumerateObject()) vocab[prop.Name] = prop.Value.GetInt32();
+            }
+        }
+        var encoder = vocab != null ? new OmegaEncoder(masterPool, vocab) : new OmegaEncoder(masterPool);
+        var ladder = LoadCuratedLadderDecks(gameRoot, masterPool, masterView, settings);
+
+        string ladderDir = Path.Combine(gameRoot, "decks", "ladder-sv2-01");
+        var byName = new Dictionary<string, Candidate>(StringComparer.Ordinal);
+        if (Directory.Exists(ladderDir))
+        {
+            var dfiles = Directory.GetFiles(ladderDir, "*.deck.json")
+                .Where(f => !Path.GetFileName(f).StartsWith("official", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            for (int k = 0; k < Math.Min(ladder.Count, dfiles.Length); k++)
+            {
+                try
+                {
+                    using var dj = JsonDocument.Parse(File.ReadAllText(dfiles[k]));
+                    if (dj.RootElement.TryGetProperty("name", out var np))
+                    {
+                        string nm = np.GetString() ?? "";
+                        if (!string.IsNullOrWhiteSpace(nm)) byName[nm] = ladder[k];
+                    }
+                }
+                catch { }
+            }
+        }
+        foreach (var c in ladder)
+            if (!string.IsNullOrWhiteSpace(c.Deck.Name)) byName.TryAdd(c.Deck.Name, c);
+
+        if (!byName.TryGetValue(deckAName, out var dA) || !byName.TryGetValue(deckBName, out var dB))
+        {
+            Console.Error.WriteLine($"[MatchupAudit] 找不到卡组：{deckAName} 或 {deckBName}，可用：{string.Join(", ", byName.Keys)}");
+            return 1;
+        }
+
+        using var infA = new NativeSimdInferencer(rnetA);
+        using var infB = new NativeSimdInferencer(rnetB);
+
+        var gameRecords = new object[games];
+        int wins = 0, losses = 0, draws = 0;
+        int firstWins = 0, firstGames = 0, secondWins = 0, secondGames = 0;
+        int cursor = -1;
+
+        Parallel.For(0, wCount, w =>
+        {
+            var rt = workerPools[w];
+            var vw = views[w];
+            int g;
+            while ((g = Interlocked.Increment(ref cursor)) < games)
+            {
+                int seed = 920000 + g;
+                int first = g % 2;
+                var pA = new GumbelSearchPilot(rt, encoder, infA, dA.Deck,
+                    simulationBudget: sims, enableExactLethalVerifier: sims > 0);
+                var pB = new GumbelSearchPilot(rt, encoder, infB, dB.Deck,
+                    simulationBudget: sims, enableExactLethalVerifier: sims > 0);
+                var trace = new OmegaReplayTrace();
+                OmegaMatchBehavior beh = null;
+                int lastHpA = 20, lastHpB = 20;
+                var (_, winner) = PlayAndRecordMatch(rt, vw, null, dA, dB, pA, pB, seed, firstPlayer: first,
+                    replayTrace: trace,
+                    onBehavior: b => beh = b,
+                    onDecision: (runner, _, _, _) =>
+                    {
+                        lastHpA = runner.State.Players[0].Leader.Life;
+                        lastHpB = runner.State.Players[1].Leader.Life;
+                    });
+
+                if (winner == 0) Interlocked.Increment(ref wins);
+                else if (winner == 1) Interlocked.Increment(ref losses);
+                else Interlocked.Increment(ref draws);
+
+                if (first == 0)
+                {
+                    Interlocked.Increment(ref firstGames);
+                    if (winner == 0) Interlocked.Increment(ref firstWins);
+                }
+                else
+                {
+                    Interlocked.Increment(ref secondGames);
+                    if (winner == 0) Interlocked.Increment(ref secondWins);
+                }
+
+                // 统计 P0 (deckA) 风格指标
+                int p0Turn = 1;
+                int combo = 0;
+                int maxComboInTurn = 0;
+                int cardsPlayed = 0;
+                int roachPlayed = 0;
+                int roachFirstTurn = -1;
+                int roachMaxCombo = 0;
+                int roachSumCombo = 0;
+                int roachThisTurn = 0;
+                int multiRoachTurns = 0;
+                int earlyRoachPlays = 0;
+                int attackLeader = 0;
+                int attackFollower = 0;
+                int evolveCount = 0;
+                int firstEvolveTurn = -1;
+                int engageCount = 0;
+                int superEvolveCount = 0;
+                var cardCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                var turnSummary = new List<string>();
+                var curTurnActs = new List<string>();
+
+                foreach (var ev in trace.Events)
+                {
+                    if (ev.Kind != "action" || ev.Player != 0) continue;
+                    string ak = ev.Action?.ToString() ?? "";
+                    bool isPlay = ev.PlayedCardId.HasValue;
+                    string cname = (isPlay && masterPool.AllCards.TryGetValue(ev.PlayedCardId.Value, out var def)) ? def.Name : "";
+
+                    if (isPlay)
+                    {
+                        cardsPlayed++;
+                        if (!string.IsNullOrEmpty(cname))
+                        {
+                            cardCounts.TryGetValue(cname, out int cc);
+                            cardCounts[cname] = cc + 1;
+                        }
+                        if (cname.Contains("破魔虫"))
+                        {
+                            roachPlayed++;
+                            roachThisTurn++;
+                            if (roachFirstTurn < 0) roachFirstTurn = p0Turn;
+                            if (combo > roachMaxCombo) roachMaxCombo = combo;
+                            roachSumCombo += combo;
+                            if (p0Turn <= 5) earlyRoachPlays++;
+                            curTurnActs.Add($"★破魔虫(连击{combo})");
+                        }
+                        else if (!string.IsNullOrEmpty(cname))
+                        {
+                            curTurnActs.Add(cname);
+                        }
+                        combo++;
+                        if (combo > maxComboInTurn) maxComboInTurn = combo;
+                    }
+                    else if (ak.Contains("AttackLeader"))
+                    {
+                        attackLeader++;
+                        curTurnActs.Add("打脸");
+                    }
+                    else if (ak.Contains("AttackFollower"))
+                    {
+                        attackFollower++;
+                        curTurnActs.Add("解场");
+                    }
+                    else if (ak.Contains("SuperEvolve"))
+                    {
+                        evolveCount++;
+                        superEvolveCount++;
+                        if (firstEvolveTurn < 0) firstEvolveTurn = p0Turn;
+                        curTurnActs.Add("超进化");
+                    }
+                    else if (ak.Contains("Evolve"))
+                    {
+                        evolveCount++;
+                        if (firstEvolveTurn < 0) firstEvolveTurn = p0Turn;
+                        curTurnActs.Add("进化");
+                    }
+                    else if (ak.Contains("Engage"))
+                    {
+                        engageCount++;
+                        curTurnActs.Add("启动护符");
+                    }
+                    else if (ak.Contains("EndTurn"))
+                    {
+                        if (roachThisTurn >= 2) multiRoachTurns++;
+                        if (curTurnActs.Count > 0) turnSummary.Add($"T{p0Turn}: {string.Join(" → ", curTurnActs)}");
+                        curTurnActs.Clear();
+                        p0Turn++;
+                        combo = 0;
+                        roachThisTurn = 0;
+                    }
+                }
+                if (roachThisTurn >= 2) multiRoachTurns++;
+                if (curTurnActs.Count > 0) turnSummary.Add($"T{p0Turn}: {string.Join(" → ", curTurnActs)}");
+
+                gameRecords[g] = new
+                {
+                    game = g + 1,
+                    seed,
+                    first,
+                    winner,
+                    turns = beh?.Turns ?? p0Turn,
+                    p0Turns = p0Turn,
+                    lethalTurnDamage = beh?.LethalTurnDamage ?? 0,
+                    lastHpA,
+                    lastHpB,
+                    cardsPlayed,
+                    roachPlayed,
+                    roachFirstTurn,
+                    roachMaxCombo,
+                    roachSumCombo,
+                    multiRoachTurns,
+                    earlyRoachPlays,
+                    maxComboInTurn,
+                    attackLeader,
+                    attackFollower,
+                    evolveCount,
+                    superEvolveCount,
+                    firstEvolveTurn,
+                    engageCount,
+                    cardCounts,
+                    turnSummary = g < 6 ? turnSummary : null
+                };
+            }
+        });
+
+        string labelA = Path.GetFileNameWithoutExtension(rnetA);
+        string labelB = Path.GetFileNameWithoutExtension(rnetB);
+        double wr = (wins + 0.5 * draws) / Math.Max(1, games);
+        Console.WriteLine($"[MatchupAudit] {labelA}({deckAName}) vs {labelB}({deckBName}) N={sims} G={games} ({sw.Elapsed.TotalSeconds:F1}s): " +
+            $"{wins}W-{losses}L-{draws}D ({wr * 100:F1}%) | 先手 {firstWins}/{firstGames} | 后手 {secondWins}/{secondGames}");
+
+        if (!string.IsNullOrWhiteSpace(outJson))
+        {
+            OmegaResearchRun.WriteJson(outJson, new
+            {
+                modelA = labelA,
+                modelB = labelB,
+                deckA = deckAName,
+                deckB = deckBName,
+                sims,
+                games,
+                wins,
+                losses,
+                draws,
+                winRate = Math.Round(wr, 4),
+                firstWins,
+                firstGames,
+                secondWins,
+                secondGames,
+                elapsedSec = Math.Round(sw.Elapsed.TotalSeconds, 1),
+                records = gameRecords
+            });
+        }
+        return 0;
+    }
+
     public static void VerifySavedModelAndRunMeta(int metaGenerations = 6)
     {
         var sw = Stopwatch.StartNew();
@@ -659,7 +1206,12 @@ internal static class OmegaTrainingPipeline
         var totalSw = Stopwatch.StartNew();
         string gameRoot = Stage1SelfTest.FindGameRoot();
         string repoRoot = Directory.GetParent(gameRoot)!.FullName;
-        string workDir = OmegaResearchRun.CreateRunDirectory(gameRoot, "train");
+        string customRunDir = Environment.GetEnvironmentVariable("OMEGA_RUN_DIR");
+        string workDir = !string.IsNullOrWhiteSpace(customRunDir)
+            ? Path.GetFullPath(customRunDir)
+            : OmegaResearchRun.CreateRunDirectory(gameRoot, "train");
+        Directory.CreateDirectory(workDir);
+        string trainBatchSize = Setting("OMEGA_TRAIN_BATCH_SIZE", 256, 16, 1024).ToString();
         ProgressDocLogger.Log("", $"Omega training run {workDir}");
 
         var settings = CreateStandardSubsetSettings(gameRoot);
@@ -719,6 +1271,11 @@ internal static class OmegaTrainingPipeline
         }
         var (trainDecks, heldOutDecks) = BuildDisjointTrainAndHoldoutDecks(masterPool, masterView, settings, encoder,
             heldOutCardIds, excludedCores, curatedLadderDecks);
+        if (Environment.GetEnvironmentVariable("OMEGA_ONLY_LADDER_DECKS") == "1" && curatedLadderDecks.Count > 0)
+        {
+            trainDecks = curatedLadderDecks.ToList();
+            ProgressDocLogger.Log(repoRoot, $"[Roster] 已启用纯真实构筑模式（OMEGA_ONLY_LADDER_DECKS=1）：训练集 100% 仅使用 {trainDecks.Count} 套真实天梯构筑，剔除全部自动生成简单卡组。");
+        }
         OmegaResearchRun.WriteJson(Path.Combine(workDir, "rosters.json"), new
         {
             train = trainDecks.Select(d => new { d.Key, d.Deck }),
@@ -764,33 +1321,17 @@ internal static class OmegaTrainingPipeline
         if (!string.IsNullOrWhiteSpace(resumeBc) &&
             OmegaResearchRun.HashFile(Path.Combine(resumeBc, "bc-inputs.json")) != OmegaResearchRun.HashFile(bcInputPath))
             throw new InvalidDataException("The previous Stage 4 BC capture has different inputs.");
-        ProgressDocLogger.Log(repoRoot, $"[Stage 4-BC] 启动 {bootGames} 局集束教师全阶段轨迹高速采样 (workers={workers})...");
-        int bootSteps = OmegaTeacherCorpus.TryImport(Path.GetFileName(bootTrajPath), "bc", trainingSeed, bootGames,
-            Seed(110000), astBankPath, Path.Combine(workDir, "rosters.json"), bootTrajPath, out int importedBootSteps)
-            ? importedBootSteps : CollectTeacherTrajectoriesStreaming(
-            repoRoot, workerPools, encoder, sharedProfiles, trainDecks, games: bootGames, baseSeed: Seed(110000), bootTrajPath,
-            zeroShotExcludedIds: heldOutCardIds,
-            previousOutput: string.IsNullOrWhiteSpace(resumeBc) ? null : Path.Combine(resumeBc, Path.GetFileName(bootTrajPath)));
+        int bootSteps = 0;
         int counterfactualGames = Setting("OMEGA_CF_GAMES", 0, 0, 1000000);
         string cfPath = Path.Combine(workDir, "counterfactual.otraj");
-        if (counterfactualGames > 0)
-        {
-            int rows = OmegaCounterfactual.Collect(workerPools, encoder, trainDecks, counterfactualGames,
-                Seed(150000), cfPath, heldOutCardIds);
-            ProgressDocLogger.Log(repoRoot, $"[Counterfactual] {rows} public transition labels in {counterfactualGames} source games.");
-        }
         void AddCounterfactualArguments(List<string> arguments)
         {
-            if (counterfactualGames > 0)
+            if (counterfactualGames > 0 && File.Exists(cfPath))
                 arguments.AddRange(["--counterfactual-file", cfPath, "--counterfactual-weight", "0.30"]);
         }
 
         int drillCount = Setting("OMEGA_DRILLS", 640, 0, 100000);
-        int drillSteps = drillCount == 0 ? 0 : OmegaTeacherCorpus.TryImport(Path.GetFileName(drillTrajPath), "tactical-drills",
-            trainingSeed, drillCount, 66000, astBankPath, Path.Combine(workDir, "rosters.json"), drillTrajPath, out int importedDrillSteps)
-            ? importedDrillSteps : CollectGenericTacticalDrills(workerPools, masterView, encoder, sharedProfiles,
-                trainDecks, drillTrajPath, count: drillCount, zeroShotExcludedIds: heldOutCardIds, excludedCores: exclusions.CoreCombinations);
-        ProgressDocLogger.Log(repoRoot, $"[Stage 4-BC] 采样完成：实战 {bootSteps} 步 + 战术演练 {drillSteps} 步 ({swStage.Elapsed.TotalSeconds:F1}s)，启动第 1 轮 CUDA 预训练...");
+        int drillSteps = 0;
 
         string trainPy = Path.Combine(repoRoot, "tools", "reshadow_omega", "train_omega.py");
         string stage4BcCkpt = Path.Combine(workDir, "stage4_bc.pt");
@@ -799,63 +1340,100 @@ internal static class OmegaTrainingPipeline
         string stage4Rnet = Path.Combine(workDir, "stage4_bootstrap.rnet");
         string stage4MetricsPath = Path.Combine(workDir, "stage4_metrics.json");
 
+        if (File.Exists(stage4BcCkpt) && File.Exists(stage4BcRnet) && File.Exists(bootTrajPath))
+        {
+            drillSteps = (drillCount > 0 && File.Exists(drillTrajPath)) ? 1 : 0;
+            ProgressDocLogger.Log(repoRoot, $"[Stage 4-BC] 检测到已完成断点 ({stage4BcCkpt})，跳过采样与预训练直接复用。");
+        }
+        else
+        {
+            ProgressDocLogger.Log(repoRoot, $"[Stage 4-BC] 启动 {bootGames} 局集束教师全阶段轨迹高速采样 (workers={workers})...");
+            bootSteps = OmegaTeacherCorpus.TryImport(Path.GetFileName(bootTrajPath), "bc", trainingSeed, bootGames,
+                Seed(110000), astBankPath, Path.Combine(workDir, "rosters.json"), bootTrajPath, out int importedBootSteps)
+                ? importedBootSteps : CollectTeacherTrajectoriesStreaming(
+                repoRoot, workerPools, encoder, sharedProfiles, trainDecks, games: bootGames, baseSeed: Seed(110000), bootTrajPath,
+                zeroShotExcludedIds: heldOutCardIds,
+                previousOutput: string.IsNullOrWhiteSpace(resumeBc) ? null : Path.Combine(resumeBc, Path.GetFileName(bootTrajPath)));
+            if (counterfactualGames > 0)
+            {
+                int rows = OmegaCounterfactual.Collect(workerPools, encoder, trainDecks, counterfactualGames,
+                    Seed(150000), cfPath, heldOutCardIds);
+                ProgressDocLogger.Log(repoRoot, $"[Counterfactual] {rows} public transition labels in {counterfactualGames} source games.");
+            }
+            drillSteps = drillCount == 0 ? 0 : OmegaTeacherCorpus.TryImport(Path.GetFileName(drillTrajPath), "tactical-drills",
+                trainingSeed, drillCount, 66000, astBankPath, Path.Combine(workDir, "rosters.json"), drillTrajPath, out int importedDrillSteps)
+                ? importedDrillSteps : CollectGenericTacticalDrills(workerPools, masterView, encoder, sharedProfiles,
+                    trainDecks, drillTrajPath, count: drillCount, zeroShotExcludedIds: heldOutCardIds, excludedCores: exclusions.CoreCombinations);
+            ProgressDocLogger.Log(repoRoot, $"[Stage 4-BC] 采样完成：实战 {bootSteps} 步 + 战术演练 {drillSteps} 步 ({swStage.Elapsed.TotalSeconds:F1}s)，启动第 1 轮 CUDA 预训练...");
+
+            var bcSourcesInit = new List<string> { bootTrajPath };
+            if (drillSteps > 0) bcSourcesInit.Add(drillTrajPath);
+            var s4BcArgs = new List<string>
+            {
+                trainPy,
+                "--ast-bank", astBankPath,
+                "--semantics", semantics,
+                "--traj-files",
+                "--out-ckpt", stage4BcCkpt,
+                "--out-rnet", stage4BcRnet,
+                "--out-metrics", Path.Combine(workDir, "bc-metrics.json"),
+                "--seed", trainingSeed.ToString(),
+                "--epochs", Epochs(16),
+                "--batch-size", trainBatchSize,
+                "--lr", "0.0020",
+                "--rnad-kl", "0.0",
+                "--zero-shot-indices"
+            };
+            s4BcArgs.InsertRange(s4BcArgs.IndexOf("--traj-files") + 1, bcSourcesInit);
+            s4BcArgs.AddRange(zeroShotIndices);
+            AddCounterfactualArguments(s4BcArgs);
+            using (OmegaTiming.Begin("bc-learner-process")) RunLearner(s4BcArgs);
+        }
+
         var bcSources = new List<string> { bootTrajPath };
         if (drillSteps > 0) bcSources.Add(drillTrajPath);
-        var s4BcArgs = new List<string>
-        {
-            trainPy,
-            "--ast-bank", astBankPath,
-            "--semantics", semantics,
-            "--traj-files",
-            "--out-ckpt", stage4BcCkpt,
-            "--out-rnet", stage4BcRnet,
-            "--out-metrics", Path.Combine(workDir, "bc-metrics.json"),
-            "--seed", trainingSeed.ToString(),
-            "--epochs", Epochs(16),
-            "--batch-size", "256",
-            "--lr", "0.0020",
-            "--rnad-kl", "0.0",
-            "--zero-shot-indices"
-        };
-        s4BcArgs.InsertRange(s4BcArgs.IndexOf("--traj-files") + 1, bcSources);
-        s4BcArgs.AddRange(zeroShotIndices);
-        AddCounterfactualArguments(s4BcArgs);
-        using (OmegaTiming.Begin("bc-learner-process")) RunLearner(s4BcArgs);
 
         // Stage 4-DAgger: 在训练牌组上令 0-搜索裸网络与对手实战交互，对实际踏入的分布外状态由集束教师在线标注纠正，根除模仿学习协变量偏移！
         swStage.Restart();
         int daggerGames = Setting("OMEGA_DAGGER_GAMES", 420, 1, 1000000);
-        using (var bcSimd = ManagedCudaInferencer.CreateBestAvailable(repoRoot, astBankPath, stage4BcCkpt, stage4BcRnet,
-            encoder.NumCards, preferCuda: true, encoder: encoder))
+        if (File.Exists(stage4Ckpt) && File.Exists(stage4Rnet) && File.Exists(stage4MetricsPath) && File.Exists(daggerTrajPath))
         {
-            ProgressDocLogger.Log(repoRoot, $"[Stage 4-DAgger] 启动 {daggerGames} 局在线专家纠偏聚合采样 (Ross et al., AISTATS 2011)...");
-            int dagSteps = CollectDaggerInteractiveTrajectories(
-                repoRoot, workerPools, encoder, sharedProfiles, bcSimd, trainDecks, games: daggerGames, baseSeed: Seed(220000), daggerTrajPath,
-                zeroShotExcludedIds: heldOutCardIds);
-            ProgressDocLogger.Log(repoRoot, $"[Stage 4-DAgger] 产出 {dagSteps} 个在线纠偏状态步 ({swStage.Elapsed.TotalSeconds:F1}s)，执行 DAgger 聚合微调...");
+            ProgressDocLogger.Log(repoRoot, $"[Stage 4-DAgger] 检测到已完成断点 ({stage4Ckpt})，跳过采样与微调直接复用。");
         }
-
-        var s4Args = new List<string>
+        else
         {
-            trainPy,
-            "--ast-bank", astBankPath,
-            "--semantics", semantics,
-            "--traj-files",
-            "--init-ckpt", stage4BcCkpt,
-            "--out-ckpt", stage4Ckpt,
-            "--out-rnet", stage4Rnet,
-            "--out-metrics", stage4MetricsPath,
-            "--seed", (Seed(1) & int.MaxValue).ToString(),
-            "--epochs", Epochs(12),
-            "--batch-size", "256",
-            "--lr", "0.0010",
-            "--rnad-kl", "0.0",
-            "--zero-shot-indices"
-        };
-        s4Args.InsertRange(s4Args.IndexOf("--traj-files") + 1, bcSources.Append(daggerTrajPath));
-        s4Args.AddRange(zeroShotIndices);
-        AddCounterfactualArguments(s4Args);
-        using (OmegaTiming.Begin("dagger-learner-process")) RunLearner(s4Args);
+            using (var bcSimd = ManagedCudaInferencer.CreateBestAvailable(repoRoot, astBankPath, stage4BcCkpt, stage4BcRnet,
+                encoder.NumCards, preferCuda: true, encoder: encoder))
+            {
+                ProgressDocLogger.Log(repoRoot, $"[Stage 4-DAgger] 启动 {daggerGames} 局在线专家纠偏聚合采样 (Ross et al., AISTATS 2011)...");
+                int dagSteps = CollectDaggerInteractiveTrajectories(
+                    repoRoot, workerPools, encoder, sharedProfiles, bcSimd, trainDecks, games: daggerGames, baseSeed: Seed(220000), daggerTrajPath,
+                    zeroShotExcludedIds: heldOutCardIds);
+                ProgressDocLogger.Log(repoRoot, $"[Stage 4-DAgger] 产出 {dagSteps} 个在线纠偏状态步 ({swStage.Elapsed.TotalSeconds:F1}s)，执行 DAgger 聚合微调...");
+            }
+
+            var s4Args = new List<string>
+            {
+                trainPy,
+                "--ast-bank", astBankPath,
+                "--semantics", semantics,
+                "--traj-files",
+                "--init-ckpt", stage4BcCkpt,
+                "--out-ckpt", stage4Ckpt,
+                "--out-rnet", stage4Rnet,
+                "--out-metrics", stage4MetricsPath,
+                "--seed", (Seed(1) & int.MaxValue).ToString(),
+                "--epochs", Epochs(12),
+                "--batch-size", trainBatchSize,
+                "--lr", "0.0010",
+                "--rnad-kl", "0.0",
+                "--zero-shot-indices"
+            };
+            s4Args.InsertRange(s4Args.IndexOf("--traj-files") + 1, bcSources.Append(daggerTrajPath));
+            s4Args.AddRange(zeroShotIndices);
+            AddCounterfactualArguments(s4Args);
+            using (OmegaTiming.Begin("dagger-learner-process")) RunLearner(s4Args);
+        }
 
         var stage4Json = JsonDocument.Parse(File.ReadAllText(stage4MetricsPath)).RootElement.Clone();
         RecordGate(repoRoot, OmegaEvaluationProtocol.BeliefGate(stage4Json));
@@ -892,55 +1470,296 @@ internal static class OmegaTrainingPipeline
 
         int rnadGens = Setting("OMEGA_STAGE5_GENS", 3, 0, 1000);
         int selfPlayGames = Setting("OMEGA_STAGE5_GAMES", 280, 1, 1000000);
+        string stage5Epochs = Setting("OMEGA_STAGE5_EPOCHS", int.Parse(Epochs(6)), 1, 100).ToString();
+        string stage5Lr = Environment.GetEnvironmentVariable("OMEGA_STAGE5_LR") ?? "0.0008";
+        bool disableAnneal = Environment.GetEnvironmentVariable("OMEGA_DISABLE_STAGE5_ANNEAL") == "1";
+        var pfspDeckWeights = new Dictionary<string, double>(StringComparer.Ordinal);
+        bool dynamicPeakMode = Environment.GetEnvironmentVariable("OMEGA_DYNAMIC_PEAK") == "1";
+        string benchDeckPathEnv = Environment.GetEnvironmentVariable("OMEGA_BENCH_DECK");
+        if (string.IsNullOrWhiteSpace(benchDeckPathEnv))
+            benchDeckPathEnv = Path.Combine(gameRoot, "decks", "benchmarks", "benchmark_royal.deck.json");
+        Candidate benchDeckCandidate = dynamicPeakMode && File.Exists(benchDeckPathEnv)
+            ? LoadSingleDeckCandidate(benchDeckPathEnv, masterPool, masterView, settings) : null;
+        string benchDefenderSpec = Environment.GetEnvironmentVariable("OMEGA_BENCH_DEFENDER");
+        if (string.IsNullOrWhiteSpace(benchDefenderSpec))
+        {
+            string gkPath = Path.Combine(workDir, "goalkeeper_stage4_bc.rnet");
+            benchDefenderSpec = File.Exists(gkPath) ? gkPath : "legacy";
+        }
+        int benchGamesPerDeck = Setting("OMEGA_BENCH_GAMES_PER_DECK", 32, 4, 400);
+        double departKlThresh = double.TryParse(Environment.GetEnvironmentVariable("OMEGA_PEAK_DEPART_KL"),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double dkVal)
+            ? Math.Clamp(dkVal, 0.005, 1.0) : 0.02;
+        double convergeStepKlThresh = double.TryParse(Environment.GetEnvironmentVariable("OMEGA_STEP_CONVERGE_KL"),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double ckVal)
+            ? Math.Clamp(ckVal, 0.003, 0.20) : 0.025;
+        int maxExploreGen = Setting("OMEGA_MAX_EXPLORE_GEN", 4, 1, 20);
+        double earlyStopLockedRatio = double.TryParse(Environment.GetEnvironmentVariable("OMEGA_EARLY_STOP_LOCKED_RATIO"),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double lrVal)
+            ? Math.Clamp(lrVal, 0.5, 1.0) : 0.85;
+        double lockedSampleWeight = double.TryParse(Environment.GetEnvironmentVariable("OMEGA_LOCKED_SAMPLE_WEIGHT"),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double lswVal)
+            ? Math.Clamp(lswVal, 0.05, 1.0) : 0.15;
+
+        string dynStatePath = Path.Combine(workDir, "dynamic_peak_state.json");
+        var deckStates = new Dictionary<string, string>(StringComparer.Ordinal);      // EXPLORE | CONVERGE | LOCKED
+        var deckStableStreak = new Dictionary<string, int>(StringComparer.Ordinal);
+        var deckBaselineWr = new Dictionary<string, double>(StringComparer.Ordinal);
+        var deckLastBenchWr = new Dictionary<string, double>(StringComparer.Ordinal);
+        var genLadderWr = new Dictionary<string, double>(StringComparer.Ordinal);
+        double ladderPassThresh = double.TryParse(Environment.GetEnvironmentVariable("OMEGA_REPEL_AUTO_BELOW_WR"),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double lptVal)
+            ? Math.Clamp(lptVal, 0.1, 0.95) : 0.52;
+        double benchMinWr = double.TryParse(Environment.GetEnvironmentVariable("OMEGA_BENCH_MIN_WR"),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double bmwVal)
+            ? Math.Clamp(bmwVal, 0.1, 0.95) : 0.65;
+
+        if (dynamicPeakMode)
+        {
+            if (File.Exists(dynStatePath))
+            {
+                try
+                {
+                    using var dsDoc = JsonDocument.Parse(File.ReadAllText(dynStatePath));
+                    if (dsDoc.RootElement.TryGetProperty("states", out var stEl))
+                        foreach (var p in stEl.EnumerateObject()) deckStates[p.Name] = p.Value.GetString() ?? "EXPLORE";
+                    if (dsDoc.RootElement.TryGetProperty("stableStreak", out var ssEl))
+                        foreach (var p in ssEl.EnumerateObject()) deckStableStreak[p.Name] = p.Value.GetInt32();
+                    if (dsDoc.RootElement.TryGetProperty("baselineWr", out var bwEl))
+                        foreach (var p in bwEl.EnumerateObject()) deckBaselineWr[p.Name] = p.Value.GetDouble();
+                    ProgressDocLogger.Log(repoRoot, $"[DynamicPeak] 已从断点恢复 {deckStates.Count} 套卡组状态。");
+                }
+                catch { }
+            }
+            if (deckStates.Count == 0 && benchDeckCandidate != null)
+            {
+                try
+                {
+                    using var initInf = new NativeSimdInferencer(currentRnet);
+                    using var defInf = File.Exists(benchDefenderSpec) ? new NativeSimdInferencer(benchDefenderSpec) : null;
+                    var baseRes = EvaluateDecksVsBenchmark(
+                        workerPools, encoder, initInf, defInf, trainDecks, benchDeckCandidate,
+                        gamesPerDeck: benchGamesPerDeck, sims: 0, baseSeed: 700000);
+                    foreach (var d in trainDecks)
+                    {
+                        string dn = d.Deck.Name;
+                        if (string.IsNullOrWhiteSpace(dn) || !baseRes.TryGetValue(dn, out var br)) continue;
+                        deckBaselineWr[dn] = br.WinRate;
+                        // 开局尚无本轮天梯互殴胜率，先以《基准》< 65% 标为 EXPLORE，Gen-1 结束后立即启用双门槛（天梯>=52% 且 基准>=65%）
+                        deckStates[dn] = br.WinRate < benchMinWr ? "EXPLORE" : "CONVERGE";
+                        deckStableStreak[dn] = 0;
+                    }
+                    if (!deckStates.Values.Any(v => v == "EXPLORE") && deckBaselineWr.Count > 0)
+                    {
+                        int half = Math.Max(1, deckBaselineWr.Count / 2);
+                        foreach (var kv in deckBaselineWr.OrderBy(x => x.Value).Take(half))
+                            deckStates[kv.Key] = "EXPLORE";
+                    }
+                    OmegaResearchRun.WriteJson(dynStatePath, new { gen = 0, states = deckStates, stableStreak = deckStableStreak, baselineWr = deckBaselineWr });
+                    ProgressDocLogger.Log(repoRoot, $"[DynamicPeak 基线] 对《{benchDeckCandidate.Deck.Name}》({Path.GetFileName(benchDefenderSpec)}) {benchGamesPerDeck}局/套 (门槛: 天梯>={ladderPassThresh:P0} 且 基准>={benchMinWr:P0})：" +
+                        string.Join("、", deckBaselineWr.OrderBy(x => x.Value).Select(x => $"{x.Key}={x.Value:P0}[{deckStates[x.Key][0]}]")));
+                }
+                catch (Exception ex)
+                {
+                    ProgressDocLogger.Log(repoRoot, $"[DynamicPeak] 基线初始化失败（回退默认）：{ex.Message}");
+                }
+            }
+        }
 
         for (int gen = 1; gen <= rnadGens; gen++)
         {
             swStage.Restart();
             string genTraj = Path.Combine(workDir, $"stage5_gumbel_gen{gen}.otraj");
-            string historicalRnet = leagueRnets[Math.Max(0, leagueRnets.Count - 2)];
+            string nextCkpt = Path.Combine(workDir, $"stage5_gen{gen}.pt");
+            string nextRnet = Path.Combine(workDir, $"stage5_gen{gen}.rnet");
+            string nextMetrics = Path.Combine(workDir, $"stage5_gen{gen}_metrics.json");
+
+            if (File.Exists(nextCkpt) && File.Exists(nextRnet) && File.Exists(genTraj) && File.Exists(nextMetrics))
+            {
+                ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gen-{gen}/{rnadGens}] 检测到已完成断点 ({nextCkpt})，跳过直接复用。");
+                gumbelTrajs.Add(genTraj);
+                rnadMetricsList.Add(JsonDocument.Parse(File.ReadAllText(nextMetrics)).RootElement.Clone());
+                currentCkpt = nextCkpt;
+                currentRnet = nextRnet;
+                leagueRnets.Add(nextRnet);
+                continue;
+            }
+
+            if (dynamicPeakMode && deckStates.Count > 0)
+            {
+                // 算力转移：LOCKED 卡组将自对弈采样权重压至 lockedSampleWeight (默认 0.15x)，把 ~85% 算力让给 EXPLORE / CONVERGE 卡组
+                foreach (var d in trainDecks)
+                {
+                    string dn = d.Deck.Name ?? "";
+                    string st = deckStates.GetValueOrDefault(dn, "EXPLORE");
+                    pfspDeckWeights[d.Key] = st == "LOCKED" ? lockedSampleWeight : (st == "EXPLORE" ? 1.45 : 1.00);
+                }
+            }
+
+            // Phase 0：单线持续进化 + 多快照历史对手池（轻量 PSRO，最多载入最近 6 个历史快照）
+            var histPaths = leagueRnets
+                .Where(p => !string.Equals(p, currentRnet, StringComparison.OrdinalIgnoreCase) && File.Exists(p))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .TakeLast(6)
+                .ToList();
             using (var curModel = ManagedCudaInferencer.CreateBestAvailable(
                        repoRoot, astBankPath, currentCkpt, currentRnet, encoder.NumCards, preferCuda: true, encoder: encoder))
-            using (var anchorSimd = historicalRnet == currentRnet ? null : ManagedCudaInferencer.CreateBestAvailable(repoRoot, astBankPath,
-                Path.ChangeExtension(historicalRnet, ".pt"), historicalRnet, encoder.NumCards, preferCuda: true, encoder: encoder))
             {
-                ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gen-{gen}/{rnadGens}] 使用 {curModel.BackendName} 运行 {selfPlayGames} 局 Gumbel 信念采样联赛自对弈...");
-                int gSteps = CollectGumbelSelfPlayStreaming(
-                    repoRoot, workerPools, encoder, sharedProfiles, curModel, anchorSimd ?? curModel, trainDecks,
-                    games: selfPlayGames, baseSeed: Seed(400000 + gen * 10000), genTraj, heldOutCardIds,
-                    exclusions.CoreCombinations);
-                ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gen-{gen}/{rnadGens}] 产出 {gSteps} 个搜索蒸馏样本 ({swStage.Elapsed.TotalSeconds:F1}s)，执行锚点正则更新...");
+                var histModels = new List<IOmegaInferencer>(histPaths.Count);
+                try
+                {
+                    foreach (var hp in histPaths)
+                    {
+                        histModels.Add(ManagedCudaInferencer.CreateBestAvailable(
+                            repoRoot, astBankPath, Path.ChangeExtension(hp, ".pt"), hp, encoder.NumCards, preferCuda: true, encoder: encoder));
+                    }
+                    var fallbackHist = histModels.Count > 0 ? histModels[^1] : curModel;
+                    ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gen-{gen}/{rnadGens}] 使用 {curModel.BackendName} 运行 {selfPlayGames} 局单线多对手联赛自对弈（历史快照池={histModels.Count}）...");
+                    int gSteps = CollectGumbelSelfPlayStreaming(
+                        repoRoot, workerPools, encoder, sharedProfiles, curModel, fallbackHist, trainDecks,
+                        games: selfPlayGames, baseSeed: Seed(400000 + gen * 10000), genTraj, heldOutCardIds,
+                        exclusions.CoreCombinations, deckSamplingWeights: pfspDeckWeights, historicalPool: histModels);
+                    ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gen-{gen}/{rnadGens}] 产出 {gSteps} 个自对弈样本 ({swStage.Elapsed.TotalSeconds:F1}s)，执行单线持续更新...");
+                }
+                finally
+                {
+                    foreach (var hm in histModels) hm.Dispose();
+                }
+            }
+            // 记录本代真实 14 套天梯自对弈胜率（用于双门槛判定：天梯 >= 52% 且 基准 >= 65%）
+            genLadderWr.Clear();
+            foreach (var d in trainDecks)
+            {
+                if (!string.IsNullOrWhiteSpace(d.Deck.Name) && pfspDeckWeights.TryGetValue(d.Key, out double pw))
+                    genLadderWr[d.Deck.Name] = Math.Clamp(1.50 - pw, 0.0, 1.0);
             }
             gumbelTrajs.Add(genTraj);
 
-            // 264.md §3.2.2：Gen 1 起即通过 --replay-bc-file 控制 15% DAgger 回放，不再将 1140 局旧数据 100% 硬混淹没新自博弈
+            // Phase 0：纯单线自博弈，默认禁用旧教师 BC 回放与 R-NaD 锚点锁死
+            double genReplayBc = Environment.GetEnvironmentVariable("OMEGA_ENABLE_LEGACY_BC_REPLAY") == "1"
+                ? (disableAnneal ? replayBcFraction : (gen == 1 ? replayBcFraction : gen == 2 ? replayBcFraction * 0.35 : 0.0))
+                : 0.0;
+            double genAnchorKl = disableAnneal ? anchorKl
+                : (gen == 1 ? anchorKl : gen == 2 ? anchorKl * 0.65 : Math.Max(0.015, anchorKl * 0.35));
+
             var activeTrajs = new List<string>();
             if (drillSteps > 0) activeTrajs.Add(drillTrajPath);
             // 231.md 维度4 修复：滑动窗口硬上限保留最近 4 代搜索轨迹
             activeTrajs.AddRange(gumbelTrajs.TakeLast(4));
 
-            string nextCkpt = Path.Combine(workDir, $"stage5_gen{gen}.pt");
-            string nextRnet = Path.Combine(workDir, $"stage5_gen{gen}.rnet");
-            string nextMetrics = Path.Combine(workDir, $"stage5_gen{gen}_metrics.json");
-
             var pyArgs = new List<string> { trainPy, "--ast-bank", astBankPath, "--semantics", semantics, "--traj-files" };
             pyArgs.AddRange(activeTrajs);
-            if (replayBcFraction > 0.0)
+            if (genReplayBc > 1e-6)
                 pyArgs.AddRange(["--replay-bc-file", daggerTrajPath, "--replay-bc-fraction",
-                    replayBcFraction.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+                    genReplayBc.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
             pyArgs.AddRange([
                 "--init-ckpt", currentCkpt,
-                "--rnad-anchor", currentCkpt,
-                "--rnad-kl", anchorKl.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "--out-ckpt", nextCkpt,
                 "--out-rnet", nextRnet,
                 "--out-metrics", nextMetrics,
-                "--epochs", Epochs(6),
-                "--batch-size", "256",
-                "--lr", "0.0008",
+                "--epochs", stage5Epochs,
+                "--batch-size", trainBatchSize,
+                "--lr", stage5Lr,
                 "--seed", (Seed(gen) & int.MaxValue).ToString(),
                 "--zero-shot-indices"
             ]);
             pyArgs.AddRange(zeroShotIndices);
+            if (Environment.GetEnvironmentVariable("OMEGA_ENABLE_LEGACY_RNAD_ANCHOR") == "1" && genAnchorKl > 1e-6)
+            {
+                pyArgs.AddRange(["--rnad-anchor", currentCkpt, "--rnad-kl",
+                    genAnchorKl.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+            }
+            string repelCkptsEnv = Environment.GetEnvironmentVariable("OMEGA_REPEL_CKPTS");
+            double repelKl = double.TryParse(Environment.GetEnvironmentVariable("OMEGA_REPEL_KL"),
+                System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double rkl)
+                ? Math.Clamp(rkl, 0.0, 0.5) : 0.0;
+            int repelMaxGen = Setting("OMEGA_REPEL_MAX_GEN", 999, 0, 999);
+            var rList = string.IsNullOrWhiteSpace(repelCkptsEnv) ? Array.Empty<string>()
+                : repelCkptsEnv.Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Where(File.Exists).ToArray();
+            if (dynamicPeakMode && deckStates.Count > 0)
+            {
+                // 动态模式：只要存在历史峰就传 --repel-ckpts（便于 Python 输出分卡组 peakKl）；仅对 EXPLORE 卡组施加排斥，对 LOCKED 卡组 2x R-NaD 锚定
+                var exploreDecks = deckStates.Where(kv => kv.Value == "EXPLORE").Select(kv => kv.Key).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+                var lockedDecks = deckStates.Where(kv => kv.Value == "LOCKED").Select(kv => kv.Key).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+                if (rList.Length > 0)
+                {
+                    pyArgs.Add("--repel-ckpts");
+                    pyArgs.AddRange(rList);
+                    if (exploreDecks.Length > 0 && repelKl > 1e-6)
+                    {
+                        string repelCap = Environment.GetEnvironmentVariable("OMEGA_REPEL_KL_CAP") ?? "0.80";
+                        string repelStr = string.Join(",", exploreDecks.Select(dn =>
+                        {
+                            double wr = deckLastBenchWr.TryGetValue(dn, out double lw) ? lw
+                                : deckBaselineWr.GetValueOrDefault(dn, 0.50);
+                            double mult = Math.Clamp(0.6 + 3.5 * (benchMinWr - wr), 0.6, 2.5);
+                            return $"{dn}:{mult:F2}";
+                        }));
+                        pyArgs.Add("--repel-kl");
+                        pyArgs.Add(repelKl.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                        pyArgs.Add("--repel-kl-cap");
+                        pyArgs.Add(repelCap);
+                        pyArgs.Add("--repel-decks");
+                        pyArgs.Add(repelStr);
+                        ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gen-{gen} DynamicRepel] EXPLORE({exploreDecks.Length}) -> {repelStr}");
+                    }
+                    else
+                    {
+                        pyArgs.Add("--repel-kl");
+                        pyArgs.Add("0");
+                    }
+                }
+                if (lockedDecks.Length > 0)
+                {
+                    string lockedStr = string.Join(",", lockedDecks);
+                    pyArgs.Add("--locked-decks");
+                    pyArgs.Add(lockedStr);
+                    pyArgs.Add("--locked-rnad-mult");
+                    pyArgs.Add(Environment.GetEnvironmentVariable("OMEGA_LOCKED_RNAD_MULT") ?? "2.0");
+                    ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gen-{gen} DynamicLock] LOCKED({lockedDecks.Length}, 2x锚定+让出算力) -> {lockedStr}");
+                }
+            }
+            else if (rList.Length > 0 && repelKl > 1e-6 && gen <= repelMaxGen)
+            {
+                string repelCap = Environment.GetEnvironmentVariable("OMEGA_REPEL_KL_CAP") ?? "0.80";
+                pyArgs.Add("--repel-kl");
+                pyArgs.Add(repelKl.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                pyArgs.Add("--repel-kl-cap");
+                pyArgs.Add(repelCap);
+                string repelDecks = Environment.GetEnvironmentVariable("OMEGA_REPEL_DECKS");
+                if (string.IsNullOrWhiteSpace(repelDecks)
+                    && double.TryParse(Environment.GetEnvironmentVariable("OMEGA_REPEL_AUTO_BELOW_WR"),
+                        System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double wrThresh)
+                    && wrThresh > 0.0 && wrThresh < 1.0 && pfspDeckWeights.Count > 0)
+                {
+                    var autoWeak = new List<string>();
+                    var diag = new List<string>();
+                    foreach (var d in trainDecks)
+                    {
+                        if (!pfspDeckWeights.TryGetValue(d.Key, out double pw)) continue;
+                        double wr = Math.Clamp(1.50 - pw, 0.0, 1.0);
+                        if (wr < wrThresh && !string.IsNullOrWhiteSpace(d.Deck.Name))
+                        {
+                            autoWeak.Add(d.Deck.Name);
+                            diag.Add($"{d.Deck.Name}({wr:P0})");
+                        }
+                    }
+                    if (autoWeak.Count > 0)
+                    {
+                        repelDecks = string.Join(",", autoWeak.Distinct(StringComparer.Ordinal));
+                        ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gen-{gen} 自动排斥] 本代胜率 < {wrThresh:P0} 的卡组自动探新峰：{string.Join("、", diag)}");
+                    }
+                }
+                if (!string.IsNullOrWhiteSpace(repelDecks))
+                {
+                    pyArgs.Add("--repel-decks");
+                    pyArgs.Add(repelDecks);
+                    ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gen-{gen} Repel] --repel-decks -> {repelDecks}");
+                }
+                pyArgs.Add("--repel-ckpts");
+                pyArgs.AddRange(rList);
+            }
             AddCounterfactualArguments(pyArgs);
             using (OmegaTiming.Begin("self-play-learner-process")) RunLearner(pyArgs);
 
@@ -948,6 +1767,187 @@ internal static class OmegaTrainingPipeline
             currentCkpt = nextCkpt;
             currentRnet = nextRnet;
             leagueRnets.Add(nextRnet);
+
+            // 每代轻量进度考核：16 块 (64 局，约 6 秒) 纯裸网络 vs 旧贪心 AI，实时观察强化学习提升曲线
+            try
+            {
+                using var genInf = new NativeSimdInferencer(nextRnet);
+                var genVsLegacy = EvaluatePairedDuel(
+                    $"Stage5 Gen-{gen} PureNet (0-Search)",
+                    "Legacy Greedy Pilot",
+                    workerPools,
+                    heldOutDecks,
+                    pairCount: Math.Min(evaluationBlocks, 16),
+                    baseSeed: 320000 + gen * 1000,
+                    makeChallenger: (rt, d) => new GumbelSearchPilot(rt, encoder, genInf, d.Deck,
+                        simulationBudget: 0, enableExactLethalVerifier: false),
+                    makeDefender: (_, d) => new LegacyPilotAdapter(new Pilot(d.Ai, 77)));
+                ProgressDocLogger.Log(repoRoot,
+                    $"[Stage 5 Gen-{gen}/{rnadGens} 实时考核] 纯裸网络(0搜索) vs 旧贪心AI 胜率：{genVsLegacy.Interval.Mean:P1} [{genVsLegacy.Interval.Low95:P1}, {genVsLegacy.Interval.High95:P1}]");
+                OmegaResearchRun.WriteJson(Path.Combine(workDir, $"gen_eval_stage5_gen{gen}.json"), new
+                {
+                    label = $"stage5_gen{gen}",
+                    rnet = Path.GetFileName(nextRnet),
+                    games = Math.Min(evaluationBlocks, 16) * 4,
+                    winRate = Math.Round(genVsLegacy.Interval.Mean, 4),
+                    low95 = Math.Round(genVsLegacy.Interval.Low95, 4),
+                    high95 = Math.Round(genVsLegacy.Interval.High95, 4),
+                    updatedAt = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss UTC")
+                });
+            }
+            catch (Exception ex)
+            {
+                ProgressDocLogger.Log(repoRoot, $"[Stage 5 Gen-{gen} 实时考核] 跳过（{ex.Message}）");
+            }
+
+            // 动态 Peak 状态机：读取本代 deckStats (peakKl/stepKl/entropy) + 对《基准》快评，逐卡组状态流转并在全员锁定时提前收工
+            if (dynamicPeakMode && benchDeckCandidate != null && deckStates.Count > 0)
+            {
+                try
+                {
+                    var deckStatsMap = new Dictionary<string, (double PeakKl, double StepKl, double Entropy)>(StringComparer.Ordinal);
+                    using (var mDoc = JsonDocument.Parse(File.ReadAllText(nextMetrics)))
+                    {
+                        if (mDoc.RootElement.TryGetProperty("deckStats", out var dsObj) && dsObj.ValueKind == JsonValueKind.Object)
+                        {
+                            foreach (var prop in dsObj.EnumerateObject())
+                            {
+                                double pk = prop.Value.TryGetProperty("peakKl", out var e1) ? e1.GetDouble() : 0.0;
+                                double sk = prop.Value.TryGetProperty("stepKl", out var e2) ? e2.GetDouble() : 0.0;
+                                double en = prop.Value.TryGetProperty("entropy", out var e3) ? e3.GetDouble() : 0.0;
+                                deckStatsMap[prop.Name] = (pk, sk, en);
+                            }
+                        }
+                    }
+
+                    using var genInfBench = new NativeSimdInferencer(nextRnet);
+                    using var defInfBench = File.Exists(benchDefenderSpec) ? new NativeSimdInferencer(benchDefenderSpec) : null;
+                    var benchRes = EvaluateDecksVsBenchmark(
+                        workerPools, encoder, genInfBench, defInfBench, trainDecks, benchDeckCandidate,
+                        gamesPerDeck: benchGamesPerDeck, sims: 0, baseSeed: 710000 + gen * 1000);
+
+                    var transitions = new List<string>();
+                    foreach (var d in trainDecks)
+                    {
+                        string dn = d.Deck.Name ?? "";
+                        if (string.IsNullOrWhiteSpace(dn) || !deckStates.TryGetValue(dn, out string st)) continue;
+                        double baseWr = deckBaselineWr.GetValueOrDefault(dn, 0.50);
+                        double ladderWr = genLadderWr.GetValueOrDefault(dn, 0.50);
+                        double benchWr = benchRes.TryGetValue(dn, out var br) ? br.WinRate : baseWr;
+                        deckLastBenchWr[dn] = benchWr;
+                        bool passLadder = ladderWr >= ladderPassThresh;
+                        bool passBench = benchWr >= benchMinWr;
+                        bool passBoth = passLadder && passBench;
+                        var ds = deckStatsMap.TryGetValue(dn, out var dsVal) ? dsVal : (PeakKl: 0.0, StepKl: 0.05, Entropy: 0.0);
+                        string nextSt = st;
+
+                        if (st == "EXPLORE")
+                        {
+                            // 严格双门槛对称：提前结束探索必须同时过天梯与基准门槛，避免 E<->C 乒乓球；或达到最多探索代(maxExploreGen)
+                            if (passBoth || gen >= maxExploreGen)
+                            {
+                                nextSt = "CONVERGE";
+                                deckStableStreak[dn] = 0;
+                            }
+                        }
+                        else if (st == "CONVERGE")
+                        {
+                            // 双门槛质检：天梯 < 52% 或 基准 < 65% 均算不及格，若仍在探索窗口内则打回 EXPLORE
+                            if (!passBoth && gen < maxExploreGen + 2)
+                            {
+                                nextSt = "EXPLORE";
+                                deckStableStreak[dn] = 0;
+                            }
+                            else
+                            {
+                                int streak = (ds.StepKl <= convergeStepKlThresh && passBoth) ? deckStableStreak.GetValueOrDefault(dn, 0) + 1 : 0;
+                                deckStableStreak[dn] = streak;
+                                int needStreak = (passBoth && benchWr >= Math.Max(benchMinWr + 0.05, baseWr + 0.06)) ? 1 : 2;
+                                if (streak >= needStreak) nextSt = "LOCKED";
+                            }
+                        }
+                        else if (st == "LOCKED")
+                        {
+                            // 防止已锁定卡组在共享网络中被带偏跌破双门槛
+                            if ((ladderWr < ladderPassThresh - 0.04 || benchWr < benchMinWr - 0.05) && gen < maxExploreGen + 2)
+                            {
+                                nextSt = "EXPLORE";
+                                deckStableStreak[dn] = 0;
+                            }
+                        }
+                        if (nextSt != st)
+                        {
+                            deckStates[dn] = nextSt;
+                            transitions.Add($"{dn}:{st[0]}->{nextSt[0]}(lad={ladderWr:P0},ben={benchWr:P0},pk={ds.PeakKl:F2},sk={ds.StepKl:F3},H={ds.Entropy:F2})");
+                        }
+                    }
+
+                    int nExp = deckStates.Values.Count(v => v == "EXPLORE");
+                    int nConv = deckStates.Values.Count(v => v == "CONVERGE");
+                    int nLock = deckStates.Values.Count(v => v == "LOCKED");
+                    double avgBenchWr = benchRes.Count > 0 ? benchRes.Values.Average(x => x.WinRate) : 0.0;
+                    OmegaResearchRun.WriteJson(Path.Combine(workDir, $"gen_deck_bench_stage5_gen{gen}.json"), new
+                    {
+                        label = $"stage5_gen{gen}",
+                        benchmarkDeck = benchDeckCandidate.Deck.Name,
+                        defender = Path.GetFileName(benchDefenderSpec),
+                        gamesPerDeck = benchGamesPerDeck,
+                        avgWinRate = Math.Round(avgBenchWr, 4),
+                        counts = new { explore = nExp, converge = nConv, locked = nLock },
+                        decks = benchRes.ToDictionary(
+                            kv => kv.Key,
+                            kv => new
+                            {
+                                wins = kv.Value.Wins,
+                                losses = kv.Value.Losses,
+                                draws = kv.Value.Draws,
+                                winRate = Math.Round(kv.Value.WinRate, 4),
+                                state = deckStates.GetValueOrDefault(kv.Key, "EXPLORE"),
+                                peakKl = Math.Round(deckStatsMap.GetValueOrDefault(kv.Key).PeakKl, 4),
+                                stepKl = Math.Round(deckStatsMap.GetValueOrDefault(kv.Key).StepKl, 4),
+                                entropy = Math.Round(deckStatsMap.GetValueOrDefault(kv.Key).Entropy, 4),
+                            }),
+                        updatedAt = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss UTC")
+                    });
+                    OmegaResearchRun.WriteJson(dynStatePath, new { gen, states = deckStates, stableStreak = deckStableStreak, baselineWr = deckBaselineWr });
+                    ProgressDocLogger.Log(repoRoot,
+                        $"[DynamicPeak Gen-{gen}] 对《{benchDeckCandidate.Deck.Name}》均胜 {avgBenchWr:P1} | 状态 E={nExp} C={nConv} L={nLock}" +
+                        (transitions.Count > 0 ? $" | 切换: {string.Join(", ", transitions)}" : ""));
+
+                    if (gen >= 3 && (double)nLock / Math.Max(1, deckStates.Count) >= earlyStopLockedRatio)
+                    {
+                        ProgressDocLogger.Log(repoRoot, $"[DynamicPeak 早停] 第 {gen} 代已有 {nLock}/{deckStates.Count} 套卡组收敛锁定（>= {earlyStopLockedRatio:P0}），提前封存本轮 Peak！");
+                        OmegaResearchRun.WriteJson(Path.Combine(workDir, "stage5_peak_done.json"), new
+                        {
+                            earlyStopped = true,
+                            finalGen = gen,
+                            finalCkpt = nextCkpt,
+                            finalRnet = nextRnet,
+                            avgBenchWr = Math.Round(avgBenchWr, 4),
+                            locked = nLock,
+                            total = deckStates.Count,
+                            updatedAt = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss UTC")
+                        });
+                        break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ProgressDocLogger.Log(repoRoot, $"[DynamicPeak Gen-{gen}] 状态更新跳过（{ex.Message}）");
+                }
+            }
+        }
+
+        if (dynamicPeakMode && !File.Exists(Path.Combine(workDir, "stage5_peak_done.json")))
+        {
+            OmegaResearchRun.WriteJson(Path.Combine(workDir, "stage5_peak_done.json"), new
+            {
+                earlyStopped = false,
+                finalGen = rnadGens,
+                finalCkpt = currentCkpt,
+                finalRnet = currentRnet,
+                updatedAt = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss UTC")
+            });
         }
 
         string finalProdRnet = currentRnet;
@@ -1255,6 +2255,179 @@ internal static class OmegaTrainingPipeline
             throw new InvalidOperationException("CUDA training or evaluation recorded a fault or SIMD fallback.");
     }
 
+    internal static Candidate LoadSingleDeckCandidate(
+        string filePath, CardPoolRuntime masterPool, CardPool masterView, SearchSettings settings)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return null;
+        var aiByClan = settings.Ais.ToDictionary(a => a.LeaderClan, StringComparer.OrdinalIgnoreCase);
+        using var doc = JsonDocument.Parse(File.ReadAllText(filePath));
+        var root = doc.RootElement;
+        string clan = root.TryGetProperty("leader_clan", out var lc) ? lc.GetString() :
+                      root.TryGetProperty("leaderClan", out var lc2) ? lc2.GetString() : null;
+        if (string.IsNullOrWhiteSpace(clan) || !aiByClan.TryGetValue(clan, out var ai)) return null;
+        string fname = Path.GetFileName(filePath);
+        string name = root.TryGetProperty("name", out var nm) ? nm.GetString() : Path.GetFileNameWithoutExtension(fname);
+        string deckId = root.TryGetProperty("deck_id", out var did) ? did.GetString() : Path.GetFileNameWithoutExtension(fname);
+        if (!root.TryGetProperty("cards", out var cardsEl) || cardsEl.ValueKind != JsonValueKind.Array) return null;
+
+        var cards = new List<(int cardId, int count)>();
+        foreach (var item in cardsEl.EnumerateArray())
+        {
+            int cid = item.TryGetProperty("card_id", out var ci) ? ci.GetInt32() : item.GetProperty("cardId").GetInt32();
+            int cnt = item.GetProperty("count").GetInt32();
+            if (!masterPool.AllCards.ContainsKey(cid)) return null;
+            cards.Add((cid, cnt));
+        }
+        if (cards.Sum(x => x.count) < masterView.BaseRules.MinDeckSize) return null;
+
+        var deck = new ConstructedDeck
+        {
+            DeckId = deckId ?? fname,
+            Name = name ?? fname,
+            PoolId = masterPool.PoolId,
+            LeaderClan = clan,
+            Cards = cards,
+        };
+        var frozenBase = OmegaEvidence.FrozenDeck(deck);
+        var frozen = new ConstructedDeck
+        {
+            DeckId = frozenBase.DeckId,
+            Name = deck.Name,
+            PoolId = frozenBase.PoolId,
+            LeaderClan = frozenBase.LeaderClan,
+            Cards = frozenBase.Cards,
+        };
+        var profile = DeckRuleResolver.ResolveAndValidate(frozen, masterView);
+        string key = $"{clan}|bench|{deckId}|{string.Join(",", cards.OrderBy(x => x.cardId).Select(x => $"{x.cardId}x{x.count}"))}";
+        return new Candidate(ai, frozen, profile, key);
+    }
+
+    internal static Dictionary<string, (int Wins, int Losses, int Draws, double WinRate)> EvaluateDecksVsBenchmark(
+        CardPoolRuntime[] workerPools,
+        OmegaEncoder encoder,
+        IOmegaInferencer challengerInf,
+        IOmegaInferencer defenderInfOrNullForLegacy,
+        IReadOnlyList<Candidate> decks,
+        Candidate benchmarkDeck,
+        int gamesPerDeck = 32,
+        int sims = 0,
+        int baseSeed = 710000)
+    {
+        var views = workerPools.Select(p => p.ToCardPoolView()).ToArray();
+        var validDecks = decks.Where(d => !string.IsNullOrWhiteSpace(d.Deck.Name)).ToArray();
+        var wins = new int[validDecks.Length];
+        var losses = new int[validDecks.Length];
+        var draws = new int[validDecks.Length];
+        var jobs = new List<(int DeckIdx, Candidate Deck, int Seed, int First)>(validDecks.Length * gamesPerDeck);
+        for (int i = 0; i < validDecks.Length; i++)
+        {
+            for (int g = 0; g < gamesPerDeck; g++)
+                jobs.Add((i, validDecks[i], baseSeed + i * 500 + (g / 2), g % 2));
+        }
+        int cursor = -1;
+        Parallel.For(0, workerPools.Length, w =>
+        {
+            var rt = workerPools[w];
+            var vw = views[w];
+            int idx;
+            while ((idx = Interlocked.Increment(ref cursor)) < jobs.Count)
+            {
+                var job = jobs[idx];
+                ITacticalAgent pA = new GumbelSearchPilot(rt, encoder, challengerInf, job.Deck.Deck,
+                    simulationBudget: sims, enableExactLethalVerifier: sims > 0);
+                ITacticalAgent pB = defenderInfOrNullForLegacy != null
+                    ? new GumbelSearchPilot(rt, encoder, defenderInfOrNullForLegacy, benchmarkDeck.Deck,
+                        simulationBudget: sims, enableExactLethalVerifier: sims > 0)
+                    : new LegacyPilotAdapter(new Pilot(benchmarkDeck.Ai, 77));
+                var (_, winner) = PlayAndRecordMatch(rt, vw, null, job.Deck, benchmarkDeck, pA, pB, job.Seed, firstPlayer: job.First);
+                if (winner == 0) Interlocked.Increment(ref wins[job.DeckIdx]);
+                else if (winner == 1) Interlocked.Increment(ref losses[job.DeckIdx]);
+                else Interlocked.Increment(ref draws[job.DeckIdx]);
+            }
+        });
+        var result = new Dictionary<string, (int, int, int, double)>(StringComparer.Ordinal);
+        for (int i = 0; i < validDecks.Length; i++)
+        {
+            int tot = Math.Max(1, wins[i] + losses[i] + draws[i]);
+            double wr = (wins[i] + 0.5 * draws[i]) / tot;
+            result[validDecks[i].Deck.Name] = (wins[i], losses[i], draws[i], wr);
+        }
+        return result;
+    }
+
+    public static int RunDeckBenchmarkCli(
+        string rnetChallenger,
+        string defenderSpec = "legacy",
+        string benchDeckPath = null,
+        int gamesPerDeck = 32,
+        int sims = 0,
+        int workers = 8,
+        string outJson = null)
+    {
+        if (!File.Exists(rnetChallenger))
+        {
+            Console.Error.WriteLine($"[DeckBench] 找不到模型文件：{rnetChallenger}");
+            return 1;
+        }
+        var sw = Stopwatch.StartNew();
+        string gameRoot = Stage1SelfTest.FindGameRoot();
+        var settings = CreateStandardSubsetSettings(gameRoot);
+        int wCount = Math.Clamp(workers, 1, 32);
+        var workerPools = LoadPoolsParallel(() => settings.LoadPool(gameRoot), wCount);
+        var masterPool = workerPools[0];
+        var masterView = masterPool.ToCardPoolView();
+
+        string dir = Path.GetDirectoryName(Path.GetFullPath(rnetChallenger)) ?? "";
+        string astBank = Path.Combine(dir, "sv2_01_ast_bank.json");
+        Dictionary<string, int> vocab = null;
+        if (File.Exists(astBank))
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(astBank));
+            if (doc.RootElement.TryGetProperty("tokenVocab", out var tv))
+            {
+                vocab = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var prop in tv.EnumerateObject()) vocab[prop.Name] = prop.Value.GetInt32();
+            }
+        }
+        var encoder = vocab != null ? new OmegaEncoder(masterPool, vocab) : new OmegaEncoder(masterPool);
+        var ladder = LoadCuratedLadderDecks(gameRoot, masterPool, masterView, settings);
+        if (string.IsNullOrWhiteSpace(benchDeckPath))
+            benchDeckPath = Path.Combine(gameRoot, "decks", "benchmarks", "benchmark_royal.deck.json");
+        var benchDeck = LoadSingleDeckCandidate(benchDeckPath, masterPool, masterView, settings);
+        if (benchDeck == null)
+        {
+            Console.Error.WriteLine($"[DeckBench] 无法加载基准卡组：{benchDeckPath}");
+            return 1;
+        }
+
+        using var infA = new NativeSimdInferencer(rnetChallenger);
+        using var infB = (!string.Equals(defenderSpec, "legacy", StringComparison.OrdinalIgnoreCase) && File.Exists(defenderSpec))
+            ? new NativeSimdInferencer(defenderSpec) : null;
+        var res = EvaluateDecksVsBenchmark(workerPools, encoder, infA, infB, ladder, benchDeck,
+            gamesPerDeck: Math.Clamp(gamesPerDeck, 2, 400), sims: Math.Max(0, sims), baseSeed: 720000);
+        double avgWr = res.Count > 0 ? res.Values.Average(v => v.WinRate) : 0.0;
+        double elapsed = sw.Elapsed.TotalSeconds;
+        Console.WriteLine($"[DeckBench] {Path.GetFileNameWithoutExtension(rnetChallenger)} vs {(infB != null ? Path.GetFileNameWithoutExtension(defenderSpec) : "Legacy")}({benchDeck.Deck.Name}) {gamesPerDeck}局/套 均胜={avgWr:P1} ({elapsed:F1}s)");
+        foreach (var kv in res.OrderBy(x => x.Value.WinRate))
+            Console.WriteLine($"  {kv.Key,-10} {kv.Value.Wins,3}W-{kv.Value.Losses,3}L-{kv.Value.Draws,2}D ({kv.Value.WinRate:P1})");
+        if (!string.IsNullOrWhiteSpace(outJson))
+        {
+            OmegaResearchRun.WriteJson(outJson, new
+            {
+                label = Path.GetFileNameWithoutExtension(rnetChallenger),
+                defender = infB != null ? Path.GetFileNameWithoutExtension(defenderSpec) : "legacy",
+                benchmarkDeck = benchDeck.Deck.Name,
+                gamesPerDeck,
+                sims,
+                avgWinRate = Math.Round(avgWr, 4),
+                elapsedSec = Math.Round(elapsed, 2),
+                decks = res.ToDictionary(kv => kv.Key, kv => new { wins = kv.Value.Wins, losses = kv.Value.Losses, draws = kv.Value.Draws, winRate = Math.Round(kv.Value.WinRate, 4) }),
+                updatedAt = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss UTC")
+            });
+        }
+        return 0;
+    }
+
     internal static List<Candidate> LoadCuratedLadderDecks(
         string gameRoot, CardPoolRuntime masterPool, CardPool masterView, SearchSettings settings)
     {
@@ -1297,7 +2470,15 @@ internal static class OmegaTrainingPipeline
                 LeaderClan = clan,
                 Cards = cards,
             };
-            var frozen = OmegaEvidence.FrozenDeck(deck);
+            var frozenBase = OmegaEvidence.FrozenDeck(deck);
+            var frozen = new ConstructedDeck
+            {
+                DeckId = frozenBase.DeckId,
+                Name = deck.Name,
+                PoolId = frozenBase.PoolId,
+                LeaderClan = frozenBase.LeaderClan,
+                Cards = frozenBase.Cards,
+            };
             var profile = DeckRuleResolver.ResolveAndValidate(frozen, masterView);
             string key = $"{clan}|ladder|{deckId}|{string.Join(",", cards.OrderBy(x => x.cardId).Select(x => $"{x.cardId}x{x.count}"))}";
             result.Add(new Candidate(ai, frozen, profile, key));
@@ -1351,8 +2532,9 @@ internal static class OmegaTrainingPipeline
                 {
                     if (trainKeys.Add(c.Key)) trainDecks.Add(c);
                 }
-                // 每个职业补足到 4 套（2 套真实天梯构筑 + 2 套不同节奏风格的自由生成构筑）
-                int need = Math.Max(0, 4 - clanCurated.Count);
+                // 默认每个职业 2 套真实天梯构筑 + 1 套自由生成补位（可用 OMEGA_SUPPLEMENT_DECKS_PER_CLAN 覆盖）
+                int supplementCap = Setting("OMEGA_SUPPLEMENT_DECKS_PER_CLAN", 1, 0, 4);
+                int need = Math.Max(0, supplementCap);
                 for (int s = 0; s < need; s++)
                 {
                     var (pace, burst) = supplementAnchors[s % supplementAnchors.Length];
@@ -2182,7 +3364,9 @@ internal static class OmegaTrainingPipeline
         int games,
         int baseSeed,
         string outPath,
-        IReadOnlySet<int> zeroShotExcludedIds = null, int[][] excludedCores = null, int episodeOffset = 0)
+        IReadOnlySet<int> zeroShotExcludedIds = null, int[][] excludedCores = null, int episodeOffset = 0,
+        Dictionary<string, double> deckSamplingWeights = null,
+        IReadOnlyList<IOmegaInferencer> historicalPool = null)
     {
         var views = workerPools.Select(p => p.ToCardPoolView()).ToArray();
         var mutGenerators = workerPools.Select((rt, idx) =>
@@ -2193,11 +3377,20 @@ internal static class OmegaTrainingPipeline
         int totalSteps = 0, completedGames = 0, failedGames = 0;
         int maxAllowedFailures = Math.Max(2, games / 50);
         var writeLock = new object();
-        int stage5Sims = Setting("OMEGA_STAGE5_SIMS", 24, 4, 64);
+        var genDeckWins = new Dictionary<string, double>(StringComparer.Ordinal);
+        var genDeckGames = new Dictionary<string, int>(StringComparer.Ordinal);
+        var frozenWeights = deckSamplingWeights is { Count: > 0 }
+            ? new Dictionary<string, double>(deckSamplingWeights, StringComparer.Ordinal)
+            : null;
+        int stage5Sims = Setting("OMEGA_STAGE5_SIMS", 24, 0, 64);
         int lethalNodes = Setting("OMEGA_STAGE5_LETHAL_NODES", 128, 1, 950);
+        bool recordChoicePolicy = Environment.GetEnvironmentVariable("OMEGA_LEARN_CHOICE_POLICY") == "1";
+        object collectionSemantics = recordChoicePolicy
+            ? new { episodeOffset, stage5Sims, lethalNodes, recordChoicePolicy }
+            : new { episodeOffset, stage5Sims, lethalNodes };
         var shards = CaptureShards(outPath, encoder, decks, "gumbel-selfplay", games, baseSeed, zeroShotExcludedIds,
             [currentModel.WeightFingerprint, historicalAnchorModel.WeightFingerprint], excludedCores: excludedCores,
-            semantics: new { episodeOffset, stage5Sims, lethalNodes });
+            semantics: collectionSemantics);
 
         int nextSelfPlayGame = -1;
         Parallel.ForEachAsync(Enumerable.Range(0, workerPools.Length), new ParallelOptions { MaxDegreeOfParallelism = workerPools.Length }, async (w, workerCancellation) =>
@@ -2218,13 +3411,61 @@ internal static class OmegaTrainingPipeline
                     System.Threading.Interlocked.Increment(ref completedGames);
                     continue;
                 }
-                var d0 = decks[episode % decks.Count];
-                int offset = 1 + episode / decks.Count % Math.Max(1, decks.Count - 1);
-                var d1 = decks[(episode + offset) % decks.Count];
-                // 40% 概率对基础训练牌组施加在线协同微变异（替换 3~9 张卡），彻底防止信念网与价值头死记固定牌表签名！
-                if (episode % 5 < 2 && gensByClan.TryGetValue(d0.Deck.LeaderClan, out var g0))
+                // 若训练集包含真实天梯构筑（Key 含 "|ladder|"），按 OMEGA_LADDER_DECK_WEIGHT（默认 85%）优先抽取真实天梯构筑
+                var ladderDecks = decks.Where(d => d.Key.Contains("|ladder|", StringComparison.OrdinalIgnoreCase)).ToList();
+                int ladderWeightPct = Setting("OMEGA_LADDER_DECK_WEIGHT_PCT", 85, 0, 100);
+                int mutPct = Setting("OMEGA_DECK_MUTATION_PCT", 20, 0, 100);
+                // 纯 RL 专项加练开关（OMEGA_FOCUS_DECKS="虫妖,造物鱼"，OMEGA_FOCUS_WEIGHT_PCT=75）：
+                // 保证指定比例对局中至少一席使用指定真实天梯构筑（且不对其做随机微变异，保护组合技闭环），对手仍从全天梯池抽取。
+                string focusEnv = Environment.GetEnvironmentVariable("OMEGA_FOCUS_DECKS");
+                List<Candidate> focusDecks = null;
+                int focusWeightPct = Setting("OMEGA_FOCUS_WEIGHT_PCT", 75, 0, 100);
+                if (!string.IsNullOrWhiteSpace(focusEnv) && ladderDecks.Count > 0)
+                {
+                    var wanted = focusEnv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    focusDecks = ladderDecks.Where(d =>
+                        wanted.Contains(d.Deck.Name ?? "") || wanted.Any(w => d.Key.Contains(w, StringComparison.OrdinalIgnoreCase))).ToList();
+                }
+                Candidate PickDeck(int salt)
+                {
+                    var poolList = (ladderDecks.Count > 0 && mutRng.Next(100) < ladderWeightPct)
+                        ? (IReadOnlyList<Candidate>)ladderDecks
+                        : decks;
+                    if (frozenWeights is { Count: > 0 } && poolList.Count > 1)
+                    {
+                        double sumW = 0.0;
+                        for (int k = 0; k < poolList.Count; k++)
+                            sumW += frozenWeights.TryGetValue(poolList[k].Key, out double wk) ? wk : 1.0;
+                        if (sumW > 1e-6)
+                        {
+                            double pick = mutRng.NextDouble() * sumW;
+                            double acc = 0.0;
+                            for (int k = 0; k < poolList.Count; k++)
+                            {
+                                acc += frozenWeights.TryGetValue(poolList[k].Key, out double wk) ? wk : 1.0;
+                                if (pick <= acc) return poolList[k];
+                            }
+                        }
+                    }
+                    return poolList[(episode + salt) % poolList.Count];
+                }
+                var baseD0 = PickDeck(0);
+                int offset = 1 + episode / Math.Max(1, ladderDecks.Count > 0 ? ladderDecks.Count : decks.Count) % Math.Max(1, (ladderDecks.Count > 0 ? ladderDecks.Count : decks.Count) - 1);
+                var baseD1 = PickDeck(offset);
+                bool d0Focused = false, d1Focused = false;
+                if (focusDecks is { Count: > 0 } && mutRng.Next(100) < focusWeightPct)
+                {
+                    var pickedFocus = focusDecks[mutRng.Next(focusDecks.Count)];
+                    if ((episode & 1) == 0) { baseD0 = pickedFocus; d0Focused = true; }
+                    else { baseD1 = pickedFocus; d1Focused = true; }
+                }
+                var d0 = baseD0;
+                var d1 = baseD1;
+                // 降低在线微变异概率（默认 20%，可用 OMEGA_DECK_MUTATION_PCT 调整），避免破坏真实天梯构筑的致胜闭环
+                if (!d0Focused && mutRng.Next(100) < mutPct && gensByClan.TryGetValue(d0.Deck.LeaderClan, out var g0))
                     d0 = AcceptMutation(d0, g0);
-                if (episode % 5 is 1 or 3 && gensByClan.TryGetValue(d1.Deck.LeaderClan, out var g1))
+                if (!d1Focused && mutRng.Next(100) < mutPct && gensByClan.TryGetValue(d1.Deck.LeaderClan, out var g1))
                     d1 = AcceptMutation(d1, g1);
 
                 Candidate AcceptMutation(Candidate original, SynergyDeckGenerator generator)
@@ -2234,35 +3475,48 @@ internal static class OmegaTrainingPipeline
                 }
                 var steps = new List<TrajectoryStepRecord>(48);
 
-                // League Self-Play: 55% 最新模型自对弈 + 25% 对阵历史检查点 + 20% 对阵符号教师。
+                // Phase 0 轻量 PSRO 多对手联赛自博弈（0% BootstrapBeamTeacher）：
+                // 60% 最新权重镜像自对弈 + 40% 多快照历史对手池轮换（不向策略网络暴露对手模型身份）。
                 // 必须把零样本留出卡掩码一起传下去：构筑牌表虽已剔除这 10 张卡，但对局中通过卡池随机生成 / 发现
                 // （EnumerateDiscoverPool）仍可能刷出它们；不掩码就会按「已见卡正下标」编码，并污染 loss_bel_slot。
                 var zsMask = zeroShotExcludedIds != null ? new HashSet<int>(zeroShotExcludedIds) : null;
-                int anchorSims = Math.Max(4, stage5Sims * 3 / 5);
-                // 267.md P0-2：Stage 5 自对弈统一迁至 OmegaHistoryPilot（接入精确斩杀验证器），消除训评搜索器割裂
-                ITacticalAgent a0 = new OmegaHistoryPilot(encoder, currentModel,
+                int anchorSims = stage5Sims == 0 ? 0 : Math.Max(4, stage5Sims * 3 / 5);
+                // Phase 1.4 整局一致探索：每局对局开始时随机抽取 1 个策略头（0..K-1），从起手换牌到终局全程固定使用该头
+                int polHeads = Math.Max(1, currentModel.PolicyHeadCount);
+                byte head0 = (byte)mutRng.Next(polHeads);
+                byte head1 = (byte)mutRng.Next(polHeads);
+                IOmegaInferencer scopedCur0 = polHeads > 1 ? new HeadScopedInferencer(currentModel, head0) : currentModel;
+                IOmegaInferencer scopedCur1 = polHeads > 1 ? new HeadScopedInferencer(currentModel, head1) : currentModel;
+
+                // Phase 1.1：启用全阶段自回归控制（useAutoregressiveChoice: true），消除多选/弃牌/模式选择的静默硬编码截断
+                ITacticalAgent a0 = new OmegaHistoryPilot(encoder, scopedCur0,
                     simulationBudget: stage5Sims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: 1,
-                    enableEnemyResponse: true, useGumbelNoise: true, useAutoregressiveChoice: false,
-                    maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes, trajectorySink: steps);
+                    enableEnemyResponse: true, useGumbelNoise: true, useAutoregressiveChoice: true,
+                    maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes, trajectorySink: steps,
+                    recordChoicePolicy: recordChoicePolicy);
 
                 int mode = episode % 20;
-                ITacticalAgent a1 = mode < 11
-                    ? new OmegaHistoryPilot(encoder, currentModel,
+                IOmegaInferencer histOpponent = (historicalPool != null && historicalPool.Count > 0)
+                    ? historicalPool[(episode / 20 + episode) % historicalPool.Count]
+                    : historicalAnchorModel;
+                ITacticalAgent a1 = mode < 12
+                    ? new OmegaHistoryPilot(encoder, scopedCur1,
                         simulationBudget: stage5Sims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: 1,
-                        enableEnemyResponse: true, useGumbelNoise: true, useAutoregressiveChoice: false,
-                        maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes, trajectorySink: steps)
-                    : mode < 16
-                        ? new OmegaHistoryPilot(encoder, historicalAnchorModel,
-                            simulationBudget: anchorSims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: 1,
-                            enableEnemyResponse: true, useGumbelNoise: false, useAutoregressiveChoice: false,
-                            maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes)
-                        : new BootstrapBeamTeacher(rt, d1.Deck, sharedProfiles, beamWidth: 5, maxDepth: 4, bridgeTopK: 1, determinizations: 1);
+                        enableEnemyResponse: true, useGumbelNoise: true, useAutoregressiveChoice: true,
+                        maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes, trajectorySink: steps,
+                        recordChoicePolicy: recordChoicePolicy)
+                    : new OmegaHistoryPilot(encoder, histOpponent,
+                        simulationBudget: anchorSims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: 1,
+                        enableEnemyResponse: true, useGumbelNoise: false, useAutoregressiveChoice: true,
+                        maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes);
 
                 var (_, winner) = Environment.GetEnvironmentVariable("OMEGA_SYNCHRONOUS_MATCHES") == "1"
                     ? PlayAndRecordMatch(rt, vw, encoder, d0, d1, a0, a1, seed, episode & 1,
-                        recordFromTeacherP0: false, recordFromTeacherP1: false, externalSink: steps, maskedZeroShotCardIds: zsMask)
+                        recordFromTeacherP0: false, recordFromTeacherP1: false, externalSink: steps, maskedZeroShotCardIds: zsMask,
+                        headIdxP0: head0, headIdxP1: head1)
                     : await PlayAndRecordMatchAsync(rt, vw, encoder, d0, d1, a0, a1, seed, episode & 1,
-                        recordFromTeacherP0: false, recordFromTeacherP1: false, externalSink: steps, maskedZeroShotCardIds: zsMask);
+                        recordFromTeacherP0: false, recordFromTeacherP1: false, externalSink: steps, maskedZeroShotCardIds: zsMask,
+                        headIdxP0: head0, headIdxP1: head1);
 
                 if (winner is not (0 or 1 or -2))
                 {
@@ -2280,6 +3534,11 @@ internal static class OmegaTrainingPipeline
                     lock (writeLock)
                     {
                         totalSteps += steps.Count;
+                        double w0 = winner == 0 ? 1.0 : (winner == 1 ? 0.0 : 0.5);
+                        genDeckGames[baseD0.Key] = genDeckGames.GetValueOrDefault(baseD0.Key) + 1;
+                        genDeckWins[baseD0.Key] = genDeckWins.GetValueOrDefault(baseD0.Key) + w0;
+                        genDeckGames[baseD1.Key] = genDeckGames.GetValueOrDefault(baseD1.Key) + 1;
+                        genDeckWins[baseD1.Key] = genDeckWins.GetValueOrDefault(baseD1.Key) + (1.0 - w0);
                         int done = ++completedGames;
                         if (done % 40 == 0)
                             ProgressDocLogger.Log(repoRoot, $"  · Stage 5 Gumbel 联赛自对弈进度：{done}/{games} 局已落盘 ({totalSteps} 步)");
@@ -2287,6 +3546,16 @@ internal static class OmegaTrainingPipeline
                 }
             }
         }).GetAwaiter().GetResult();
+        if (deckSamplingWeights != null && genDeckGames.Count > 0)
+        {
+            foreach (var kv in genDeckGames)
+            {
+                if (kv.Value < 4) continue; // 样本太少不剧烈调权，防噪声
+                double wr = genDeckWins.GetValueOrDefault(kv.Key) / kv.Value;
+                // PFSP 劣势卡组自适应加权：胜率越低权重越高，钳在 [0.60, 2.00] 防止任何卡组饿死或垄断
+                deckSamplingWeights[kv.Key] = Math.Clamp(1.50 - wr, 0.60, 2.00);
+            }
+        }
         GC.Collect(1, GCCollectionMode.Optimized);
         RequireHealthyInference(currentModel);
         RequireHealthyInference(historicalAnchorModel);
@@ -2317,35 +3586,66 @@ internal static class OmegaTrainingPipeline
         var encoder = new OmegaEncoder(basePool);
         var sharedProfiles = encoder.SemanticProfiles.ToDictionary(k => k.Key, v => v.Value);
 
-        int workerCount = Math.Clamp(workers, 1, 32);
+        int workerCount = Math.Clamp(workers, 1, 64);
         var workerPools = Enumerable.Range(0, workerCount).Select(_ => settings.LoadPool(repoRoot)).ToArray();
 
-        using var doc = JsonDocument.Parse(File.ReadAllText(rostersPath, System.Text.Encoding.UTF8));
-        var root = doc.RootElement;
         var heldOutIds = new HashSet<int>();
-        if (root.TryGetProperty("heldOutCardIds", out var hoEl))
-            foreach (var x in hoEl.EnumerateArray()) heldOutIds.Add(x.GetInt32());
         var heldOutCores = new List<int[]>();
-        if (root.TryGetProperty("heldOutCoreCombinations", out var hcEl))
-            foreach (var c in hcEl.EnumerateArray()) heldOutCores.Add(c.EnumerateArray().Select(x => x.GetInt32()).ToArray());
+        Candidate[] trainCandidates;
+        if (string.Equals(rostersPath, "ladder", StringComparison.OrdinalIgnoreCase))
+        {
+            trainCandidates = LoadCuratedLadderDecks(repoRoot, basePool, baseView, settings).ToArray();
+            if (trainCandidates.Length == 0)
+                throw new InvalidDataException($"No curated ladder decks found under {repoRoot}.");
+        }
+        else
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(rostersPath, System.Text.Encoding.UTF8));
+            var root = doc.RootElement;
+            if (root.TryGetProperty("heldOutCardIds", out var hoEl))
+                foreach (var x in hoEl.EnumerateArray()) heldOutIds.Add(x.GetInt32());
+            if (root.TryGetProperty("heldOutCoreCombinations", out var hcEl))
+                foreach (var c in hcEl.EnumerateArray()) heldOutCores.Add(c.EnumerateArray().Select(x => x.GetInt32()).ToArray());
 
-        var (trainConstructed, _) = OnPolicyTrajectorySerializer.LoadTrainDecksFromRoster(rostersPath, basePool);
-        var trainCandidates = trainConstructed.Select(d => new Candidate(
-            new AiSettings { Id = d.LeaderClan, LeaderClan = d.LeaderClan, IncludeNeutral = true },
-            d, DeckRuleResolver.ResolveAndValidate(d, baseView), d.DeckId)).ToArray();
+            var (trainConstructed, _) = OnPolicyTrajectorySerializer.LoadTrainDecksFromRoster(rostersPath, basePool);
+            trainCandidates = trainConstructed.Select(d => new Candidate(
+                new AiSettings { Id = d.LeaderClan, LeaderClan = d.LeaderClan, IncludeNeutral = true },
+                d, DeckRuleResolver.ResolveAndValidate(d, baseView), d.DeckId)).ToArray();
+        }
 
+        bool preferCuda = Environment.GetEnvironmentVariable("OMEGA_PREFER_SIMD") != "1";
+        string cudaRepoRoot = Directory.Exists(Path.Combine(repoRoot, "tools", "reshadow_omega"))
+            ? repoRoot
+            : (Directory.GetParent(repoRoot)?.FullName ?? repoRoot);
         using var curInf = ManagedCudaInferencer.CreateBestAvailable(
-            repoRoot, astBankPath, ckptPath, rnetPath, encoder.NumCards, preferCuda: true, encoder: encoder);
-        using var ancInf = (!string.IsNullOrWhiteSpace(anchorRnetPath) && File.Exists(anchorRnetPath) &&
-            !string.Equals(Path.GetFullPath(anchorRnetPath), Path.GetFullPath(rnetPath), StringComparison.OrdinalIgnoreCase))
-            ? ManagedCudaInferencer.CreateBestAvailable(repoRoot, astBankPath, anchorCkptPath ?? Path.ChangeExtension(anchorRnetPath, ".pt"), anchorRnetPath, encoder.NumCards, preferCuda: true, encoder: encoder)
-            : null;
-
-        int steps = CollectGumbelSelfPlayStreaming(
-            repoRoot, workerPools, encoder, sharedProfiles, curInf, ancInf ?? curInf,
-            trainCandidates, games, baseSeed, outTrajPath, heldOutIds, heldOutCores.ToArray());
-        Console.WriteLine($"[collect-gumbel] games={games} steps={steps} sims={Setting("OMEGA_STAGE5_SIMS", 10, 4, 64)} backend={curInf.BackendName} -> {outTrajPath}");
-        return steps > 0 ? 0 : 1;
+            cudaRepoRoot, astBankPath, ckptPath, rnetPath, encoder.NumCards, preferCuda: preferCuda, encoder: encoder);
+        var histPool = new List<IOmegaInferencer>();
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(anchorRnetPath) && !string.Equals(anchorRnetPath, "none", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var hp in anchorRnetPath.Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (!File.Exists(hp) || string.Equals(Path.GetFullPath(hp), Path.GetFullPath(rnetPath), StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string hCkpt = Path.ChangeExtension(hp, ".pt");
+                    histPool.Add(ManagedCudaInferencer.CreateBestAvailable(
+                        cudaRepoRoot, astBankPath, File.Exists(hCkpt) ? hCkpt : (anchorCkptPath ?? hCkpt), hp,
+                        encoder.NumCards, preferCuda: preferCuda, encoder: encoder));
+                }
+            }
+            var fallbackAnc = histPool.Count > 0 ? histPool[^1] : curInf;
+            int steps = CollectGumbelSelfPlayStreaming(
+                repoRoot, workerPools, encoder, sharedProfiles, curInf, fallbackAnc,
+                trainCandidates, games, baseSeed, outTrajPath, heldOutIds, heldOutCores.ToArray(),
+                historicalPool: histPool);
+            Console.WriteLine($"[collect-gumbel] games={games} steps={steps} decks={trainCandidates.Length} histPool={histPool.Count} sims={Setting("OMEGA_STAGE5_SIMS", 24, 0, 64)} backend={curInf.BackendName} -> {outTrajPath}");
+            return steps > 0 ? 0 : 1;
+        }
+        finally
+        {
+            foreach (var hi in histPool) hi.Dispose();
+        }
     }
 
     private static float[] BuildMulliganTargetPolicy(BattleState state, int p, HashSet<int> returnedIds, int actCount)
@@ -2375,8 +3675,10 @@ internal static class OmegaTrainingPipeline
         Action<MatchRunner, IReadOnlyList<PlayerAction>, int, int, PublicHandTracker> onDecisionResult = null,
         OmegaReplayTrace replayTrace = null,
         bool wideActionCatalog = true,
-        Action<OmegaMatchBehavior> onBehavior = null)
-        => PlayAndRecordMatchAsync(rt, vw, encoder, d0, d1, a0, a1, seed, firstPlayer, recordFromTeacherP0, recordFromTeacherP1, externalSink, maxDecisions, maskedZeroShotCardIds, onDecision, onDecisionResult, replayTrace: replayTrace, wideActionCatalog: wideActionCatalog, onBehavior: onBehavior).GetAwaiter().GetResult();
+        Action<OmegaMatchBehavior> onBehavior = null,
+        byte headIdxP0 = 0,
+        byte headIdxP1 = 0)
+        => PlayAndRecordMatchAsync(rt, vw, encoder, d0, d1, a0, a1, seed, firstPlayer, recordFromTeacherP0, recordFromTeacherP1, externalSink, maxDecisions, maskedZeroShotCardIds, onDecision, onDecisionResult, replayTrace: replayTrace, wideActionCatalog: wideActionCatalog, onBehavior: onBehavior, headIdxP0: headIdxP0, headIdxP1: headIdxP1).GetAwaiter().GetResult();
 
     internal static async Task<(List<TrajectoryStepRecord> Steps, int Winner)> PlayAndRecordMatchAsync(
         CardPoolRuntime rt, CardPool vw, OmegaEncoder encoder,
@@ -2392,7 +3694,9 @@ internal static class OmegaTrainingPipeline
         CancellationToken cancellation = default,
         OmegaReplayTrace replayTrace = null,
         bool wideActionCatalog = true,
-        Action<OmegaMatchBehavior> onBehavior = null)
+        Action<OmegaMatchBehavior> onBehavior = null,
+        byte headIdxP0 = 0,
+        byte headIdxP1 = 0)
     {
         bool anyTeacherRecord = recordFromTeacherP0 || recordFromTeacherP1;
         using var matchTiming = OmegaTiming.Begin("match");
@@ -2412,11 +3716,12 @@ internal static class OmegaTrainingPipeline
         int openGuard = 0;
         while (runner.PendingChoice is { } openP && openGuard++ < 32)
         {
+            // Phase 1.1：开局 PendingChoice 统一走策略网络决策，禁止静默 Take(MinSelect) 硬编码
             var answer = agents[openP.PlayerId] switch
             {
                 IOmegaOpeningReplay replay => replay.AnswerOpeningChoice(openP),
-                OmegaHistoryPilot history when history.UsesSampledPolicy => history.AnswerPendingChoice(runner, openP),
-                _ => openP.Candidates.Take(openP.MinSelect).ToArray()
+                IAsyncTacticalAgent asyncAgent => await asyncAgent.AnswerPendingChoiceAsync(runner, openP, trackers[openP.PlayerId]).ConfigureAwait(false),
+                _ => agents[openP.PlayerId].AnswerPendingChoice(runner, openP, trackers[openP.PlayerId])
             };
             replayTrace?.Choice(openP, answer, opening: true);
             if (!runner.SubmitChoice(openP.ChoiceId, answer)) break;
@@ -2522,6 +3827,34 @@ internal static class OmegaTrainingPipeline
             PublicHandTracker.SyncAndTrimEventLog(state, trackers[0], trackers[1], 64);
             onDecision?.Invoke(runner, actions, p, trackers[p]);
 
+            int preStepCount = steps?.Count ?? 0;
+            // Phase 1.3 方案 A：记录动作执行前的合法公开状态快照（同视角标量 + 手牌实体 ID/CardId）
+            int beforePp = 0, beforeCombo = 0, beforeOwnHp = 0, beforeFoeHp = 0;
+            int beforeHandCnt = 0, beforeOwnBoardCnt = 0, beforeOwnBoardAtk = 0, beforeFoeBoardAtk = 0;
+            int[] beforeHandIds = null;
+            int[] beforeHandCardIds = null;
+            if (steps != null && encoder != null)
+            {
+                var ownP = state.Players[p];
+                var foeP = state.Players[1 - p];
+                beforePp = state.ReadCounter(p, state.Schema.Counter("pp")) + ownP.BonusPp;
+                beforeCombo = state.ReadCounter(p, state.Schema.Counter("combo"));
+                beforeOwnHp = ownP.Leader.Life;
+                beforeFoeHp = foeP.Leader.Life;
+                beforeHandCnt = ownP.Hand.Count;
+                beforeOwnBoardCnt = ownP.Board.Count;
+                for (int bi = 0; bi < ownP.Board.Count; bi++) beforeOwnBoardAtk += Math.Max(0, ownP.Board[bi].Attack);
+                for (int bi = 0; bi < foeP.Board.Count; bi++) beforeFoeBoardAtk += Math.Max(0, foeP.Board[bi].Attack);
+                int hCap = Math.Min(9, ownP.Hand.Count);
+                beforeHandIds = new int[hCap];
+                beforeHandCardIds = new int[hCap];
+                for (int hi = 0; hi < hCap; hi++)
+                {
+                    beforeHandIds[hi] = ownP.Hand[hi].EntityId;
+                    beforeHandCardIds[hi] = ownP.Hand[hi].Def?.CardId ?? 0;
+                }
+            }
+
             int chosenIdx;
             using (OmegaTiming.Begin("main-phase-decision"))
                 {
@@ -2558,6 +3891,76 @@ internal static class OmegaTrainingPipeline
                 accepted = runner.Execute(actions[chosenIdx]);
             if (!accepted && runner.Phase != MatchPhase.Finished) return (null, -1);
             if (accepted) evidence?.Invoke();
+
+            // Phase 1.3 / 1.4：将动作后果差值、手牌变形标签与整局一致策略头索引回填到本步产生的轨迹记录
+            if (steps != null && steps.Count > preStepCount)
+            {
+                byte activeHead = p == 0 ? headIdxP0 : headIdxP1;
+                bool dynOk = accepted && encoder != null && beforeHandIds != null
+                    && runner.PendingChoice == null && state.ActivePlayer == p
+                    && chosenIdx >= 0 && chosenIdx < OmegaEncoder.MaxActions;
+                float[] dynScalars = null;
+                short[] dynHand = null;
+                if (dynOk)
+                {
+                    var ownP = state.Players[p];
+                    var foeP = state.Players[1 - p];
+                    int afterPp = state.ReadCounter(p, state.Schema.Counter("pp")) + ownP.BonusPp;
+                    int afterCombo = state.ReadCounter(p, state.Schema.Counter("combo"));
+                    int afterOwnBoardAtk = 0, afterFoeBoardAtk = 0;
+                    for (int bi = 0; bi < ownP.Board.Count; bi++) afterOwnBoardAtk += Math.Max(0, ownP.Board[bi].Attack);
+                    for (int bi = 0; bi < foeP.Board.Count; bi++) afterFoeBoardAtk += Math.Max(0, foeP.Board[bi].Attack);
+                    dynScalars =
+                    [
+                        Math.Clamp((afterPp - beforePp) / 10f, -2f, 2f),
+                        Math.Clamp((afterCombo - beforeCombo) / 10f, -2f, 2f),
+                        Math.Clamp((ownP.Leader.Life - beforeOwnHp) / 20f, -2f, 2f),
+                        Math.Clamp((foeP.Leader.Life - beforeFoeHp) / 20f, -2f, 2f),
+                        Math.Clamp((ownP.Hand.Count - beforeHandCnt) / 9f, -2f, 2f),
+                        Math.Clamp((ownP.Board.Count - beforeOwnBoardCnt) / 5f, -2f, 2f),
+                        Math.Clamp((afterOwnBoardAtk - beforeOwnBoardAtk) / 20f, -2f, 2f),
+                        Math.Clamp((afterFoeBoardAtk - beforeFoeBoardAtk) / 20f, -2f, 2f),
+                    ];
+                    dynHand = new short[9];
+                    Array.Fill(dynHand, (short)-100);
+                    for (int hi = 0; hi < beforeHandIds.Length; hi++)
+                    {
+                        int eid = beforeHandIds[hi];
+                        RuntimeEntity afterCard = null;
+                        for (int ai = 0; ai < ownP.Hand.Count; ai++)
+                            if (ownP.Hand[ai].EntityId == eid) { afterCard = ownP.Hand[ai]; break; }
+                        if (afterCard == null)
+                        {
+                            dynHand[hi] = -100;
+                        }
+                        else
+                        {
+                            int afterCid = afterCard.Def?.CardId ?? 0;
+                            if (afterCid == beforeHandCardIds[hi])
+                                dynHand[hi] = 0;
+                            else
+                            {
+                                int mapped = encoder.CardIdToIndex.TryGetValue(afterCid, out int cIdx) ? cIdx : -1;
+                                dynHand[hi] = mapped >= 0 ? (short)(mapped + 1) : (short)-100;
+                            }
+                        }
+                    }
+                }
+                for (int si = preStepCount; si < steps.Count; si++)
+                {
+                    var rec = steps[si];
+                    byte recHead = rec.Player == 0 ? headIdxP0 : headIdxP1;
+                    bool attachDyn = dynOk && rec.PhaseFlag == 0 && rec.Player == p && chosenIdx < rec.Obs.ActionCount;
+                    steps[si] = rec with
+                    {
+                        PolicyHeadIdx = recHead,
+                        DynamicsValid = attachDyn ? (byte)1 : (byte)0,
+                        ChosenActionIdx = attachDyn ? (short)chosenIdx : (short)-1,
+                        DynamicsScalars = attachDyn ? dynScalars : null,
+                        DynamicsHandTransform = attachDyn ? dynHand : null,
+                    };
+                }
+            }
         }
 
         if (runner.Vm.Status == VmStatus.Faulted || state.UnresolvedSpawnCount != 0)

@@ -53,6 +53,12 @@ def build_traj_dtype(num_cards: int) -> np.dtype:
         ("true_opp_hid_bag", "u1", (num_cards,)),
         ("true_slot_cards", "<i2", (MAX_TOKENS,)),
         ("aux_targets", "<f4", (4,)),
+        ("head_idx", "u1"),
+        ("dyn_valid", "u1"),
+        ("chosen_action", "<i2"),
+        ("dyn_pad", "<u2"),
+        ("dyn_scalars", "<f4", (8,)),
+        ("dyn_hand_transform", "<i2", (9,)),
     ])
 
 
@@ -173,11 +179,24 @@ def evaluate_belief_recall(model: ReshadowOmegaModel, data: np.ndarray, device: 
         }
 
 
-def terminal_head_losses(wdl_logits, wdl_targets, auxiliary_predictions, auxiliary_targets, valid):
+def value_surprise_replay_weights(wdl_logits, wdl_targets, valid, mix):
+    # Integrate over a uniform/surprise replay mixture with partial importance correction.
+    probabilities = F.softmax(wdl_logits.detach().float(), dim=-1)
+    expected_score = probabilities[:, 2] + 0.5 * probabilities[:, 1]
+    surprise = (expected_score - wdl_targets.float() / 2).abs()
+    valid_weights = valid.float()
+    mean_surprise = (surprise * valid_weights).sum() / valid_weights.sum().clamp_min(1)
+    relative_surprise = torch.where(mean_surprise > 1e-6, surprise / mean_surprise.clamp_min(1e-6), 1.0)
+    relative_mass = (1 - mix) + mix * relative_surprise
+    return torch.where(valid, relative_mass.clamp(0.25, 4).sqrt(), torch.ones_like(relative_mass))
+
+
+def terminal_head_losses(wdl_logits, wdl_targets, auxiliary_predictions, auxiliary_targets, valid, replay_weights=None):
     weights = valid.to(dtype=torch.float32)
     denominator = weights.sum().clamp_min(1)
     outcome_rows = smoothed_wdl_cross_entropy(wdl_logits, wdl_targets)
-    outcome_loss = (outcome_rows * weights).sum() / denominator
+    outcome_weights = weights if replay_weights is None else weights * replay_weights
+    outcome_loss = (outcome_rows * outcome_weights).sum() / outcome_weights.sum().clamp_min(1e-6)
     safe_auxiliary = torch.where(valid.unsqueeze(-1), auxiliary_targets, torch.zeros_like(auxiliary_targets))
     auxiliary_rows = F.smooth_l1_loss(auxiliary_predictions.float(), safe_auxiliary, reduction="none").mean(dim=-1)
     auxiliary_loss = (auxiliary_rows * weights).sum() / denominator
@@ -194,6 +213,25 @@ def policy_target_loss(log_probabilities, targets, row_weights=None, legal_mask=
     return (-(targets * log_probabilities).sum(dim=-1) * weights).sum() / weights.sum().clamp_min(1)
 
 
+def recorded_choice_rows(phase_flags, chosen_actions):
+    phase = phase_flags & 3
+    return (phase >= 1) & (phase <= 2) & (((phase_flags >> 4) & 7) == 4) & (chosen_actions >= 0)
+
+
+def terminal_choice_policy_loss(logits, behavior_policy, chosen_actions, wdl_logits, outcomes, eligible):
+    # The behavior distribution identifies the options available at this selection prefix.
+    chosen = chosen_actions.clamp(0, logits.shape[-1] - 1).unsqueeze(-1)
+    old_prob = behavior_policy.gather(1, chosen).squeeze(-1)
+    eligible = eligible & (chosen_actions < logits.shape[-1]) & (old_prob > 0)
+    restricted = logits.float().masked_fill(behavior_policy <= 0, -1e9)
+    log_prob = F.log_softmax(restricted, dim=-1).gather(1, chosen).squeeze(-1)
+    ratio = (log_prob - old_prob.clamp_min(1e-8).log()).clamp(-12, 4).exp()
+    wdl = F.softmax(wdl_logits.detach().float(), dim=-1)
+    advantage = outcomes.float() / 2.0 - (wdl[:, 2] + 0.5 * wdl[:, 1])
+    improvement = torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.2) * advantage)
+    return -(improvement * eligible).sum() / eligible.sum().clamp_min(1)
+
+
 def train_pipeline(args):
     with ExitStack() as batch_scope:
         return _train_pipeline(args, batch_scope)
@@ -208,6 +246,8 @@ def _train_pipeline(args, batch_scope):
         raise ValueError("WDL calibration requires independent --calibration-traj-files")
     if not 0 <= args.policy_prior_weight <= 1:
         raise ValueError("Policy-prior weight must be in [0,1]")
+    if not 0 <= args.value_surprise_mix <= 1:
+        raise ValueError("Value surprise replay mix must be in [0,1]")
     if args.checkpoint_every < 1 or args.stop_after_steps < 0:
         raise ValueError("Checkpoint interval must be positive and stop step nonnegative")
     identity = training_identity(args)
@@ -279,6 +319,7 @@ def _train_pipeline(args, batch_scope):
         n_heads=DEFAULT_N_HEADS if n_heads is None else int(n_heads),
         n_layers=DEFAULT_N_LAYERS if n_layers is None else int(n_layers),
         arch_version=2 if arch_version is None else int(arch_version),
+        pol_heads=int(getattr(args, "pol_heads", 4)),
     ).to(device)
     if args.init_ckpt and os.path.exists(args.init_ckpt):
         load_compatible_state_dict(model, args.init_ckpt, ast_bank, device)
@@ -303,6 +344,84 @@ def _train_pipeline(args, batch_scope):
         for p in anchor_model.parameters():
             p.requires_grad_(False)
 
+    # 多山头排斥档案库（Quality-Diversity / Min-KL Bounded Repulsion）：
+    # 支持任意 K 个已封存局部最优检查点；仅对离当前策略最近的那个山头施加有界排斥，
+    # 一旦远离所有已存山头超过 repel_kl_cap（默认 0.80 nats），排斥梯度自动归零，让模型自由收敛到新山头。
+    repel_models = []
+    if getattr(args, "repel_ckpts", None):
+        for rpath in args.repel_ckpts:
+            if rpath and os.path.exists(rpath):
+                rm = copy.deepcopy(model).to(device)
+                load_compatible_state_dict(rm, rpath, ast_bank, device)
+                rm.eval()
+                for p in rm.parameters():
+                    p.requires_grad_(False)
+                repel_models.append(rm)
+
+    # 按卡组粒度归类（14 套标准构筑向量做 Argmax 最近邻归类，避免同职业近亲构筑误伤）：
+    # 同时服务于：1) --repel-decks 精准排斥；2) --locked-decks 锁定卡组 2x R-NaD 锚定；3) 验证集分卡组 peakKl/stepKl/entropy 诊断
+    all_deck_names = []
+    all_deck_vecs = None
+    all_deck_is_repel = None
+    all_deck_is_locked = None
+    repel_decks_arg = getattr(args, "repel_decks", None)
+    locked_decks_arg = getattr(args, "locked_decks", None)
+    decks_dir = getattr(args, "repel_decks_dir", None)
+    if not decks_dir:
+        decks_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "game", "decks", "ladder-sv2-01")
+    if os.path.isdir(decks_dir):
+        cid_to_idx = {}
+        for idx_c, cobj in enumerate(ast_bank.get("cards", [])):
+            cid_val = cobj.get("cardId") if isinstance(cobj, dict) else None
+            if cid_val is not None:
+                cid_to_idx[int(cid_val)] = idx_c
+        wanted_repel = {}
+        for raw_item in (repel_decks_arg or "").split(","):
+            raw_item = raw_item.strip()
+            if not raw_item:
+                continue
+            if ":" in raw_item:
+                dn_part, mult_part = raw_item.rsplit(":", 1)
+                dn_part = dn_part.strip()
+                try:
+                    mult_val = max(0.0, float(mult_part.strip()))
+                except ValueError:
+                    mult_val = 1.0
+                if dn_part:
+                    wanted_repel[dn_part] = mult_val
+            else:
+                wanted_repel[raw_item] = 1.0
+        wanted_locked = {s.strip() for s in (locked_decks_arg or "").split(",") if s.strip()}
+        vecs = []
+        r_flags = []
+        l_flags = []
+        for fn in sorted(os.listdir(decks_dir)):
+            if not fn.endswith(".deck.json"):
+                continue
+            try:
+                dj = json.load(open(os.path.join(decks_dir, fn), encoding="utf-8"))
+                dname = str(dj.get("name", "")).strip()
+                v = np.zeros(num_cards, dtype=np.float32)
+                for item in dj.get("cards", []):
+                    cid_val = int(item.get("card_id", item.get("cardId", -1)))
+                    cnt_val = float(item.get("count", 1))
+                    if cid_val in cid_to_idx:
+                        v[cid_to_idx[cid_val]] += cnt_val
+                norm = float(np.linalg.norm(v))
+                if norm > 1e-6:
+                    all_deck_names.append(dname)
+                    vecs.append(v / norm)
+                    r_flags.append(float(wanted_repel.get(dname, 0.0)))
+                    l_flags.append(dname in wanted_locked)
+            except Exception:
+                pass
+        if vecs:
+            all_deck_vecs = torch.from_numpy(np.stack(vecs, axis=0)).to(device)
+            if wanted_repel and any(x > 0.0 for x in r_flags):
+                all_deck_is_repel = torch.tensor(r_flags, dtype=torch.float32, device=device)
+            if wanted_locked and any(l_flags):
+                all_deck_is_locked = torch.tensor(l_flags, dtype=torch.float32, device=device)
+
     non_token_mask = (~model.card_is_token).float()
     bel_card_mask = non_token_mask.masked_fill(zero_shot_mask, 0.0)
     trajectory_dtype = build_traj_dtype(num_cards)
@@ -311,9 +430,12 @@ def _train_pipeline(args, batch_scope):
         raise ValueError("Replay BC fraction must be in [0, 1)")
     if args.replay_bc_fraction > 0 and not args.replay_bc_file:
         raise ValueError("Positive BC fraction requires --replay-bc-file")
-    split_sources = [*args.traj_files, args.replay_bc_file] if args.replay_bc_file else None
+    active_traj_files = [p for p in args.traj_files if os.path.exists(p) and os.path.getsize(p) > 0]
+    if not active_traj_files:
+        active_traj_files = list(args.traj_files)
+    split_sources = [*active_traj_files, args.replay_bc_file] if args.replay_bc_file else None
     train_data, val_data, train_episodes, val_episodes = load_trajectory_splits(
-        args.traj_files, trajectory_dtype, args.columnar_cache, split_sources, verify_cache=args.verify_cache)
+        active_traj_files, trajectory_dtype, args.columnar_cache, split_sources, verify_cache=args.verify_cache)
     bc_train, bc_val = None, None
     if args.replay_bc_file:
         if os.path.abspath(args.replay_bc_file) in {os.path.abspath(p) for p in args.traj_files}:
@@ -440,6 +562,12 @@ def _train_pipeline(args, batch_scope):
         with torch.no_grad(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             anchor_tables = anchor_model.ast_enc.compute_card_tables(
                 training_mode=False, zero_shot_mask=zero_shot_mask)
+    repel_tables = []
+    if repel_models:
+        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            for rm in repel_models:
+                repel_tables.append(rm.ast_enc.compute_card_tables(
+                    training_mode=False, zero_shot_mask=zero_shot_mask))
 
     val_pages = DecisionPages(val_data)
     bc_val_pages = DecisionPages(bc_val) if (bc_val is not None and len(bc_val)) else None
@@ -472,7 +600,9 @@ def _train_pipeline(args, batch_scope):
                     a_dst = torch.from_numpy(actions["act_dst"].astype(np.int64)).to(device)
                     a_fts = torch.from_numpy(actions["act_feats"].copy()).to(device)
                     l_msk = torch.from_numpy(actions["legal_mask"] != 0).to(device)
-                    t_pol = torch.from_numpy(actions["target_pol"].copy()).to(device)
+                    distill_rows = ~recorded_choice_rows(vb["phase_flag"], vb["chosen_action"])
+                    target_policies = actions["target_pol"] * distill_rows[:, None]
+                    t_pol = torch.from_numpy(target_policies).to(device)
                     t_wdl = torch.from_numpy(vb["wdl"].astype(np.int64)).to(device)
                     t_bag = torch.from_numpy(vb["true_opp_hid_bag"].astype(np.float32)).to(device)
                     t_slots = torch.from_numpy(vb["true_slot_cards"].astype(np.int64)).to(device)
@@ -487,7 +617,7 @@ def _train_pipeline(args, batch_scope):
                     l_pi = torch.where(l_msk, F.log_softmax(pol_l.float(), dim=-1), torch.zeros_like(pol_l, dtype=torch.float32))
                     vp = policy_target_loss(l_pi, t_pol, legal_mask=l_msk)
                     known_policies = int(np.count_nonzero(
-                        (actions["target_pol"].sum(axis=-1) > 0) & (actions["legal_mask"].sum(axis=-1) > 1)
+                        (target_policies.sum(axis=-1) > 0) & (actions["legal_mask"].sum(axis=-1) > 1)
                     ))
                     terminal_valid = torch.from_numpy((vb["phase_flag"] & 8) == 0).to(device)
                     value_loss, auxiliary_loss = terminal_head_losses(wdl_l, t_wdl, v_aux_p, t_aux, terminal_valid)
@@ -616,7 +746,7 @@ def _train_pipeline(args, batch_scope):
         else:
             ep_perm = np.random.permutation(train_pages.heads)
         # Accumulate detached metrics on device, transferring once per epoch.
-        loss_sums = torch.zeros(6, device=device, dtype=torch.float64)
+        loss_sums = torch.zeros(9, device=device, dtype=torch.float64)
         outcome_rows = torch.zeros((), device=device, dtype=torch.long)
         n_batches = 0
         cf_rng = np.random.default_rng(args.seed + epoch)
@@ -629,11 +759,23 @@ def _train_pipeline(args, batch_scope):
         bc_count = (min(args.batch_size - 1, round(args.batch_size * args.replay_bc_fraction))
                     if bc_train is not None else 0)
         active_stride = max(1, args.batch_size - bc_count)
-        batches = (batch_scope.enter_context(DoubleBufferedBatches(train_data, ep_perm, next_batch, active_stride, device))
-                   if args.prefetch_training else
-                   ((start, ep_perm[start:start + active_stride], None, None)
-                    for start in range(next_batch, len(ep_perm), active_stride)))
-        for start, active_indices, buffered_batch, buffered_columns in batches:
+        raw_batches = (batch_scope.enter_context(DoubleBufferedBatches(train_data, ep_perm, next_batch, active_stride, device))
+                       if args.prefetch_training else
+                       ((start, ep_perm[start:start + active_stride], None, None)
+                        for start in range(next_batch, len(ep_perm), active_stride)))
+        def _split_wide_batches():
+            for start, active_indices, buffered_batch, buffered_columns in raw_batches:
+                if train_pages.wide and len(active_indices) > 4:
+                    w_check = train_pages.width(active_indices)
+                    if w_check > 1:
+                        # ActionSetAttention is O(B * (64*width)^2): split wide-action batches into VRAM-safe chunks.
+                        sub_bsz = max(2, min(len(active_indices), 1024 // (w_check * w_check)))
+                        if sub_bsz < len(active_indices):
+                            for off in range(0, len(active_indices), sub_bsz):
+                                yield start + off, active_indices[off:off + sub_bsz], None, None
+                            continue
+                yield start, active_indices, buffered_batch, buffered_columns
+        for start, active_indices, buffered_batch, buffered_columns in _split_wide_batches():
             batch = buffered_batch
             if batch is None and buffered_columns is None and (training_columns is None or args.verify_preloaded_batches):
                 batch = train_data[active_indices]
@@ -720,6 +862,11 @@ def _train_pipeline(args, batch_scope):
                 true_slots = batch_tensor("true_slot_cards", np.int64)
                 aux_targets = batch_tensor("aux_targets", np.float32)
                 phases = batch_tensor("phase_flag", np.int64)
+                head_idx_t = batch_tensor("head_idx", np.int64)
+                dyn_valid_t = batch_tensor("dyn_valid", np.bool_)
+                chosen_act_t = batch_tensor("chosen_action", np.int64)
+                dyn_scalars_t = batch_tensor("dyn_scalars", np.float32)
+                dyn_hand_t = batch_tensor("dyn_hand_transform", np.int64)
                 if replay_host and bc_indices is not None:
                     replay_transfer = torch.cuda.Event()
                     replay_transfer.record()
@@ -727,6 +874,8 @@ def _train_pipeline(args, batch_scope):
                 outcome_rows.add_(terminal_valid.sum())
                 prior_rows = ((phases >> 4) & 7) == 4
                 source_weight = torch.where(prior_rows, args.policy_prior_weight, 1.0)
+                phase_actor_rows = recorded_choice_rows(phases, chosen_act_t)
+                distill_pol = target_pol.masked_fill(phase_actor_rows[:, None], 0.0)
 
                 # 对己方牌库袋施加轻量单卡伯努利扰动 (默认 12%) 防止死记特定 40 张牌表签名，同时完整保留构筑条件化能力
                 if args.deck_dropout > 0.0:
@@ -750,35 +899,42 @@ def _train_pipeline(args, batch_scope):
                         precomputed_tables=card_tables, return_context=True,
                         deck_drop_mask=deck_drop_mask,
                     )
+                    surprise_weights = None
+                    if args.value_surprise_mix:
+                        surprise_weights = value_surprise_replay_weights(
+                            wdl_logits, wdl_target, terminal_valid, args.value_surprise_mix)
+                        search_supervision = (((phases >> 4) & 7) == 5) | (((phases >> 4) & 7) == 6)
+                        source_weight = source_weight * torch.where(search_supervision, surprise_weights, 1.0)
 
-                    # 1. Policy KL / Cross-Entropy vs Teacher or Gumbel Improved Policy (排除强制单动作行)
+                    # 1. Phase 1.4 K=4 整局一致探索头联合更新（采样头权重 1.0 + 其余头独立 Bootstrap 掩码 0.25）
                     free_actions = l_msk.sum(dim=-1) > 1
+                    pol_all = critic.get("pol_all") if isinstance(critic, dict) else None
                     log_pi = F.log_softmax(pol_logits.float(), dim=-1)
                     log_pi = torch.where(l_msk, log_pi, torch.zeros_like(log_pi))
-                    conf_keep = float(getattr(args, "confident_keep_prob", 1.0))
-                    exit_boost = float(getattr(args, "exit_margin_boost", 0.0))
-                    if conf_keep < 1.0 or exit_boost > 0.0:
-                        with torch.no_grad():
-                            pi_p = F.softmax(pol_logits.detach().float(), dim=-1) * l_msk.float()
-                            pi_max, pi_top = pi_p.max(dim=-1)
-                            tgt_max, tgt_top = target_pol.max(dim=-1)
-                            pol_w = torch.ones_like(pi_max)
-                            exempt = (e_fts[:, 0, 24] > 0.1) | (e_fts[:, 0, 3] <= 0.5) | (e_fts[:, 0, 4] <= 0.5)
-                            if conf_keep < 1.0:
-                                easy = (pi_max > float(getattr(args, "confident_prob_thresh", 0.92))) & (pi_top == tgt_top) & (~exempt)
-                                pol_w = torch.where(easy, pol_w * conf_keep, pol_w)
-                            if exit_boost > 0.0:
-                                override = (tgt_top != pi_top) & (tgt_max > 0.5)
-                                pol_w = torch.where(override, pol_w * (1.0 + exit_boost), pol_w)
-                        per_row_ce = -(target_pol * log_pi).sum(dim=-1)
-                        base_valid_w = ((target_pol.sum(dim=-1) > 0) & free_actions).float() * source_weight
-                        pol_valid_w = base_valid_w * pol_w
-                        loss_pol = (per_row_ce * pol_valid_w).sum() / pol_valid_w.sum().clamp_min(1.0)
+                    choice_logits = pol_logits
+                    if pol_all is not None and pol_all.shape[-1] > 1:
+                        k_heads = pol_all.shape[-1]
+                        log_pi_all = F.log_softmax(pol_all.float(), dim=1)  # [B, A, K] softmax over actions A
+                        log_pi_all = torch.where(l_msk.unsqueeze(-1), log_pi_all, torch.zeros_like(log_pi_all))
+                        per_head_ce = -(distill_pol.unsqueeze(-1) * log_pi_all).sum(dim=1)  # [B, K]
+                        safe_h = head_idx_t.clamp(0, k_heads - 1)
+                        head_index = safe_h[:, None, None].expand(-1, pol_all.shape[1], 1)
+                        choice_logits = pol_all.gather(2, head_index).squeeze(-1)
+                        active_mask = F.one_hot(safe_h, num_classes=k_heads).float()
+                        boot_p = float(getattr(args, "bootstrap_mask_prob", 0.5))
+                        boot_mask = (torch.rand_like(active_mask) < boot_p).float() * (1.0 - active_mask) * 0.15
+                        head_weights = active_mask + boot_mask
+                        row_valid = ((distill_pol.sum(dim=-1) > 0) & free_actions).float() * source_weight
+                        w_hk = head_weights * row_valid.unsqueeze(-1)
+                        loss_pol = (per_head_ce * w_hk).sum() / w_hk.sum().clamp_min(1.0)
                     else:
-                        loss_pol = policy_target_loss(log_pi, target_pol, source_weight, legal_mask=l_msk)
+                        loss_pol = policy_target_loss(log_pi, distill_pol, source_weight, legal_mask=l_msk)
+                    loss_choice = terminal_choice_policy_loss(choice_logits, target_pol, chosen_act_t, wdl_logits,
+                        wdl_target, phase_actor_rows & terminal_valid & free_actions)
 
                     # 2. 100% 真实对局胜平负 WDL 交叉熵
-                    loss_wdl, loss_aux = terminal_head_losses(wdl_logits, wdl_target, aux_preds, aux_targets, terminal_valid)
+                    loss_wdl, loss_aux = terminal_head_losses(wdl_logits, wdl_target, aux_preds, aux_targets,
+                        terminal_valid, replay_weights=surprise_weights)
 
                     # 4. Opponent Belief Loss
                     b_bel_mask = model.belief_candidates(clan, opp_b, zero_shot_mask)
@@ -792,6 +948,8 @@ def _train_pipeline(args, batch_scope):
 
                     # 5. R-NaD 正则化锚点策略变换 (排除强制单动作行)
                     loss_rnad = torch.tensor(0.0, device=device)
+                    policy_valid = ((distill_pol.sum(dim=-1) > 0) & free_actions).float() * source_weight
+                    pi = F.softmax(pol_logits.float(), dim=-1) * l_msk.float()
                     if anchor_model is not None and args.rnad_kl > 0:
                         with torch.no_grad():
                             anc_pol, _, _, _, _, _, _ = anchor_model(
@@ -802,22 +960,90 @@ def _train_pipeline(args, batch_scope):
                             )
                             log_anc = F.log_softmax(anc_pol.float(), dim=-1)
                             log_anc = torch.where(l_msk, log_anc, torch.zeros_like(log_anc))
-                        policy_valid = ((target_pol.sum(dim=-1) > 0) & free_actions).float() * source_weight
-                        pi = F.softmax(pol_logits.float(), dim=-1) * l_msk.float()
-                        loss_rnad = ((pi * (log_pi - log_anc)).sum(dim=-1) * policy_valid).sum() / policy_valid.sum().clamp_min(1.0)
+                        rnad_w = policy_valid
+                        if all_deck_vecs is not None and all_deck_is_locked is not None:
+                            locked_mult = float(getattr(args, "locked_rnad_mult", 2.0) or 2.0)
+                            own_norm_l = F.normalize(own_b.float(), dim=-1)
+                            best_idx_l = (own_norm_l @ all_deck_vecs.t()).argmax(dim=-1)
+                            rnad_w = rnad_w * (1.0 + (locked_mult - 1.0) * all_deck_is_locked[best_idx_l])
+                        loss_rnad = ((pi * (log_pi - log_anc)).sum(dim=-1) * rnad_w).sum() / policy_valid.sum().clamp_min(1.0)
+
+                    # 5b. 多山头有界排斥（Min-KL Repulsion）：L_repel = -beta * mean(min(cap, min_j KL(pi || pi_j)))
+                    loss_repel = torch.tensor(0.0, device=device)
+                    repel_w = float(getattr(args, "repel_kl", 0.0) or 0.0)
+                    if repel_models and repel_w > 0.0:
+                        repel_cap = float(getattr(args, "repel_kl_cap", 0.80) or 0.80)
+                        kls_per_peak = []
+                        for rm, rtab in zip(repel_models, repel_tables):
+                            with torch.no_grad():
+                                r_pol, _, _, _, _, _, _ = rm(
+                                    c_idx, p_msk, e_fts, own_b_reg, opp_b, clan, a_knd, a_src, a_dst, a_fts, l_msk,
+                                    training_mode=False, zero_shot_mask=zero_shot_mask,
+                                    precomputed_tables=rtab, output_mode=2,
+                                    wdl_deck_dropout=args.wdl_deck_dropout, deck_drop_mask=deck_drop_mask,
+                                )
+                                log_r = F.log_softmax(r_pol.float(), dim=-1)
+                                log_r = torch.where(l_msk, log_r, torch.zeros_like(log_r))
+                            kls_per_peak.append((pi * (log_pi - log_r)).sum(dim=-1))
+                        min_peak_kl = torch.stack(kls_per_peak, dim=0).min(dim=0).values
+                        bounded_kl = min_peak_kl.clamp_max(repel_cap)
+                        repel_valid = policy_valid
+                        repel_mult = torch.ones_like(policy_valid)
+                        if all_deck_vecs is not None and all_deck_is_repel is not None:
+                            own_norm = F.normalize(own_b.float(), dim=-1)
+                            best_idx = (own_norm @ all_deck_vecs.t()).argmax(dim=-1)
+                            deck_mult = all_deck_is_repel[best_idx]
+                            repel_valid = repel_valid * (deck_mult > 0.0).float()
+                            repel_mult = deck_mult
+                        loss_repel = -((bounded_kl * repel_valid * repel_mult).sum() / repel_valid.sum().clamp_min(1.0))
 
                     # V5: 策略主导的均衡损失配比，防止辅助/信念头在早期压垮策略头并引发 Epoch-2 过拟合早停
-                    total_loss = loss_pol + 0.50 * loss_wdl + 0.10 * loss_aux + 0.35 * loss_bel + args.rnad_kl * loss_rnad
+                    total_loss = loss_pol + 0.50 * loss_wdl + 0.10 * loss_aux + 0.35 * loss_bel + args.rnad_kl * loss_rnad + repel_w * loss_repel
+                    total_loss = total_loss + args.phase_policy_weight * loss_choice
+                    # Phase 1.3 方案 A：动作后果辅助学习（DynamicsAuxHead，与主干联合反向传播）
+                    loss_dyn_s = torch.zeros((), device=device, dtype=torch.float32)
+                    loss_dyn_h = torch.zeros((), device=device, dtype=torch.float32)
+                    k_head_kl = torch.zeros((), device=device, dtype=torch.float32)
+                    if isinstance(critic, dict) and "pol_all" in critic and critic["pol_all"].shape[-1] > 1:
+                        with torch.no_grad():
+                            # pol_all shape: (B, A, K)
+                            pa_m = critic["pol_all"].float().masked_fill(~l_msk.unsqueeze(-1), -1e9)
+                            pa_logp = F.log_softmax(pa_m, dim=1)
+                            pa_p = pa_logp.exp()
+                            p_bar = pa_p.mean(dim=-1, keepdim=True).clamp_min(1e-8)
+                            kl_row = (pa_p * (pa_logp - p_bar.log())).sum(dim=1).mean(dim=-1)
+                            k_head_kl = (kl_row * policy_valid).sum() / policy_valid.sum().clamp_min(1.0)
+                    dyn_s_w = float(getattr(args, "dyn_loss_weight", 0.25))
+                    dyn_h_w = float(getattr(args, "dyn_hand_weight", 0.15))
+                    if (dyn_s_w > 0.0 or dyn_h_w > 0.0) and isinstance(critic, dict) and "joint" in critic and hasattr(model, "compute_dynamics_aux"):
+                        dyn_row_ok = dyn_valid_t & (chosen_act_t >= 0) & (chosen_act_t < l_msk.shape[1])
+                        if dyn_row_ok.any():
+                            pred_dyn_s, pred_dyn_h = model.compute_dynamics_aux(critic["x"], critic["joint"], chosen_act_t)
+                            if dyn_s_w > 0.0:
+                                s_err = F.smooth_l1_loss(pred_dyn_s.float(), dyn_scalars_t.float(), reduction="none").mean(dim=-1)
+                                dv_f = dyn_row_ok.float()
+                                loss_dyn_s = (s_err * dv_f).sum() / dv_f.sum().clamp_min(1.0)
+                                total_loss = total_loss + dyn_s_w * loss_dyn_s
+                            if dyn_h_w > 0.0:
+                                h_tgt = torch.where(dyn_row_ok.unsqueeze(-1), dyn_hand_t, torch.full_like(dyn_hand_t, -100))
+                                if (h_tgt != -100).any():
+                                    loss_dyn_h = F.cross_entropy(
+                                        pred_dyn_h.float().reshape(-1, pred_dyn_h.shape[-1]),
+                                        h_tgt.reshape(-1),
+                                        ignore_index=-100,
+                                    )
+                                    total_loss = total_loss + dyn_h_w * loss_dyn_h
+                    priv_ctx = critic["critic"] if isinstance(critic, dict) and "critic" in critic else critic
                     priv_w = float(getattr(args, "priv_critic_weight", 0.25))
                     if priv_w > 0.0 and hasattr(model, "compute_privileged_wdl"):
-                        priv_logits = model.compute_privileged_wdl(true_hid_bag, true_slots, context=critic, detach_public=True)
+                        priv_logits = model.compute_privileged_wdl(true_hid_bag, true_slots, context=priv_ctx, detach_public=True)
                         priv_ce = smoothed_wdl_cross_entropy(priv_logits, wdl_target)
                         tv_f = terminal_valid.float()
                         loss_priv = (priv_ce * tv_f).sum() / tv_f.sum().clamp_min(1.0)
                         total_loss = total_loss + priv_w * loss_priv
                     hl_w = float(getattr(args, "hl_gauss_weight", 0.05))
                     if hl_w > 0.0 and hasattr(model, "compute_hl_gauss_logits"):
-                        m_log, r_log = model.compute_hl_gauss_logits(critic)
+                        m_log, r_log = model.compute_hl_gauss_logits(priv_ctx)
                         safe_aux = torch.where(terminal_valid[:, None], aux_targets, 0.0)
                         m_tgt = hl_gauss_targets(safe_aux[:, 1] + safe_aux[:, 2], -3.0, 3.0, 15)
                         r_tgt = hl_gauss_targets(safe_aux[:, 3], 0.0, 1.5, 15)
@@ -892,6 +1118,9 @@ def _train_pipeline(args, batch_scope):
                     loss_sums[:5] += step_losses
                     if cf_train is not None:
                         loss_sums[5] += cf_loss.detach()
+                    loss_sums[6] += loss_dyn_s.detach()
+                    loss_sums[7] += loss_dyn_h.detach()
+                    loss_sums[8] += k_head_kl.detach()
                     n_batches += 1
             if stepped and (optimizer_steps % args.checkpoint_every == 0 or (args.stop_after_steps > 0 and optimizer_steps == args.stop_after_steps)):
                 optimized_outcome_rows += int(outcome_rows.item())
@@ -910,7 +1139,7 @@ def _train_pipeline(args, batch_scope):
         batch_scope.close()
         optimized_outcome_rows += int(outcome_rows.item())
         denom = max(1, n_batches)
-        pol_loss_sum, wdl_loss_sum, bel_loss_sum, aux_loss_sum, rnad_loss_sum, cf_loss_sum = loss_sums.cpu().tolist()
+        pol_loss_sum, wdl_loss_sum, bel_loss_sum, aux_loss_sum, rnad_loss_sum, cf_loss_sum, dyn_s_sum, dyn_h_sum, kh_kl_sum = loss_sums.cpu().tolist()
         eval_target = ema.shadow if ema is not None else model
         val_m = eval_validation_losses(eval_target, val_data, val_pages)
         if bc_val_pages is not None:
@@ -933,6 +1162,9 @@ def _train_pipeline(args, batch_scope):
             "auxLoss": round(aux_loss_sum / denom, 4),
             "beliefLoss": round(bel_loss_sum / denom, 4),
             "rnadKl": round(rnad_loss_sum / denom, 4),
+            "dynScalarLoss": round(dyn_s_sum / denom, 4),
+            "dynHandLoss": round(dyn_h_sum / denom, 4),
+            "kHeadMeanKl": round(kh_kl_sum / denom, 4),
             **val_m,
         }
         if val_m["valComposite"] <= best_val_comp - 1e-4:
@@ -951,7 +1183,9 @@ def _train_pipeline(args, batch_scope):
         if save_resume_state:
             checkpoint(epoch + 1, 0, None)
         print("TRAIN_EPOCH " + json.dumps({"epoch": epoch, "epochs": args.epochs,
-            "optimizerBatches": optimizer_steps, "elapsedSec": round(time.time() - t0, 2), **val_m}), flush=True)
+            "optimizerBatches": optimizer_steps, "elapsedSec": round(time.time() - t0, 2),
+            "dynScalarLoss": ep_entry["dynScalarLoss"], "dynHandLoss": ep_entry["dynHandLoss"],
+            "kHeadMeanKl": ep_entry["kHeadMeanKl"], **val_m}), flush=True)
         if device.type == "cuda":
             torch.cuda.empty_cache()
         next_batch = 0
@@ -1036,6 +1270,88 @@ def _train_pipeline(args, batch_scope):
         if cal_logits:
             wdl_calibration = fit_and_apply_wdl_temperature(model, torch.cat(cal_logits, dim=0), torch.cat(cal_targets, dim=0))
 
+    # 分卡组策略诊断（entropy / stepKl / peakKl）：供动态 Peak 状态机判断是否已偏离旧峰与是否收敛
+    deck_stats = {}
+    if all_deck_vecs is not None and len(all_deck_names) > 0 and len(val_pages.heads) > 0:
+        model.eval()
+        n_decks = len(all_deck_names)
+        d_rows = np.zeros(n_decks, dtype=np.int64)
+        d_ent = np.zeros(n_decks, dtype=np.float64)
+        d_step_kl = np.zeros(n_decks, dtype=np.float64)
+        d_peak_kl = np.zeros(n_decks, dtype=np.float64)
+        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            d_card_tables = model.ast_enc.compute_card_tables(training_mode=False, zero_shot_mask=zero_shot_mask)
+            d_anc_tables = anchor_model.ast_enc.compute_card_tables(training_mode=False, zero_shot_mask=zero_shot_mask) if anchor_model is not None else None
+            d_rep_tables = [rm.ast_enc.compute_card_tables(training_mode=False, zero_shot_mask=zero_shot_mask) for rm in repel_models] if repel_models else []
+            for st in range(0, len(val_pages.heads), args.batch_size):
+                heads = val_pages.heads[st:st + args.batch_size]
+                vb = val_data[heads]
+                width = val_pages.width(heads) if val_pages.wide else 1
+                actions = val_pages.actions(vb, heads, width) if width > 1 else vb
+                if len(vb) == 0:
+                    continue
+                c_idx = torch.from_numpy(vb["card_idx"].astype(np.int64)).to(device)
+                p_msk = torch.from_numpy(vb["pad_mask"] != 0).to(device)
+                e_fts = torch.from_numpy(vb["feats"].copy()).to(device)
+                own_b = torch.from_numpy(vb["own_bag"].astype(np.float32)).to(device)
+                opp_b = torch.from_numpy(vb["opp_bag"].astype(np.float32)).to(device)
+                clan = torch.from_numpy(vb["opp_clan"].astype(np.int64)).to(device)
+                a_knd = torch.from_numpy(actions["act_kind"].astype(np.int64)).to(device)
+                a_src = torch.from_numpy(actions["act_src"].astype(np.int64)).to(device)
+                a_dst = torch.from_numpy(actions["act_dst"].astype(np.int64)).to(device)
+                a_fts = torch.from_numpy(actions["act_feats"].copy()).to(device)
+                l_msk = torch.from_numpy(actions["legal_mask"] != 0).to(device)
+                t_pol = torch.from_numpy(actions["target_pol"].copy()).to(device)
+                valid_m = (t_pol.sum(dim=-1) > 0) & (l_msk.sum(dim=-1) > 1)
+                if not valid_m.any():
+                    continue
+                pol_l, _, _, _, _, _, _ = model(
+                    c_idx, p_msk, e_fts, own_b, opp_b, clan, a_knd, a_src, a_dst, a_fts, l_msk,
+                    training_mode=False, zero_shot_mask=zero_shot_mask, precomputed_tables=d_card_tables, output_mode=2
+                )
+                log_p = torch.where(l_msk, F.log_softmax(pol_l.float(), dim=-1), torch.zeros_like(pol_l, dtype=torch.float32))
+                p_prob = F.softmax(pol_l.float(), dim=-1) * l_msk.float()
+                ent_vec = -(p_prob * log_p).sum(dim=-1)
+                step_vec = torch.zeros_like(ent_vec)
+                if anchor_model is not None:
+                    ap, _, _, _, _, _, _ = anchor_model(
+                        c_idx, p_msk, e_fts, own_b, opp_b, clan, a_knd, a_src, a_dst, a_fts, l_msk,
+                        training_mode=False, zero_shot_mask=zero_shot_mask, precomputed_tables=d_anc_tables, output_mode=2
+                    )
+                    log_a = torch.where(l_msk, F.log_softmax(ap.float(), dim=-1), torch.zeros_like(ap, dtype=torch.float32))
+                    step_vec = (p_prob * (log_p - log_a)).sum(dim=-1)
+                peak_vec = torch.zeros_like(ent_vec)
+                if repel_models:
+                    pk_kls = []
+                    for rm, rtab in zip(repel_models, d_rep_tables):
+                        rp, _, _, _, _, _, _ = rm(
+                            c_idx, p_msk, e_fts, own_b, opp_b, clan, a_knd, a_src, a_dst, a_fts, l_msk,
+                            training_mode=False, zero_shot_mask=zero_shot_mask, precomputed_tables=rtab, output_mode=2
+                        )
+                        log_r = torch.where(l_msk, F.log_softmax(rp.float(), dim=-1), torch.zeros_like(rp, dtype=torch.float32))
+                        pk_kls.append((p_prob * (log_p - log_r)).sum(dim=-1))
+                    peak_vec = torch.stack(pk_kls, dim=0).min(dim=0).values
+                own_norm = F.normalize(own_b.float(), dim=-1)
+                b_idx = (own_norm @ all_deck_vecs.t()).argmax(dim=-1)
+                vm_np = valid_m.cpu().numpy()
+                bi_np = b_idx.cpu().numpy()[vm_np]
+                en_np = ent_vec.cpu().numpy()[vm_np]
+                st_np = step_vec.cpu().numpy()[vm_np]
+                pk_np = peak_vec.cpu().numpy()[vm_np]
+                np.add.at(d_rows, bi_np, 1)
+                np.add.at(d_ent, bi_np, en_np)
+                np.add.at(d_step_kl, bi_np, st_np)
+                np.add.at(d_peak_kl, bi_np, pk_np)
+        for i_d, dname in enumerate(all_deck_names):
+            cnt_d = int(d_rows[i_d])
+            if cnt_d > 0:
+                deck_stats[dname] = {
+                    "rows": cnt_d,
+                    "entropy": round(float(d_ent[i_d] / cnt_d), 4),
+                    "stepKl": round(float(d_step_kl[i_d] / cnt_d), 4) if anchor_model is not None else 0.0,
+                    "peakKl": round(float(d_peak_kl[i_d] / cnt_d), 4) if repel_models else 0.0,
+                }
+
     out_dir = os.path.dirname(os.path.abspath(args.out_ckpt))
     os.makedirs(out_dir, exist_ok=True)
     torch.save(model.state_dict(), args.out_ckpt)
@@ -1062,6 +1378,7 @@ def _train_pipeline(args, batch_scope):
         "semantics": args.semantics,
         "heldoutCandidateIsolation": args.heldout_candidate_isolation,
         "counterfactualWeight": args.counterfactual_weight,
+        "valueSurpriseMix": args.value_surprise_mix,
         "counterfactualTrainRows": 0 if cf_train is None else len(cf_train),
         "replayBcFraction": args.replay_bc_fraction,
         "replayBcTrainRows": 0 if bc_train is None else len(bc_train),
@@ -1076,6 +1393,8 @@ def _train_pipeline(args, batch_scope):
         "optimizedRows": optimized_rows,
         "optimizedOutcomeRows": optimized_outcome_rows,
         "trainOutcomeRows": int(np.count_nonzero((train_data["phase_flag"][train_pages.heads] & 8) == 0)),
+        "trainChoicePolicyRows": int(np.count_nonzero(recorded_choice_rows(
+            train_data["phase_flag"][train_pages.heads], train_data["chosen_action"][train_pages.heads]))),
         "trainPolicyRows": sum(
             int(np.count_nonzero(train_data["target_pol"][train_pages.heads[s:s + 65536]].sum(axis=-1) > 0))
             for s in range(0, len(train_pages.heads), 65536)
@@ -1089,6 +1408,7 @@ def _train_pipeline(args, batch_scope):
         "elapsedSec": round(time.time() - t0, 2),
         "finalMetrics": best_epoch_metrics if best_epoch_metrics is not None else (history[-1] if history else {}),
         "beliefRecall": belief_metrics,
+        "deckStats": deck_stats,
     }
     if args.out_metrics:
         with open(args.out_metrics, "w", encoding="utf-8") as f:
@@ -1115,7 +1435,16 @@ if __name__ == "__main__":
     p.add_argument("--counterfactual-weight", type=float, default=0.0)
     p.add_argument("--init-ckpt", default=None)
     p.add_argument("--rnad-anchor", default=None)
+    p.add_argument("--pol-heads", type=int, default=4, help="Phase 1.4 整局一致探索策略头数量（默认 K=4）")
+    p.add_argument("--dyn-loss-weight", type=float, default=0.25, help="Phase 1.3 方案 A 标量差值辅助损失权重")
+    p.add_argument("--dyn-hand-weight", type=float, default=0.15, help="Phase 1.3 方案 A 手牌变形分类辅助损失权重")
+    p.add_argument("--bootstrap-mask-prob", type=float, default=0.5, help="Phase 1.4 非活跃探索头独立 Bootstrap 掩码概率")
     p.add_argument("--rnad-kl", type=float, default=0.05)
+    p.add_argument("--repel-ckpts", nargs="*", default=None, help="Frozen archive peak checkpoints for bounded Min-KL repulsion")
+    p.add_argument("--repel-kl", type=float, default=0.0, help="Bounded repulsive KL weight (0=disabled)")
+    p.add_argument("--repel-kl-cap", type=float, default=0.80, help="Upper bound (nats) for repulsive KL so gradient vanishes once clear of all peaks")
+    p.add_argument("--repel-decks", default=None, help="Comma-separated deck names (e.g. '虫妖,造物鱼') to restrict repulsion to weak decks only")
+    p.add_argument("--repel-decks-dir", default=None, help="Directory of ladder .deck.json files for --repel-decks matching")
     p.add_argument("--zero-shot-indices", nargs="*", type=int, default=None)
     p.add_argument("--out-ckpt", required=True)
     p.add_argument("--out-rnet", required=True)
@@ -1155,6 +1484,10 @@ if __name__ == "__main__":
                    help="Cap across-slot card mass by the deck posterior; export RNETv217")
     p.add_argument("--history-belief", action="store_true",
                    help="Condition the capacity-aware belief head on public opponent board and recent plays")
+    p.add_argument("--phase-policy-weight", type=float, default=0.15,
+                   help="Terminal-outcome policy loss for logged mulligan and prompt decisions")
+    p.add_argument("--value-surprise-mix", type=float, default=0.0,
+                   help="Mixture proportion for terminal WDL surprise replay with partial importance correction")
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=1.5e-3)
@@ -1171,5 +1504,9 @@ if __name__ == "__main__":
     p.add_argument("--calibration-traj-files", nargs="+")
     p.add_argument("--early-stop-patience", type=int, default=0)
     p.add_argument("--save-resume-state", action="store_true")
+    p.add_argument("--locked-decks", default=None,
+                   help="Comma-separated deck names that are converged/locked and receive boosted R-NaD anchoring")
+    p.add_argument("--locked-rnad-mult", type=float, default=2.0,
+                   help="R-NaD KL multiplier applied to locked decks to prevent drift while other decks explore")
     p.add_argument("--seed", type=int, default=20260417)
     train_pipeline(p.parse_args())

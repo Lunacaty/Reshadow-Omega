@@ -29,7 +29,12 @@ internal sealed record TrajectoryStepRecord(
     LabelSource Source = LabelSource.Unspecified,
     string BehaviorSnapshot = null, int RootBudget = 0, double RootSampleProbability = 1,
     double? BehaviorActionProbability = null, bool PolicyTargetValid = true,
-    (float Loss, float Draw, float Win)? SearchWdl = null);
+    (float Loss, float Draw, float Win)? SearchWdl = null,
+    byte PolicyHeadIdx = 0,
+    byte DynamicsValid = 0,
+    short ChosenActionIdx = -1,
+    float[] DynamicsScalars = null,
+    short[] DynamicsHandTransform = null);
 
 internal static class TrajectorySerializer
 {
@@ -49,7 +54,7 @@ internal static class TrajectorySerializer
         if (!outcomeKnown && !allowTruncated)
             throw new InvalidDataException("A nonterminal trajectory needs explicit masked outcome targets.");
         if (bw.BaseStream.Position == 0)
-            bw.Write("OTRAJ008"u8);
+            bw.Write("OTRAJ010"u8);
         bw.Write(episodeId ?? bw.BaseStream.Position);
         int maxTok = OmegaEncoder.MaxEntityTokens;
         int maxAct = OmegaEncoder.MaxActions;
@@ -134,6 +139,15 @@ internal static class TrajectorySerializer
                 bw.Write(step.TrueOpponentHiddenBag);
                 for (int t = 0; t < maxTok; t++) bw.Write(step.TrueHiddenSlotCards[t]);
                 bw.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(aux));
+                // Phase 1.3 / 1.4 OTRAJ010 尾部（56 字节定长：1B head + 1B dynValid + 2B chosenAct + 2B pad + 32B dynScalars[8] + 18B dynHand[9]）
+                bw.Write(step.PolicyHeadIdx);
+                bw.Write(step.DynamicsValid);
+                bw.Write(step.ChosenActionIdx);
+                bw.Write((ushort)0);
+                var ds = step.DynamicsScalars;
+                for (int di = 0; di < 8; di++) bw.Write(ds != null && di < ds.Length ? ds[di] : 0f);
+                var dh = step.DynamicsHandTransform;
+                for (int hi = 0; hi < 9; hi++) bw.Write(dh != null && hi < dh.Length ? dh[hi] : (short)-100);
             }
         }
     }
@@ -246,6 +260,12 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         VerifiedChoiceSource Source);
 
     private readonly Queue<PlannedChoice> _queuedVerifiedChoices = new();
+    private readonly bool _reuseTerminalPlan = Environment.GetEnvironmentVariable("OMEGA_REUSE_TERMINAL_PLAN") == "1";
+    private readonly bool _useTerminalResourceBeam = Environment.GetEnvironmentVariable("OMEGA_TERMINAL_RESOURCE_BEAM") == "1";
+    private readonly Queue<(ActionKey Key, List<int[]> StepChoices)> _terminalContinuation = new();
+    private BattleState _terminalPlanState;
+    private int _terminalPlanTurn;
+    private int _terminalPlanPlayer;
     private readonly Dictionary<int, CardLethalPotential> _lethalCache = new();
     private int _lastSearchedTurn = -1;
     private int _lastSearchedPlayer = -1;
@@ -281,6 +301,7 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         bool HasStorm,
         bool GrantsAllyStorm,
         bool GrantsMultiAttack,
+        bool MayReturnOwnFollower,
         bool DrawsOrTutors,
         bool CheatsToBoard,
         int MaxAltMinCost,
@@ -1754,6 +1775,7 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
 
         bool specialWin = false, deckReplace = false, costRed = false;
         bool hasStorm = false, grantsAllyStorm = false, multiAtk = false, draws = false, cheatsToBoard = false;
+        bool mayReturnOwnFollower = false;
         int minAltCost = card.BaseCost;
         int burnUpper = 0, atkBuffUpper = 0, spawnStormUpper = 0;
 
@@ -1830,6 +1852,9 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
                         break;
                     }
                     case MoveZoneNode mv:
+                        if (mv.ToZone == ZoneRef.Hand && (mv.Target is { SourceKind: TargetSourceKind.Slot }
+                            || mv.Target is { SourceKind: TargetSourceKind.Zone, Zone: ZoneRef.Board, Owner: not ZoneScope.Opponent }))
+                            mayReturnOwnFollower = true;
                         if (mv.ToZone == ZoneRef.Hand && mv.Target?.Zone == ZoneRef.Deck && mv.Target.Owner == ZoneScope.Self)
                             draws = true;
                         else if (mv.ToZone == ZoneRef.Board && mv.Target?.Owner == ZoneScope.Self)
@@ -1947,7 +1972,7 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         }
 
         var res = new CardLethalPotential(
-            specialWin, deckReplace, costRed, hasStorm, grantsAllyStorm, multiAtk, draws, cheatsToBoard,
+            specialWin, deckReplace, costRed, hasStorm, grantsAllyStorm, multiAtk, mayReturnOwnFollower, draws, cheatsToBoard,
             minAltCost, Math.Min(30, burnUpper), Math.Min(25, atkBuffUpper), Math.Min(25, spawnStormUpper));
         if (card.CardId > 0) _lethalCache[card.CardId] = res;
         return res;
@@ -1961,11 +1986,41 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         int stepSeed,
         IReadOnlyList<(CardDef Card, double ExpectedCopies)> beliefDeck,
         IReadOnlyList<HiddenSlotBelief> slotBeliefs,
-        Func<int, OmegaHiddenWorld> worldSampler = null)
+        Func<int, OmegaHiddenWorld> worldSampler = null,
+        int maxWallMs = 0)
     {
+        var wallWatch = maxWallMs > 0 ? System.Diagnostics.Stopwatch.StartNew() : null;
         var s = realRunner.State;
         var own = s.Players[me];
         var foe = s.Players[1 - me];
+        int turn = s.PlayerTurnNumber(me);
+        if (_reuseTerminalPlan && _terminalContinuation.TryPeek(out var pendingStep)
+            && ReferenceEquals(s, _terminalPlanState) && _terminalPlanTurn == turn && _terminalPlanPlayer == me)
+        {
+            for (int i = 0; i < rootLegal.Count; i++)
+            {
+                if (ActionKey.From(rootLegal[i]) != pendingStep.Key) continue;
+                if (await VerifyDeterministicAcrossSeedAsync(realRunner, _terminalContinuation.ToArray(),
+                    me, Seeds.Combine(stepSeed, 8803), beliefDeck, slotBeliefs, worldSampler,
+                    requireRecordedChoices: true).ConfigureAwait(false))
+                {
+                    _terminalContinuation.Dequeue();
+                    return (i, pendingStep.StepChoices);
+                }
+                break;
+            }
+        }
+        _terminalContinuation.Clear();
+        _terminalPlanState = null;
+
+        void SaveContinuation(IReadOnlyList<(ActionKey Key, List<int[]> StepChoices)> path)
+        {
+            if (!_reuseTerminalPlan || path.Count < 2) return;
+            _terminalPlanState = s;
+            _terminalPlanTurn = turn;
+            _terminalPlanPlayer = me;
+            for (int i = 1; i < path.Count; i++) _terminalContinuation.Enqueue(path[i]);
+        }
 
         // 完备理论伤害上界剪枝（Sound AST-Backed Reachability Bound）：
         //   严格对齐 TurnRunner.CanUseExtraPp，全面计入爆能多段连击（如雷维翁剑士·阿尔贝尔九费二次攻击）、
@@ -2078,8 +2133,11 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
 
             int curCombo = s.ReadCounter(me, s.Schema.Counter("combo"));
             int maxCardsCastable = Math.Min(9, handAndEx.Count(h => h?.Def != null && MinReachableCost(h, GetLethalPotential(h.Def)) <= maxSingleCardPp) + 2);
-            bool hasBounce = handAndEx.Any(h => h?.Def != null && MinReachableCost(h, GetLethalPotential(h.Def)) <= maxSingleCardPp
-                && _encoder.SemanticProfiles.TryGetValue(h.Def.CardId, out var bp) && bp.Roles.HasFlag(TacticalRole.SelfBounce));
+            bool BouncesOwnCard(RuntimeEntity entity) => entity?.Def != null
+                && GetLethalPotential(entity.Def).MayReturnOwnFollower;
+            bool hasBounce = own.Board.Concat(own.CrestArea).Any(BouncesOwnCard)
+                || handAndEx.Any(h => BouncesOwnCard(h)
+                    && MinReachableCost(h, GetLethalPotential(h.Def)) <= maxSingleCardPp);
             int bestSingleHandStormUpper = 0;
 
             foreach (var h in handAndEx)
@@ -2103,8 +2161,10 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
                 }
             }
 
-            if (hasBounce && bestSingleHandStormUpper > 0)
-                totalUpper += bestSingleHandStormUpper + 2;
+            // Returned followers can regain an attack, and another play can trigger additional scaling.
+            if (hasBounce && (bestSingleHandStormUpper > 0
+                              || own.Board.Any(card => card.Def != null && GetLethalPotential(card.Def).HasStorm)))
+                bypassBound = true;
 
             if (hasPlayableDraw && own.Deck.Count > 0)
             {
@@ -2139,9 +2199,11 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         var detBase = CloneSearchWorld(s, me, Seeds.Combine(stepSeed, 5001), beliefDeck, slotBeliefs, worldSampler);
         var baseRunner = MatchRunner.AttachPlaying(detBase, realRunner);
         var visited = new HashSet<long>();
+        bool deepBudget = EffectiveRootBudget >= 48;
         int nodesLeft = Math.Min(_exactLethalNodeLimit,
-            EffectiveRootBudget >= 12 ? 950 : (EffectiveRootBudget >= 8 ? 480 : 96));
-        if (!bypassBound && foe.Leader.Life > 14 && s.ReadCounter(me, s.Schema.Counter("max_pp")) < 9)
+            deepBudget ? 8192 : EffectiveRootBudget >= 12 ? 950 : EffectiveRootBudget >= 8 ? 480 : 96);
+        int beamWidth = deepBudget ? 64 : 22;
+        if (!deepBudget && !bypassBound && foe.Leader.Life > 14 && s.ReadCounter(me, s.Schema.Counter("max_pp")) < 9)
             nodesLeft = Math.Min(nodesLeft, 128);
 
         // Search for an engine-terminal winning continuation, then test it in eight
@@ -2149,7 +2211,7 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         var frontier = new List<(MatchRunner Runner, int RootIdx, List<(ActionKey Key, List<int[]> StepChoices)> Path, List<int[]> FirstChoices, double GoalOrder)>();
 
         var orderedRoots = Enumerable.Range(0, Math.Min(rootLegal.Count, rootLogPrior.Length))
-            .Where(i => rootLegal[i].Kind != PlayerActionKind.EndTurn)
+            .Where(i => rootLegal[i].Kind != PlayerActionKind.EndTurn || HasEndTurnEffects(s, me))
             .OrderByDescending(i => rootLogPrior[i])
             .ToArray();
 
@@ -2165,7 +2227,7 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
                 e.IsEvolved, e.IsSuperEvolved);
         foreach (int rIdx in orderedRoots)
         {
-            if (nodesLeft <= 0) break;
+            if (nodesLeft <= 0 || (wallWatch != null && wallWatch.ElapsedMilliseconds >= maxWallMs)) break;
             var rAct = rootLegal[rIdx];
             if (rAct.Kind == PlayerActionKind.PlayCard && rAct.Subject?.Def != null
                 && !rootHandDedup.Add(HandSig(s, rAct.Subject)))
@@ -2188,26 +2250,34 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
                 }
                 if (branch.Runner.Phase == MatchPhase.Playing && branch.Runner.ActivePlayer == me && !branch.Runner.IsWaitingForInput)
                 {
-                    frontier.Add((branch.Runner, rIdx, step0, branch.Choices, rootLogPrior[rIdx] - branch.Runner.State.Players[1 - me].Leader.Life * 0.25));
+                    double ord0 = rootLogPrior[rIdx] * 0.35 + ComputeLethalGoalOrder(branch.Runner.State, me);
+                    frontier.Add((branch.Runner, rIdx, step0, branch.Choices, ord0));
                 }
             }
         }
 
-        for (int depth = 1; depth < 12 && frontier.Count > 0 && nodesLeft > 0; depth++)
+        for (int depth = 1; depth < 32 && frontier.Count > 0 && nodesLeft > 0; depth++)
         {
+            if (wallWatch != null && wallWatch.ElapsedMilliseconds >= maxWallMs) break;
             var nextFrontier = new List<(MatchRunner Runner, int RootIdx, List<(ActionKey Key, List<int[]> StepChoices)> Path, List<int[]> FirstChoices, double GoalOrder)>();
-            foreach (var item in frontier.OrderByDescending(x => x.GoalOrder).Take(22))
+            var damageOrder = frontier.OrderByDescending(x => x.GoalOrder);
+            var candidates = _useTerminalResourceBeam && deepBudget
+                ? damageOrder.Take(beamWidth / 2)
+                    .Concat(frontier.OrderByDescending(x => x.GoalOrder + ResourceOrder(x.Runner.State, me)))
+                    .DistinctBy(x => x.Runner).Take(beamWidth)
+                : damageOrder.Take(beamWidth);
+            foreach (var item in candidates)
             {
-                if (nodesLeft <= 0) break;
+                if (nodesLeft <= 0 || (wallWatch != null && wallWatch.ElapsedMilliseconds >= maxWallMs)) break;
                 var acts = Arena.SmartLegalActions(item.Runner, capForFixedPolicy: false);
                 var subHandDedup = new HashSet<(int CardId, int Cost, int Spellboost, int X, int Attack, int Life, int Fuse, bool Ev, bool Sep)>();
                 foreach (var act in acts)
                 {
-                    if (act.Kind == PlayerActionKind.EndTurn) continue;
+                    if (act.Kind == PlayerActionKind.EndTurn && !HasEndTurnEffects(item.Runner.State, me)) continue;
                     if (act.Kind == PlayerActionKind.PlayCard && act.Subject?.Def != null
                         && !subHandDedup.Add(HandSig(item.Runner.State, act.Subject)))
                         continue;
-                    if (nodesLeft <= 0) break;
+                    if (nodesLeft <= 0 || (wallWatch != null && wallWatch.ElapsedMilliseconds >= maxWallMs)) break;
                     var aKey = ActionKey.From(act);
                     var expansion = await ExpandActionBranchesAsync(item.Runner.State, item.Runner, aKey,
                         Seeds.Combine(stepSeed, 6000 + nodesLeft), nodesLeft).ConfigureAwait(false);
@@ -2219,6 +2289,7 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
                         {
                             if (await VerifyDeterministicAcrossSeedAsync(realRunner, nextPath, me, Seeds.Combine(stepSeed, 8802), beliefDeck, slotBeliefs, worldSampler).ConfigureAwait(false))
                             {
+                                SaveContinuation(nextPath);
                                 return (item.RootIdx, item.FirstChoices);
                             }
                             continue;
@@ -2228,11 +2299,7 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
                             long sig = ComputeTurnStateHash(br.Runner.State, me);
                             if (visited.Add(sig))
                             {
-                                var bs = br.Runner.State;
-                                int remLife = bs.Players[1 - me].Leader.Life;
-                                int remPp = bs.ReadCounter(me, bs.Schema.Counter("pp")) + bs.Players[me].BonusPp;
-                                int curCombo = bs.ReadCounter(me, bs.Schema.Counter("combo"));
-                                double goalOrd = -remLife + 0.5 * (curCombo + remPp);
+                                double goalOrd = ComputeLethalGoalOrder(br.Runner.State, me);
                                 nextFrontier.Add((br.Runner, item.RootIdx, nextPath, item.FirstChoices, goalOrd));
                             }
                         }
@@ -2243,6 +2310,69 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         }
 
         return (-1, []);
+    }
+
+    private static bool HasEndTurnEffects(BattleState state, int player)
+    {
+        static bool Triggers(AbilityDef ability) =>
+            ability.Trigger?.Event == CoreEvent.TurnEnd || ability.Trigger?.SecondaryEvent == CoreEvent.TurnEnd;
+        return state.Players[1 - player].Deck.Count == 0
+            || state.Players.Any(p => p.Board.Concat(p.CrestArea).Any(e => e.Def?.Abilities.Any(Triggers) == true))
+            || state.GrantedAbilities.Any(grant => Triggers(grant.ab));
+    }
+
+    private static double ResourceOrder(BattleState state, int player)
+    {
+        var own = state.Players[player];
+        int pp = state.ReadCounter(player, state.Schema.Counter("pp")) + own.BonusPp;
+        int combo = state.ReadCounter(player, state.Schema.Counter("combo"));
+        int evolution = own.ManualEvolvedThisTurn ? 0 : state.ReadCounter(player, state.Schema.Counter("sep"));
+        return 1.35 * (pp + combo) + 0.65 * own.Hand.Count + 1.5 * evolution;
+    }
+
+    /// <summary>
+    /// 通用精确斩杀搜索排序启发：兼顾压低敌方血量、优先清除敌方有效守护、
+    /// 并保留我方高攻就绪打脸单位（避免用 10/10 疾驰撞 3/3 守护而不用小突进/法术破盾）。
+    /// </summary>
+    private static double ComputeLethalGoalOrder(BattleState bs, int me)
+    {
+        int foeId = 1 - me;
+        int remLife = bs.Players[foeId].Leader.Life;
+        int remPp = bs.ReadCounter(me, bs.Schema.Counter("pp")) + bs.Players[me].BonusPp;
+        int curCombo = bs.ReadCounter(me, bs.Schema.Counter("combo"));
+
+        var kwWard = bs.Schema.Keyword("ward");
+        var kwAmbush = bs.Schema.Keyword("ambush");
+        var kwIntimidate = bs.Schema.Keyword("intimidate");
+        int foeWards = 0;
+        foreach (var e in bs.Players[foeId].Board)
+        {
+            if (e?.Def?.Kind == CardKind.Follower
+                && bs.HasEffectiveKeyword(e, kwWard)
+                && !bs.HasEffectiveKeyword(e, kwAmbush)
+                && !bs.HasEffectiveKeyword(e, kwIntimidate))
+            {
+                foeWards++;
+            }
+        }
+
+        var kwStorm = bs.Schema.Keyword("storm");
+        var kwMaxAtk = bs.Schema.Keyword("max_attacks_per_turn");
+        var kwCannotAtk = bs.Schema.Keyword("cannot_attack");
+        var kwCannotFace = bs.Schema.Keyword("cannot_attack_leader");
+        int myTurn = bs.PlayerTurnNumber(me);
+        int readyFaceAtk = 0;
+        foreach (var e in bs.Players[me].Board)
+        {
+            if (e?.Def?.Kind != CardKind.Follower || e.Attack <= 0) continue;
+            if (bs.HasEffectiveKeyword(e, kwCannotAtk) || bs.HasEffectiveKeyword(e, kwCannotFace)) continue;
+            int maxAtk = e.KeywordValues.TryGetValue(kwMaxAtk, out int mv) ? Math.Max(1, mv) : 1;
+            int remAtk = Math.Max(0, maxAtk - e.AttacksThisTurn);
+            bool canFace = (e.EnteredTurn < myTurn || bs.HasEffectiveKeyword(e, kwStorm)) && remAtk > 0;
+            if (canFace) readyFaceAtk += e.Attack * remAtk;
+        }
+
+        return -remLife - 2.5 * foeWards + 0.45 * readyFaceAtk + 0.4 * (curCombo + remPp);
     }
 
     private async Task<(List<(MatchRunner Runner, List<int[]> Choices)> Branches, int NodesLeft)> ExpandActionBranchesAsync(
@@ -2299,14 +2429,16 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         int me,
         int verifySeed,
         IReadOnlyList<(CardDef Card, double ExpectedCopies)> beliefDeck = null,
-        IReadOnlyList<HiddenSlotBelief> slotBeliefs = null, Func<int, OmegaHiddenWorld> worldSampler = null)
+        IReadOnlyList<HiddenSlotBelief> slotBeliefs = null, Func<int, OmegaHiddenWorld> worldSampler = null,
+        bool requireRecordedChoices = false)
     {
         // The candidate was selected adaptively. Eight sampled successes are a
         // robustness check, not an information-set certificate or calibrated probability.
         for (int k = 0; k < 8; k++)
         {
             int seed = k == 0 ? verifySeed : Seeds.Combine(verifySeed, 7919 + k * 104729);
-            if (!await VerifySingleDeterminizationAsync(realRunner, actionPath, me, seed, beliefDeck, slotBeliefs, worldSampler).ConfigureAwait(false))
+            if (!await VerifySingleDeterminizationAsync(realRunner, actionPath, me, seed, beliefDeck, slotBeliefs,
+                worldSampler, requireRecordedChoices).ConfigureAwait(false))
                 return false;
         }
         return true;
@@ -2318,7 +2450,8 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         int me,
         int verifySeed,
         IReadOnlyList<(CardDef Card, double ExpectedCopies)> beliefDeck,
-        IReadOnlyList<HiddenSlotBelief> slotBeliefs, Func<int, OmegaHiddenWorld> worldSampler = null)
+        IReadOnlyList<HiddenSlotBelief> slotBeliefs, Func<int, OmegaHiddenWorld> worldSampler = null,
+        bool requireRecordedChoices = false)
     {
         var vState = CloneSearchWorld(realRunner.State, me, verifySeed, beliefDeck, slotBeliefs, worldSampler);
         var vRunner = MatchRunner.AttachPlaying(vState, realRunner);
@@ -2330,11 +2463,20 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
             if (stepChoices is { Count: > 0 })
             {
                 foreach (var ch in stepChoices)
-                    if (vRunner.PendingChoice is { } p
+                {
+                    bool legal = vRunner.PendingChoice is { } p
                         && ch.Length >= p.MinSelect && ch.Length <= p.MaxSelect
-                        && ch.All(id => p.Candidates.Contains(id)))
-                        vRunner.SubmitChoice(p.ChoiceId, ch);
+                        && ch.All(id => p.Candidates.Contains(id));
+                    if (!legal)
+                    {
+                        if (requireRecordedChoices) return false;
+                        continue;
+                    }
+                    bool applied = vRunner.SubmitChoice(vRunner.PendingChoice.ChoiceId, ch);
+                    if (requireRecordedChoices && !applied && vRunner.Phase != MatchPhase.Finished) return false;
+                }
             }
+            if (requireRecordedChoices && vRunner.PendingChoice != null) return false;
             await SettlePendingChoicesWithNetAsync(vRunner).ConfigureAwait(false);
             if (vState.Winner() == me) return true;
         }

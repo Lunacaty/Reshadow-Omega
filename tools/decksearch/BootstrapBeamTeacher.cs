@@ -953,7 +953,31 @@ internal sealed class BootstrapBeamTeacher : ITacticalAgent
     private double ScoreBoardEntity(BattleState s, RuntimeEntity e)
     {
         if (e?.Def == null) return 0;
-        if (e.Def.Kind != CardKind.Follower) return 1.1;
+        if (e.Def.Kind != CardKind.Follower)
+        {
+            // 通用 AST 语义估值：识别无倒数、带持续/启动效果的站场引擎护符（如圣树法杖、禁密的圣地等），
+            // 避免把核心引擎护符一律按 1.1 杂毛估值导致教师永不拍下；同时对重复同名护符衰减防止卡格子。
+            var roles = GetRoles(e.Def.CardId, e.Def);
+            bool hasCountdown = e.Def.Abilities != null && e.Def.Abilities.Any(a =>
+                a.Trigger?.Event == CoreEvent.PassiveAura && a.Body != null
+                && a.Body.Any(n => n is ModifyCounterNode mc && string.Equals(mc.Counter.Name, "countdown", StringComparison.OrdinalIgnoreCase)));
+            bool hasRecurring = e.Def.Abilities != null && e.Def.Abilities.Any(a =>
+                a.Trigger?.Event is CoreEvent.TurnEnd or CoreEvent.TurnStart or CoreEvent.OnEngage);
+            double val = 1.1;
+            if (hasRecurring && !hasCountdown)
+            {
+                val += 3.2;
+                if (roles.HasFlag(TacticalRole.DrawsCards)) val += 2.2;
+                if (roles.HasFlag(TacticalRole.SelfBounce)) val += 1.4;
+                int sameCount = s.Players[e.PlayerId].Board.Count(b => b.Def?.CardId == e.Def.CardId);
+                if (sameCount > 1) val *= 0.55;
+            }
+            else if (roles.HasFlag(TacticalRole.DrawsCards))
+            {
+                val += 1.2;
+            }
+            return val;
+        }
         bool has(string k) => s.HasEffectiveKeyword(e, s.Schema.Keyword(k));
         return Math.Max(0, e.Attack) * 0.95
             + Math.Max(0, e.Life) * 0.62

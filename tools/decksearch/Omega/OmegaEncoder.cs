@@ -716,6 +716,15 @@ internal sealed class OmegaEncoder
                             else spellAmuletMats++;
                         }
                     }
+                    // Phase 1.2 融合语义特征补强：直接编码宿主费用、当前是否买得起宿主、宿主已融合次数、己方场格余量、融合前后手牌数与纹章数
+                    int hostCost = act.Subject?.Def != null ? s.EffectiveCost(act.Subject) : 0;
+                    fullFeats[af + 1] = Math.Clamp(hostCost / 10f, 0f, 1.5f);
+                    fullFeats[af + 2] = availPp >= hostCost ? 1f : 0f;
+                    fullFeats[af + 3] = act.Subject != null ? Math.Clamp(s.ReadEntityCounter(act.Subject, ids.FuseCountCounter) / 6f, 0f, 1.5f) : 0f;
+                    fullFeats[af + 4] = Math.Max(0, 5 - own.Board.Count) / 5f;
+                    fullFeats[af + 5] = Math.Clamp(own.Hand.Count / 9f, 0f, 1.5f);
+                    fullFeats[af + 6] = Math.Clamp(Math.Max(0, own.Hand.Count - mCnt) / 9f, 0f, 1.5f);
+                    fullFeats[af + 7] = Math.Clamp(own.CrestArea.Count / 5f, 0f, 1f);
                     // 235.md 维度1 修复 + 241.md 多素材消歧特征：编码非首素材费用与素材种类构成
                     fullFeats[af + 8] = Math.Clamp(availPp / 10f, 0f, 1.5f);
                     fullFeats[af + 9] = Math.Clamp(playableCards / 5f, 0f, 1.5f);

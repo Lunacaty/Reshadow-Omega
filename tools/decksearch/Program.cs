@@ -121,6 +121,8 @@ internal static class Program
             if (args.Length is 7 or 8 && args[0] == "--omega-population")
                 return Omega.OmegaPopulationStudy.Run(Path.GetFullPath(args[1]), int.Parse(args[2]), int.Parse(args[3]),
                     int.Parse(args[4]), int.Parse(args[5]), int.Parse(args[6]), args.Length == 8 ? int.Parse(args[7]) : 25);
+            if (args is ["--verify-phase0-rules"])
+                return Phase0RuleVerifier.Run();
             if (args is ["--self-test"])
             {
                 SelfTest.Run();
@@ -171,11 +173,124 @@ internal static class Program
                     return gate.Passed ? 0 : 1;
                 }
             }
+            if (args is ["--verify-phase0-rules"]) return Phase0RuleVerifier.Run();
+            if (args is ["--verify-phase1-gates"]) return Phase1GateVerifier.Run();
+            if (args is ["--omega-specialty-acceptance", var specialtyModel, var specialtyBank, var specialtyReport, var specialtyBudget])
+                return OmegaSpecialtyAcceptance.Run(specialtyModel, specialtyBank, specialtyReport, int.Parse(specialtyBudget));
+            if (args is ["--omega-specialty-acceptance", var terminalModel, var terminalBank, var terminalReport, var terminalBudget, "--terminal-search"])
+                return OmegaSpecialtyAcceptance.Run(terminalModel, terminalBank, terminalReport, int.Parse(terminalBudget), terminalSearch: true);
+            if (args is ["--omega-specialty-acceptance", var historyModel, var historyBank, var historyReport, var historyBudget, "--history-search"])
+                return OmegaSpecialtyAcceptance.Run(historyModel, historyBank, historyReport, int.Parse(historyBudget), terminalSearch: true, historySearch: true);
             if (args.Length == 2 && args[0] == "--rnet-load-probe") return RnetLoadProbe.Run(args[1]);
             if (args is ["--stage3-test"])
             {
                 Stage3SelfTest.Run(verbose: true);
                 return 0;
+            }
+            if (args.Length >= 3 && args[0] == "--omega-import-replays")
+            {
+                string gameRoot = Stage1SelfTest.FindGameRoot();
+                bool winnerOnly = args.Length < 4 || args[3] != "0";
+                return Omega.OmegaReplayImporter.ImportDirectory(gameRoot, args[1], args[2], winnerOnly);
+            }
+            if (args.Length >= 3 && args[0] == "--omega-duel")
+            {
+                string rnetA = args[1];
+                string rnetB = args[2];
+                int blocks = args.Length >= 4 && int.TryParse(args[3], out int b) ? b : 32;
+                int sims = args.Length >= 5 && int.TryParse(args[4], out int s) ? s : 0;
+                int workers = args.Length >= 6 && int.TryParse(args[5], out int w) ? w : 16;
+                return Omega.OmegaTrainingPipeline.RunQuickHeadToHeadEval(rnetA, rnetB, blocks, sims, workers);
+            }
+            if (args.Length >= 2 && args[0] == "--omega-quick-eval")
+            {
+                string rnetPath = args[1];
+                int blocks = args.Length >= 3 && int.TryParse(args[2], out int b) ? b : 32;
+                int workers = args.Length >= 4 && int.TryParse(args[3], out int w) ? w : 6;
+                string outJson = args.Length >= 5 ? args[4] : null;
+                return Omega.OmegaTrainingPipeline.RunQuickVsLegacyEval(rnetPath, blocks, workers, outJson);
+            }
+            if (args.Length >= 3 && args[0] == "--omega-bo10")
+            {
+                string rnetA = args[1];
+                string rnetB = args[2];
+                int sims = args.Length >= 4 && int.TryParse(args[3], out int s) ? s : 0;
+                int workers = args.Length >= 5 && int.TryParse(args[4], out int w) ? w : 4;
+                string outJson = args.Length >= 6 ? args[5] : null;
+                return Omega.OmegaTrainingPipeline.RunBo10Benchmarks(rnetA, rnetB, sims, workers, outJson);
+            }
+            if (args.Length >= 5 && args[0] == "--omega-matchup-audit")
+            {
+                string rnetA = args[1];
+                string rnetB = args[2];
+                string deckA = args[3];
+                string deckB = args[4];
+                int games = args.Length >= 6 && int.TryParse(args[5], out int g) ? g : 20;
+                int sims = args.Length >= 7 && int.TryParse(args[6], out int s) ? s : 0;
+                int workers = args.Length >= 8 && int.TryParse(args[7], out int w) ? w : 8;
+                string outJson = args.Length >= 9 ? args[8] : null;
+                return Omega.OmegaTrainingPipeline.RunMatchupAudit(rnetA, rnetB, deckA, deckB, games, sims, workers, outJson);
+            }
+            if (args.Length >= 2 && args[0] == "--omega-deck-bench")
+            {
+                string rnetChallenger = args[1];
+                string defenderSpec = args.Length >= 3 ? args[2] : "legacy";
+                string benchDeckPath = args.Length >= 4 ? args[3] : null;
+                int gamesPerDeck = args.Length >= 5 && int.TryParse(args[4], out int g) ? g : 32;
+                int sims = args.Length >= 6 && int.TryParse(args[5], out int s) ? s : 0;
+                int workers = args.Length >= 7 && int.TryParse(args[6], out int w) ? w : 8;
+                string outJson = args.Length >= 8 ? args[7] : null;
+                return Omega.OmegaTrainingPipeline.RunDeckBenchmarkCli(
+                    rnetChallenger, defenderSpec, benchDeckPath, gamesPerDeck, sims, workers, outJson);
+            }
+            if (args.Length >= 3 && args[0] == "--omega-adapt-all-pools")
+            {
+                string ckptPath = Path.GetFullPath(args[1]);
+                string outDir = Path.GetFullPath(args[2]);
+                Directory.CreateDirectory(outDir);
+                string gameRoot = Stage1SelfTest.FindGameRoot();
+                string repoRoot = Directory.GetParent(gameRoot)!.FullName;
+                string dataRoot = Path.Combine(gameRoot, "data");
+                string baseRnet = Path.ChangeExtension(ckptPath, ".rnet");
+                var catalog = ShadowverseFan.KernelV3.Packs.GlobalCatalog.LoadAll(dataRoot);
+                foreach (var (cfg, _) in ShadowverseFan.KernelV3.Packs.PoolConfigLoader.LoadAllPoolsWithPaths(dataRoot))
+                {
+                    var built = ShadowverseFan.KernelV3.Packs.CardPoolBuilder.Build(cfg, catalog.Packs);
+                    if (!built.Ok) continue;
+                    var enc = new Omega.OmegaEncoder(built.Pool);
+                    string sig = Omega.ManagedCudaInferencer.ComputePoolSignature(enc, null, enc.NumCards);
+                    string astPath = Path.Combine(outDir, $"adapted_{sig}_ast.json");
+                    enc.SaveAstBankJson(astPath);
+                    string outCkpt = Path.Combine(outDir, $"adapted_{sig}.pt");
+                    string outRnet = Path.Combine(outDir, $"adapted_{sig}.rnet");
+                    Console.WriteLine($"[AdaptAll] Pool={cfg.PoolId} cards={enc.NumCards} sig={sig} -> {outRnet}");
+                    Stage3SelfTest.RunPython([
+                        Path.Combine(repoRoot, "tools", "reshadow_omega", "omega_core.py"),
+                        "--mode", "adapt",
+                        "--ast-bank", astPath,
+                        "--ckpt", ckptPath,
+                        "--out-ckpt", outCkpt,
+                        "--rnet", outRnet
+                    ]);
+                }
+                return 0;
+            }
+            if (args.Length >= 1 && args[0] == "--omega-league")
+            {
+                string gameRoot = Stage1SelfTest.FindGameRoot();
+                string repoRoot = Directory.GetParent(gameRoot)!.FullName;
+                string modelsDir = Path.Combine(repoRoot, "tools", "decksearch", "models");
+                int gamesPerPair = args.Length >= 2 && int.TryParse(args[1], out int gp) ? gp : 50;
+                int sims = args.Length >= 3 && int.TryParse(args[2], out int s) ? s : 32;
+                int depth = args.Length >= 4 && int.TryParse(args[3], out int d) ? d : 32;
+                int workers = args.Length >= 5 && int.TryParse(args[4], out int w) ? w : 16;
+                string outDir = args.Length >= 6 ? args[5] : Path.Combine(gameRoot, "build", "replays", "league");
+                return Omega.OmegaLadderLeague.Run(
+                    gameRoot,
+                    Path.Combine(modelsDir, "sv2_01_omega.pt"),
+                    Path.Combine(modelsDir, "sv2_01_omega.rnet"),
+                    Path.Combine(modelsDir, "sv2_01_ast_bank.json"),
+                    outDir, gamesPerPair, sims, depth, workers);
             }
             if (args is ["--train-omega"])
             {

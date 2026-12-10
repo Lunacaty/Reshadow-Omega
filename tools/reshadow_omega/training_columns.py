@@ -23,12 +23,16 @@ COLUMN_TYPES = {
     "act_kind": np.int64, "act_src": np.int64, "act_dst": np.int64, "act_feats": np.float32,
     "legal_mask": np.bool_, "target_pol": np.float32, "wdl": np.int64,
     "true_opp_hid_bag": np.float32, "true_slot_cards": np.int64, "aux_targets": np.float32,
+    "head_idx": np.int64, "dyn_valid": np.bool_, "chosen_action": np.int64,
+    "dyn_scalars": np.float32, "dyn_hand_transform": np.int64,
 }
 
 
 ACTION_COLUMNS = ("act_kind", "act_src", "act_dst", "act_feats", "legal_mask", "target_pol")
 CONTINUATION_PAGE = 128
-CURRENT_EPISODE = b"OTRAJ008"
+CURRENT_EPISODE = b"OTRAJ010"
+LEGACY_V008_EPISODE = b"OTRAJ008"
+OTRAJ010_EXTRA_FIELDS = ("head_idx", "dyn_valid", "chosen_action", "dyn_pad", "dyn_scalars", "dyn_hand_transform")
 
 
 def wire_dtype(dtype, entity_width, action_width):
@@ -40,7 +44,9 @@ def wire_dtype(dtype, entity_width, action_width):
 def episode_wire_dtype(dtype, version):
     if version == CURRENT_EPISODE:
         return dtype
-    raise ValueError(f"Unsupported episode format {version!r}; V5 requires {CURRENT_EPISODE!r}")
+    if version == LEGACY_V008_EPISODE:
+        return np.dtype([(f, dtype[f]) for f in dtype.names if f not in OTRAJ010_EXTRA_FIELDS])
+    raise ValueError(f"Unsupported episode format {version!r}; V5 requires {CURRENT_EPISODE!r} or {LEGACY_V008_EPISODE!r}")
 
 
 class DecisionPages:
@@ -162,6 +168,15 @@ def split_episode_frames(paths, dtype):
                     raise ValueError(f"{path}: incomplete episode {episode}")
                 raw = source.read(size)
                 rows = episode_rows(raw, encoding, version)
+                if encoding != dtype:
+                    upgraded = np.zeros(len(rows), dtype=dtype)
+                    for field in encoding.names:
+                        upgraded[field] = rows[field]
+                    if "chosen_action" in dtype.names:
+                        upgraded["chosen_action"] = -1
+                    if "dyn_hand_transform" in dtype.names:
+                        upgraded["dyn_hand_transform"] = -100
+                    rows = upgraded
                 digest = hashlib.blake2s(raw if version != b"OTRAJ002" else rows.tobytes(), digest_size=16).digest()
                 if digest in seen_content:
                     raise ValueError(f"{path}: duplicate episode content (episode={episode})")

@@ -42,6 +42,8 @@ DEFAULT_N_HEADS = 8
 DEFAULT_N_LAYERS = 6
 DEFAULT_ARCH_VERSION = 5
 RNET_V5_MAGIC = b"RNETv220"
+RNET_V5_KHEAD_MAGIC = b"RNETv221"
+DEFAULT_POL_HEADS = 4
 ACTION_REL_BITS = 5
 
 
@@ -584,6 +586,7 @@ class ReshadowOmegaModel(nn.Module):
         n_heads: int = DEFAULT_N_HEADS,
         n_layers: int = DEFAULT_N_LAYERS,
         arch_version: int = DEFAULT_ARCH_VERSION,
+        pol_heads: int = DEFAULT_POL_HEADS,
     ):
         super().__init__()
         if arch_version < 2:
@@ -591,6 +594,7 @@ class ReshadowOmegaModel(nn.Module):
         self.d_model = d_model
         self.n_heads = n_heads
         self.n_layers = n_layers
+        self.pol_heads = max(1, int(pol_heads))
         self.arch_version = 5
         self.omega_v4 = True
         self.omega_v5 = True
@@ -641,12 +645,8 @@ class ReshadowOmegaModel(nn.Module):
         self.entity_relation = nn.Embedding(16, self.rel_layers * n_heads)
         nn.init.zeros_(self.entity_relation.weight)
         self.register_buffer("entity_eye", torch.eye(MAX_TOKENS, dtype=torch.bool), persistent=False)
-        threat_ids = {tid for key, tid in ast_bank["tokenVocab"].items()
-                      if key.lower() in ("kw_storm", "act_kw_grant_storm")
-                      or key.lower().startswith(("act_damage_opponent_", "act_damage_any_all", "act_move_banished_"))
-                      or (key.lower().startswith("act_move_") and key.lower().endswith("_true"))}
-        threat = [any(token["typeId"] in threat_ids for token in card["tokens"]) for card in ast_bank["cards"]]
-        self.register_buffer("card_threat", torch.tensor(threat, dtype=torch.float32), persistent=False)
+        # Phase 0 去先验：清零硬编码启发式 card_threat，保持 RNETv220 二进制布局兼容
+        self.register_buffer("card_threat", torch.zeros(len(ast_bank["cards"]), dtype=torch.float32), persistent=False)
         self.bel_history_proj = nn.Linear(d_model, d_model, bias=False)
         nn.init.normal_(self.bel_history_proj.weight, std=0.02)
         self.bel_card_query = nn.Linear(d_model, d_model, bias=False)
@@ -674,7 +674,9 @@ class ReshadowOmegaModel(nn.Module):
         nn.init.normal_(self.kind_emb.weight, std=0.05)
         self.act_in_norm = RMSNorm(d_model, eps=1e-5)
         self.pol_hid = nn.Linear(d_model, d_model // 2)
-        self.pol_out = nn.Linear(d_model // 2, 1)
+        self.pol_out = nn.Linear(d_model // 2, self.pol_heads)
+        nn.init.normal_(self.pol_out.weight, std=0.05)
+        nn.init.zeros_(self.pol_out.bias)
         self.bi_scale = nn.Parameter(torch.zeros(d_model))
 
         # WDL Value Head (V5: 读出 CLS + OPP_BELIEF_CTX + MY_DECK_CTX = 3*D)
@@ -708,6 +710,28 @@ class ReshadowOmegaModel(nn.Module):
             nn.SiLU(),
             nn.Linear(d_model // 2, 30),
         )
+        # Phase 1.3 方案 A：动作后果辅助头（DynamicsAuxHead，仅训练期挂载，导出 .rnet 时完全裁剪）
+        self.dyn_scalar_head = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 8),
+        )
+        self.dyn_hand_head = nn.Sequential(
+            nn.Linear(2 * d_model, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, num_cards + 1),
+        )
+
+    def compute_dynamics_aux(self, x: torch.Tensor, joint: torch.Tensor, chosen_action: torch.Tensor):
+        """方案 A：基于所选动作表征 joint[b, a] 与手牌槽表征 x[:, 3:12, :] 预测 8 维标量差值与 9 槽手牌变形类别。"""
+        bsz, act_n, _ = joint.shape
+        safe_act = chosen_action.clamp(0, max(0, act_n - 1))
+        chosen_joint = joint[torch.arange(bsz, device=joint.device), safe_act]  # [B, D]
+        pred_scalars = self.dyn_scalar_head(chosen_joint)  # [B, 8]
+        hand_slots = x[:, 3:12, :]  # [B, 9, D] (OmegaEncoder cursor=3..11)
+        act_expand = chosen_joint.unsqueeze(1).expand(-1, hand_slots.shape[1], -1)
+        pred_hand = self.dyn_hand_head(torch.cat([hand_slots, act_expand], dim=-1))  # [B, 9, C+1]
+        return pred_scalars, pred_hand
 
     @property
     def action_attn(self) -> ActionSetBlock:
@@ -1186,12 +1210,19 @@ class ReshadowOmegaModel(nn.Module):
             return None, wdl_logits, wdl_probs, None, None, None, None
 
         # 5. V3 解耦动态 K 动作策略头（支持任意 K 个合法动作一次性全量 ActionSetAttention，消除 >64 动作分页割裂）
-        pol_logits, aux_preds = self.score_actions(
+        pol_logits, aux_preds, pol_all, joint = self.score_actions(
             x, act_kinds, act_src, act_dst, act_feats, legal_mask,
             transition_action=transition_action, existing_aux_preds=aux_preds,
+            return_extras=True,
         )
         result = (pol_logits, wdl_logits, wdl_probs, deck_post_logits, deck_posterior, slot_logits_all, aux_preds)
-        return (*result, encoded[7]) if return_context else result
+        if return_context:
+            ctx = dict(encoded[7]) if isinstance(encoded[7], dict) else {"critic": encoded[7]}
+            ctx["pol_all"] = pol_all
+            ctx["joint"] = joint
+            ctx["x"] = x
+            return (*result, ctx)
+        return result
 
     def score_actions(
         self,
@@ -1203,7 +1234,9 @@ class ReshadowOmegaModel(nn.Module):
         legal_mask: torch.Tensor,
         transition_action: Optional[torch.Tensor] = None,
         existing_aux_preds: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        head_idx: Optional[int] = None,
+        return_extras: bool = False,
+    ):
         """V5 解耦动态 K 策略头：3-Token ctx + act_in_norm + 2 层双向关系 ActionSetBlock + 30*tanh 软截断。"""
         bsz, seq_len, _ = x.shape
         src_all = self.src_proj(x)
@@ -1245,10 +1278,18 @@ class ReshadowOmegaModel(nn.Module):
         aux_preds = existing_aux_preds
         if transition_action is not None:
             aux_preds = self.transition_head(joint[torch.arange(bsz, device=x.device), transition_action])
-        pol_logits = self.pol_out(F.silu(self.pol_hid(joint))).squeeze(-1)
+        pol_raw = self.pol_out(F.silu(self.pol_hid(joint)))  # [B, A, K]
         # 265.md §3.1.2：策略 logits 保持 FP32 + -1e9 掩码
-        pol_logits = 30.0 * torch.tanh(pol_logits.float() / 30.0)
-        pol_logits = pol_logits.masked_fill(~legal_mask, -1e9)
+        pol_all = 30.0 * torch.tanh(pol_raw.float() / 30.0)
+        pol_all = pol_all.masked_fill(~legal_mask.unsqueeze(-1), -1e9)
+        if head_idx is not None and 0 <= head_idx < self.pol_heads:
+            pol_logits = pol_all[..., head_idx]
+        elif self.pol_heads == 1:
+            pol_logits = pol_all[..., 0]
+        else:
+            pol_logits = pol_all.mean(dim=-1)
+        if return_extras:
+            return pol_logits, aux_preds, pol_all, joint
         return pol_logits, aux_preds
 
     def deck_belief_weight(self, ast_only):
@@ -1280,17 +1321,26 @@ class ReshadowOmegaModel(nn.Module):
             f.write(arr.tobytes())
 
         with open(out_path, "wb") as f:
-            f.write(RNET_V5_MAGIC)
+            use_khead = self.pol_heads > 1
+            f.write(RNET_V5_KHEAD_MAGIC if use_khead else RNET_V5_MAGIC)
             ffn_dim = self.blocks[0].ffn_dim if len(self.blocks) > 0 else ((self.d_model * 8 // 3 + 31) // 32) * 32
             act_heads = self.action_blocks[0].n_heads
             deck_q = self.deck_pool.n_queries
             num_act_blocks = len(self.action_blocks)
-            f.write(struct.pack(
-                "<iiiiiiiiiii",
-                self.num_cards, self.d_model, self.n_heads, self.n_layers,
-                FEAT_DIM, ACT_FEAT_DIM, self.slot_feat_dim,
-                ffn_dim, act_heads, deck_q, num_act_blocks,
-            ))
+            if use_khead:
+                f.write(struct.pack(
+                    "<iiiiiiiiiiii",
+                    self.num_cards, self.d_model, self.n_heads, self.n_layers,
+                    FEAT_DIM, ACT_FEAT_DIM, self.slot_feat_dim,
+                    ffn_dim, act_heads, deck_q, num_act_blocks, self.pol_heads,
+                ))
+            else:
+                f.write(struct.pack(
+                    "<iiiiiiiiiii",
+                    self.num_cards, self.d_model, self.n_heads, self.n_layers,
+                    FEAT_DIM, ACT_FEAT_DIM, self.slot_feat_dim,
+                    ffn_dim, act_heads, deck_q, num_act_blocks,
+                ))
             meta = bytearray(self.num_cards)
             clan_np = self.card_clan_idx.detach().cpu().numpy()
             tok_np = self.card_is_token.detach().cpu().numpy()
@@ -1344,7 +1394,7 @@ class ReshadowOmegaModel(nn.Module):
                 write_t(f, ablk.action_rel_bias)  # [5, act_heads]
             write_t(f, self.pol_hid.weight); write_t(f, self.pol_hid.bias)
             write_t(f, self.pol_out.weight.view(-1))
-            write_t(f, self.pol_out.bias.view(1))
+            write_t(f, self.pol_out.bias.view(-1))
 
             write_t(f, self.wdl_hid.weight); write_t(f, self.wdl_hid.bias)  # [D, 3*D]
             write_t(f, self.wdl_out.weight); write_t(f, self.wdl_out.bias)
@@ -1463,10 +1513,21 @@ def load_compatible_state_dict(
             )
         )
     )
+    # Phase 1.4 兼容：单头 pol_out checkpoint 自动平滑扩展至 K=4 多头
+    if ("pol_out.weight" in state_dict and "pol_out.weight" in model.state_dict()
+            and state_dict["pol_out.weight"].shape[0] == 1 and model.pol_out.weight.shape[0] > 1):
+        k_heads = model.pol_out.weight.shape[0]
+        w0 = state_dict["pol_out.weight"].repeat(k_heads, 1)
+        b0 = state_dict["pol_out.bias"].repeat(k_heads)
+        gen = torch.Generator(device=w0.device).manual_seed(42)
+        jitter = torch.randn(w0.shape, generator=gen, device=w0.device, dtype=w0.dtype) * 1e-3
+        jitter[0].zero_()
+        state_dict["pol_out.weight"] = w0 + jitter
+        state_dict["pol_out.bias"] = b0
     weight_keys = set(model.state_dict())
     unavailable = weight_keys - state_dict.keys()
     if exact_same_pool and state_dict.keys() <= weight_keys and all(
-        k.startswith("transition_head.") or k == "bel_ctx_out.weight" for k in unavailable
+        k.startswith(("transition_head.", "dyn_scalar_head.", "dyn_hand_head.")) or k == "bel_ctx_out.weight" for k in unavailable
     ) and all(
         model.state_dict()[key].shape == value.shape for key, value in state_dict.items()
     ):
@@ -1822,7 +1883,8 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
         # 263.md 6.2：预计算卡表后剥离推理期无用的 AST 编码器与训练专属头，释放守护进程 VRAM
         for _unused in ("ast_enc", "priv_deck_pool", "priv_slot_proj", "priv_kv_norm",
                         "priv_cross_attn", "priv_query_pool", "priv_wdl_head",
-                        "aux_head", "transition_head", "hl_gauss_head"):
+                        "aux_head", "transition_head", "hl_gauss_head",
+                        "dyn_scalar_head", "dyn_hand_head"):
             if hasattr(m, _unused):
                 delattr(m, _unused)
         dev_amp_dtype = cuda_amp_dtype(dev) if fp16 and use_bf16_daemon else torch.float16

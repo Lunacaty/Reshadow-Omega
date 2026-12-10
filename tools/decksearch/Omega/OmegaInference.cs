@@ -33,6 +33,7 @@ internal enum OmegaOutput { Full = 0, Value = 1, Policy = 2, PolicyValue = 3 }
 internal interface IOmegaInferencer : IDisposable
 {
     int NumCards { get; }
+    int PolicyHeadCount => 1;
     string BackendName { get; }
     string WeightFingerprint => throw new NotSupportedException("This predictor has no frozen weight identity.");
     OmegaPrediction Evaluate(in EncodedObservation obs);
@@ -41,6 +42,42 @@ internal interface IOmegaInferencer : IDisposable
     Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch) => Task.FromResult(EvaluateBatch(batch));
     Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs, OmegaOutput output) => EvaluateAsync(obs);
     Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output) => EvaluateBatchAsync(batch);
+    OmegaPrediction EvaluateWithHead(in EncodedObservation obs, OmegaOutput output, int headIdx) => Evaluate(obs);
+    Task<OmegaPrediction> EvaluateWithHeadAsync(EncodedObservation obs, OmegaOutput output, int headIdx)
+        => Task.FromResult(EvaluateWithHead(obs, output, headIdx));
+    Task<OmegaPrediction[]> EvaluateBatchWithHeadAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output, int headIdx)
+    {
+        var res = new OmegaPrediction[batch.Count];
+        for (int i = 0; i < batch.Count; i++) res[i] = EvaluateWithHead(batch[i], output, headIdx);
+        return Task.FromResult(res);
+    }
+}
+
+/// <summary>
+/// Phase 1.4 整局一致探索头包装器：将底层推理器固定到指定策略头（headIdx ∈ 0..K-1，或 -1 表示多头均值），
+/// 从起手换牌到终局全程使用同一策略头；Dispose 不释放底层共享推理器。
+/// </summary>
+internal sealed class HeadScopedInferencer(IOmegaInferencer inner, int headIdx) : IOmegaInferencer
+{
+    public int HeadIdx { get; } = headIdx;
+    public int NumCards => inner.NumCards;
+    public int PolicyHeadCount => inner.PolicyHeadCount;
+    public string BackendName => $"{inner.BackendName}[h={HeadIdx}]";
+    public string WeightFingerprint => inner.WeightFingerprint;
+    public OmegaPrediction Evaluate(in EncodedObservation obs) => inner.EvaluateWithHead(obs, OmegaOutput.Full, HeadIdx);
+    public OmegaPrediction[] EvaluateBatch(IReadOnlyList<EncodedObservation> batch)
+    {
+        var res = new OmegaPrediction[batch.Count];
+        for (int i = 0; i < batch.Count; i++) res[i] = inner.EvaluateWithHead(batch[i], OmegaOutput.Full, HeadIdx);
+        return res;
+    }
+    public Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs) => inner.EvaluateWithHeadAsync(obs, OmegaOutput.Full, HeadIdx);
+    public Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs, OmegaOutput output) => inner.EvaluateWithHeadAsync(obs, output, HeadIdx);
+    public Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch) => inner.EvaluateBatchWithHeadAsync(batch, OmegaOutput.Full, HeadIdx);
+    public Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output) => inner.EvaluateBatchWithHeadAsync(batch, output, HeadIdx);
+    public OmegaPrediction EvaluateWithHead(in EncodedObservation obs, OmegaOutput output, int h) => inner.EvaluateWithHead(obs, output, h);
+    public Task<OmegaPrediction> EvaluateWithHeadAsync(EncodedObservation obs, OmegaOutput output, int h) => inner.EvaluateWithHeadAsync(obs, output, h);
+    public void Dispose() { }
 }
 
 internal sealed record OmegaInferenceCounters(long CudaItems, long SimdItems, long CudaFaults,
@@ -61,7 +98,8 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
     public int FfnDim { get; }
     public int ActionHeads { get; }
     public int DeckQueries { get; }
-    public string BackendName => $"NativeSIMD(v5,d={ModelDim},L={NumLayers})";
+    public int PolicyHeadCount { get; }
+    public string BackendName => $"NativeSIMD(v5,d={ModelDim},L={NumLayers},K={PolicyHeadCount})";
     public string WeightFingerprint { get; }
 
     private sealed class ActionBlockWeights
@@ -110,8 +148,8 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
     private readonly float[] _actFeatProjW, _actFeatProjB; // [D * ActionFeatureDim], [D]
     private readonly float[] _kindEmb;                     // [16 * D]
     private readonly float[] _polHidW, _polHidB;           // [(D/2) * D], [D/2]
-    private readonly float[] _polOutW;                     // [D/2]
-    private readonly float _polOutB;
+    private readonly float[] _polOutW;                     // [PolicyHeadCount * (D/2)]
+    private readonly float[] _polOutB;                     // [PolicyHeadCount]
 
     // WDL Value Head
     private readonly float[] _wdlHidW, _wdlHidB;           // [D * 2D], [D]
@@ -229,9 +267,10 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         using var fs = File.OpenRead(rnetFilePath);
         using var br = new BinaryReader(fs);
         string magic = new string(br.ReadChars(8));
-        if (magic != "RNETv220")
+        if (magic != "RNETv220" && magic != "RNETv221")
             throw new InvalidDataException(
-                $"仅支持 Omega V5 权重头 RNETv220（收到：{magic}）。旧版 V1-V4 权重已移除，请使用 V5 重新导出。");
+                $"仅支持 Omega V5 权重头 RNETv220 / RNETv221（收到：{magic}）。旧版 V1-V4 权重已移除，请使用 V5 重新导出。");
+        bool isV221 = magic == "RNETv221";
         IsV2 = true;
         HasAdaLn = true;
         HasBilinear = true;
@@ -255,6 +294,9 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
         ActionHeads = br.ReadInt32();
         DeckQueries = br.ReadInt32();
         int numActBlocks = br.ReadInt32();
+        PolicyHeadCount = isV221 ? br.ReadInt32() : 1;
+        if (PolicyHeadCount < 1 || PolicyHeadCount > 16)
+            throw new InvalidDataException($"RNETv221 PolicyHeadCount 非法：{PolicyHeadCount}");
 
         if (fDim != OmegaEncoder.EntityFeatureDim || aDim != OmegaEncoder.ActionFeatureDim || slotFeatDim != SlotFeatDim)
             throw new InvalidDataException(
@@ -358,8 +400,8 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
             };
         }
         _polHidW = ReadVec((d / 2) * d); _polHidB = ReadVec(d / 2);
-        _polOutW = ReadVec(d / 2);
-        _polOutB = ReadVec(1)[0];
+        _polOutW = ReadVec(PolicyHeadCount * (d / 2));
+        _polOutB = ReadVec(PolicyHeadCount);
 
         _wdlHidW = ReadVec(d * 3 * d); _wdlHidB = ReadVec(d);
         _wdlOutW = ReadVec(3 * d); _wdlOutB = ReadVec(3);
@@ -543,17 +585,24 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
     public Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output)
     {
         var res = new OmegaPrediction[batch.Count];
-        if (batch.Count >= 16)
+        if (batch.Count >= 2)
             Parallel.For(0, batch.Count, i => res[i] = Evaluate(batch[i], output));
-        else
-            for (int i = 0; i < batch.Count; i++)
-                res[i] = Evaluate(batch[i], output);
+        else if (batch.Count == 1)
+            res[0] = Evaluate(batch[0], output);
         return Task.FromResult(res);
     }
 
-    public OmegaPrediction Evaluate(in EncodedObservation obs) => Evaluate(obs, OmegaOutput.Full);
+    public OmegaPrediction Evaluate(in EncodedObservation obs) => Evaluate(obs, OmegaOutput.Full, -1);
 
-    public OmegaPrediction Evaluate(in EncodedObservation obs, OmegaOutput output)
+    public OmegaPrediction Evaluate(in EncodedObservation obs, OmegaOutput output) => Evaluate(obs, output, -1);
+
+    public OmegaPrediction EvaluateWithHead(in EncodedObservation obs, OmegaOutput output, int headIdx)
+        => Evaluate(obs, output, headIdx);
+
+    public Task<OmegaPrediction> EvaluateWithHeadAsync(EncodedObservation obs, OmegaOutput output, int headIdx)
+        => Task.FromResult(Evaluate(obs, output, headIdx));
+
+    public OmegaPrediction Evaluate(in EncodedObservation obs, OmegaOutput output, int headIdx)
     {
         using var timing = OmegaTiming.Begin("simd-inference");
         var sc = _scratch.Value!;
@@ -1193,8 +1242,26 @@ internal sealed class NativeSimdInferencer : IOmegaInferencer
                 if (!obs.LegalActionMask[a]) { polLogits[a] = -1e9f; continue; }
                 var jSpan = sc.JointActs.AsSpan(a * d, d);
                 LinearSiLU(_polHidW, _polHidB, jSpan, sc.PolHid, halfD, d);
-                float rawLogit = SimdOps.Dot(sc.PolHid, _polOutW) + _polOutB;
-                polLogits[a] = 30f * MathF.Tanh(rawLogit / 30f);
+                if (headIdx >= 0 && headIdx < PolicyHeadCount)
+                {
+                    float rawLogit = SimdOps.Dot(sc.PolHid, _polOutW.AsSpan(headIdx * halfD, halfD)) + _polOutB[headIdx];
+                    polLogits[a] = 30f * MathF.Tanh(rawLogit / 30f);
+                }
+                else if (PolicyHeadCount == 1)
+                {
+                    float rawLogit = SimdOps.Dot(sc.PolHid, _polOutW) + _polOutB[0];
+                    polLogits[a] = 30f * MathF.Tanh(rawLogit / 30f);
+                }
+                else
+                {
+                    float sumLogit = 0f;
+                    for (int k = 0; k < PolicyHeadCount; k++)
+                    {
+                        float rawLogit = SimdOps.Dot(sc.PolHid, _polOutW.AsSpan(k * halfD, halfD)) + _polOutB[k];
+                        sumLogit += 30f * MathF.Tanh(rawLogit / 30f);
+                    }
+                    polLogits[a] = sumLogit / PolicyHeadCount;
+                }
             }
         }
 
@@ -2526,6 +2593,13 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
     private string _sharedDirectory;
     internal bool HasFixedCudaPolicyShape => !_allowCuda || _fixedPolicyBatch > 0 || _fixedInferenceBatch > 0;
     public int NumCards => _simdFast.NumCards;
+    public int PolicyHeadCount => _simdFast.PolicyHeadCount;
+    public OmegaPrediction EvaluateWithHead(in EncodedObservation obs, OmegaOutput output, int headIdx)
+        => (headIdx >= 0 && _simdFast.PolicyHeadCount > 1) ? _simdFast.Evaluate(obs, output, headIdx) : Evaluate(obs);
+    public Task<OmegaPrediction> EvaluateWithHeadAsync(EncodedObservation obs, OmegaOutput output, int headIdx)
+        => (headIdx >= 0 && _simdFast.PolicyHeadCount > 1)
+            ? Task.FromResult(_simdFast.Evaluate(obs, output, headIdx))
+            : EvaluateAsync(obs, output);
     public string WeightFingerprint { get; }
     public string BackendName => _cudaClient != null
         ? $"Hybrid(CUDA-{(_requireCuda ? "FP32" : "FP16")}:{_port},graphs={_cudaGraphs} + {_simdFast.BackendName})"

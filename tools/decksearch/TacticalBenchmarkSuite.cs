@@ -296,13 +296,13 @@ internal static class TacticalBenchmarkSuite
         return new(startPlayer, runner.Winner(), steps.ToArray());
     }
 
-    private static (BattleState State, MatchRunner Runner, ConstructedDeck DeckHint) CreateScenario(
+    internal static (BattleState State, MatchRunner Runner, ConstructedDeck DeckHint) CreateScenario(
         CardPoolRuntime pool, CardPool view, string clan0, string clan1,
         int turn, int pp, int maxPp, int ownLife, int foeLife, int ep, int sep,
         int activePlayer = 0, int firstPlayer = 0,
-        (int CardId, int Count)[] deckHintCards = null)
+        (int CardId, int Count)[] deckHintCards = null, int seed = 12345)
     {
-        var state = pool.CreateBattleState(12345, view, loadInstalledContent: false, captureBattleLogs: false);
+        var state = pool.CreateBattleState(seed, view, loadInstalledContent: false, captureBattleLogs: false);
         var runner = new MatchRunner(state);
 
         int filler0 = pool.AllCards.Values.First(c => !c.IsToken && c.Clan.Name == clan0 && c.Kind == CardKind.Follower).CardId;
