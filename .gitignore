@@ -57,7 +57,7 @@ colab_token*
 # live_monitor/ 下 page.html、server.cjs 是已跟踪源码，只挡两个启动脚本。
 tools/reshadow_omega/live_monitor/start.ps1
 tools/reshadow_omega/live_monitor/start.cmd
-# cloud/ 下 51 个一次性运维脚本与 runbook，写死 root@84.50.156.117 / root@119.69.211.188；无已跟踪文件。
+# cloud/ 下 51 个一次性运维脚本与 runbook，写死 root@<云主机> 与 SSH 端口；无已跟踪文件。
 tools/reshadow_omega/cloud/
 # 两份会话日志含云主机 IP 与 SSH 端口（其余带日期日志无敏感内容，不挡）。
 docs/HANDOFF_TRAINING_20261209.md
