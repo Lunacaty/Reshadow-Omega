@@ -295,6 +295,7 @@ internal sealed class PublicHandTracker(int viewerPlayerId)
     /// <summary>每次主阶段观测前同步公开增量事件与手牌槽位。</summary>
     public void Sync(BattleState state, bool midAbilityPending = false)
     {
+        if (!_mulliganRecorded) return;
         var foeState = state.Players[_foe];
         int foeTurn = state.PlayerTurnNumber(_foe);
 
