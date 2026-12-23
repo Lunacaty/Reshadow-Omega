@@ -13,9 +13,13 @@
 # 放行：模型系统源码（Python + C# DeckSearch/Omega）与文档
 !.gitignore
 !/README.md
+!/README.zh-CN.md
 !/tools/
 /tools/*
 !/tools/reshadow_omega/
+!/tools/reshadow_v8/
+!/tools/reshadow_v9/
+!/tools/reshadow_v10/
 !/tools/decksearch/
 !/docs/
 
@@ -59,9 +63,16 @@ tools/reshadow_omega/live_monitor/start.ps1
 tools/reshadow_omega/live_monitor/start.cmd
 # cloud/ 下 51 个一次性运维脚本与 runbook，写死 root@<云主机> 与 SSH 端口；无已跟踪文件。
 tools/reshadow_omega/cloud/
-# 两份会话日志含云主机 IP 与 SSH 端口（其余带日期日志无敏感内容，不挡）。
+tools/reshadow_omega/cloud_scripts/
+# 含云主机 IP、SSH 端口或本地绝对路径的交接/运维日志，禁止入库。
 docs/HANDOFF_TRAINING_20261209.md
 docs/cloud_training_handoff.md
+docs/*HANDOFF*
+docs/*CLOUD*
+docs/V10交接文档*
+docs/RESHADOW_V9_LOG.md
+docs/RESHADOW_V10_EMPIRICAL_REPORT_FOR_GPT_20261217.md
+docs/RESHADOW_V9_AST_WINCON_PROTOTYPE_20261215.md
 
 # 编辑器与系统杂物
 .vs/

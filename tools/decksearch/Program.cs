@@ -9,7 +9,10 @@ internal static class Program
     {
         try
         {
+            if (args is ["--named-deck-regression"]) return NamedDeckShuffleRegression.Run(Stage1SelfTest.FindGameRoot());
             if (args.Length > 0 && args[0] == "--web") return Dashboard.Start(args[1..]);
+            if (args.Length > 0 && args[0].StartsWith("--v8-", StringComparison.Ordinal))
+                return V8.V8Cli.Run(args);
             if (args is ["--omega-contract-test"])
                 return Omega.OmegaContractChecks.Run();
             if (args is ["--omega-verify-replay", var actionReplay])
@@ -175,6 +178,11 @@ internal static class Program
             }
             if (args is ["--verify-phase0-rules"]) return Phase0RuleVerifier.Run();
             if (args is ["--verify-phase1-gates"]) return Phase1GateVerifier.Run();
+            if (args.Length > 0 && args[0].StartsWith("--v10-", StringComparison.Ordinal)) return V10.V10Live.Run(args);
+            if (args is ["--v9-solver-selftest"]) return V9.V9SolverSelfTest.Run();
+            if (args is ["--v9-contract-test"]) return V9.V9ContractTest.Run();
+            if (args.Length >= 1 && args[0] == "--v9-export-rules") return V9.V9WaveServer.RunExportRules(args);
+            if (args.Length >= 1 && args[0] == "--v9-wave") return V9.V9WaveServer.RunWave(args);
             if (args is ["--omega-specialty-acceptance", var specialtyModel, var specialtyBank, var specialtyReport, var specialtyBudget])
                 return OmegaSpecialtyAcceptance.Run(specialtyModel, specialtyBank, specialtyReport, int.Parse(specialtyBudget));
             if (args is ["--omega-specialty-acceptance", var terminalModel, var terminalBank, var terminalReport, var terminalBudget, "--terminal-search"])
@@ -230,6 +238,52 @@ internal static class Program
                 int workers = args.Length >= 8 && int.TryParse(args[7], out int w) ? w : 8;
                 string outJson = args.Length >= 9 ? args[8] : null;
                 return Omega.OmegaTrainingPipeline.RunMatchupAudit(rnetA, rnetB, deckA, deckB, games, sims, workers, outJson);
+            }
+            if (args.Length >= 2 && args[0] == "--omega-dummy-bench")
+            {
+                string rnet = args[1];
+                int gamesPerPair = args.Length >= 3 && int.TryParse(args[2], out int g) ? g : 8;
+                int sims = args.Length >= 4 && int.TryParse(args[3], out int s) ? s : 0;
+                int workers = args.Length >= 5 && int.TryParse(args[4], out int w) ? w : 8;
+                string outJson = args.Length >= 6 ? args[5] : null;
+                return Omega.ArchetypeDummyEngine.RunDummyBench(rnet, gamesPerPair, sims, workers, outJson);
+            }
+            if (args.Length >= 2 && args[0] == "--omega-branching-probe")
+            {
+                string rnet = args[1];
+                int maxTurns = args.Length >= 3 && int.TryParse(args[2], out int mt) ? mt : 8;
+                int nodeCap = args.Length >= 4 && int.TryParse(args[3], out int nc) ? nc : 5000;
+                string outJson = args.Length >= 5 ? args[4] : null;
+                return Omega.BranchingFactorProbe.Run(rnet, maxTurns, nodeCap, outJson);
+            }
+            if (args.Length >= 2 && args[0] == "--go-explore-diag")
+            {
+                string rnet = args[1];
+                int gamesPerMatchup = args.Length >= 3 && int.TryParse(args[2], out int gm) ? gm : 32;
+                int workers = args.Length >= 4 && int.TryParse(args[3], out int w) ? w : 8;
+                string outJson = args.Length >= 5 ? args[4] : null;
+                return Omega.GoExploreMidgameDiag.Run(rnet, gamesPerMatchup, workers, outJson);
+            }
+            if (args.Length >= 2 && args[0] == "--v7-stitch-exp")
+            {
+                string rnet = args[1];
+                int trainGames = args.Length >= 3 && int.TryParse(args[2], out int tg) ? tg : 120;
+                int evalRoots = args.Length >= 4 && int.TryParse(args[3], out int er) ? er : 48;
+                int workers = args.Length >= 5 && int.TryParse(args[4], out int w) ? w : 10;
+                string outJson = args.Length >= 6 ? args[5] : null;
+                return Omega.V7GoalStitchExperiment.Run(rnet, trainGames, evalRoots, workers, outJson);
+            }
+            if (args.Length >= 2 && args[0] == "--mine-worldlines")
+            {
+                string rnet = args[1];
+                int numRoots = args.Length >= 3 && int.TryParse(args[2], out int nr) ? nr : 64;
+                int beamWidth = args.Length >= 4 && int.TryParse(args[3], out int bw) ? bw : 8;
+                int horizonTurns = args.Length >= 5 && int.TryParse(args[4], out int ht) ? ht : 10;
+                string outOtraj = args.Length >= 6 ? args[5] : null;
+                int workers = args.Length >= 7 && int.TryParse(args[6], out int mw) ? mw : 8;
+                int seedOffset = args.Length >= 8 && int.TryParse(args[7], out int so) ? so : 0;
+                int oppBeam = args.Length >= 9 && int.TryParse(args[8], out int ob) ? ob : 3;
+                return Omega.WorldlineMiner.Run(rnet, numRoots, beamWidth, horizonTurns, outOtraj, workers, seedOffset, oppBeam);
             }
             if (args.Length >= 2 && args[0] == "--omega-deck-bench")
             {
