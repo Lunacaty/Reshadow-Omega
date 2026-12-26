@@ -39,6 +39,15 @@ public sealed class V9MatchWorld
     // search or policy. Shuffle at a legal opening boundary, not in mid-game.
     private sealed record TailDraw(int Seed,int Count0,int Count1);
     private TailDraw _tailDraw;
+    // Offline V12 sensitivity analysis only. Reuses the same post-mulligan
+    // chance boundary as ReplayTogether. Never change a running game's deck.
+    internal void SetOpeningTailForPricing(int seed,int count0,int count1)
+    {
+        if (MulliganCount!=0 || StepsTaken!=0 || _tailDraw!=null || seed<=0 ||
+            count0<0 || count1<0 || Math.Max(count0,count1)<2)
+            throw new InvalidOperationException("Invalid opening suffix experiment");
+        _tailDraw=new TailDraw(seed,count0,count1);
+    }
     private sealed record DeckChance(int Boundary,int Seed);
     private DeckChance _deckChance;
     internal void TraceBackplayDeckChance()
@@ -278,6 +287,26 @@ public sealed class V9MatchWorld
         clone._trackers[opp] = new V9SeatTracker(opp, null, _trackers[actor].Extended, exactTimeline: true);
         clone._handTrackers[opp] = new PublicHandTracker(opp);
         clone._handTrackers[actor].ResetEventCursor();
+        return clone;
+    }
+
+    /// <summary>
+    /// Exact read-only clone of the live match state (no hidden-zone resampling) used strictly
+    /// by post-hoc forensic auditors to verify whether a solver-found lethal path also succeeds
+    /// on the unmodified real world state. Never exposed to policies or live search.
+    /// </summary>
+    internal V9MatchWorld CloneExactForReadOnlyAudit(int seed)
+    {
+        int safeSeed = seed == 0 ? 1 : seed;
+        var exactState = State.CloneFastExact(safeSeed);
+        var attached = MatchRunner.AttachPlaying(exactState, Runner);
+        var clone = new V9MatchWorld(this, exactState, attached)
+        {
+            _liveEventCursor = exactState.EventLog.Count,
+            _livePostMulliganRecorded = _livePostMulliganRecorded,
+        };
+        clone._handTrackers[0].ResetEventCursor();
+        clone._handTrackers[1].ResetEventCursor();
         return clone;
     }
 

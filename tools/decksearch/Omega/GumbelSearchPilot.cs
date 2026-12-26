@@ -1417,7 +1417,23 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
         if (w == 1 - me) return new RolloutOutcome(0.0, me, null);
         if (w == -2) return new RolloutOutcome(0.5, me, null);
 
-        // 1. 继续推演己方本回合剩余连招（确定性 CRN rollout + 与敌方对称的立即斩杀与收尾直击）
+        // 1. 继续推演己方本回合剩余连招（升级吸收第 2 条：sims>=8 启用回合内同构去重 + 回合末叶子束评估，防止拆算 combo）
+        bool useMacroTurnBeam = EffectiveRootBudget >= 8
+            && Environment.GetEnvironmentVariable("OMEGA_TURN_BEAM_LEAF") != "0";
+        if (useMacroTurnBeam && simRunner.Phase == MatchPhase.Playing && simRunner.ActivePlayer == me)
+        {
+            var beamWinner = await RolloutMacroTurnToEndAsync(simRunner, simTracker, me, simSeed).ConfigureAwait(false);
+            if (beamWinner.ImmediateScore.HasValue)
+                return new RolloutOutcome(beamWinner.ImmediateScore.Value, me, null);
+            if (beamWinner.EndRunner != null)
+            {
+                simRunner = beamWinner.EndRunner;
+                simState = simRunner.State;
+                simTracker = beamWinner.EndTracker;
+            }
+        }
+        else
+        {
         int maxMySteps = EffectiveRootBudget >= 8 ? 10 : 6;
         int mySteps = 0;
         while (simRunner.Phase == MatchPhase.Playing && simRunner.ActivePlayer == me && mySteps++ < maxMySteps)
@@ -1491,6 +1507,7 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
                 await SettlePendingChoicesWithNetAsync(simRunner, null, simTracker, me).ConfigureAwait(false);
                 simTracker?.Sync(simState);
             }
+        }
         }
 
         w = simState.Winner();
@@ -2522,63 +2539,178 @@ internal sealed class GumbelSearchPilot : IAsyncTacticalAgent
     }
 
     private static long ComputeTurnStateHash(BattleState s, int me)
+        => TurnStateSignature.Compute64(s, me);
+
+    private async Task<(double? ImmediateScore, MatchRunner EndRunner, PublicHandTracker EndTracker)> RolloutMacroTurnToEndAsync(
+        MatchRunner startRunner,
+        PublicHandTracker startTracker,
+        int me,
+        int simSeed)
     {
-        // 232.md 维度3 P1 修复：升级为 64-bit FNV-1a 并覆盖 spellboost / ward / ManualEvolvedThisTurn / shadow / rally / earth_sigil
-        unchecked
+        const int beamWidth = 3;
+        const int maxMacroSteps = 8;
+        var visited = new HashSet<TurnStateKey128> { TurnStateSignature.Compute(startRunner.State, me) };
+        var frontier = new List<(MatchRunner Runner, PublicHandTracker Tracker, double PriorScore)>
         {
-            ulong h = 14695981039346656037UL;
-            void Mix(long v) { h ^= (ulong)v; h *= 1099511628211UL; }
-            var own = s.Players[me];
-            var foe = s.Players[1 - me];
-            var sbCounter = s.Schema.Counter("spellboost");
-            var xCounter = s.Schema.Counter("x");
-            var fuseCounter = s.Schema.Counter("fuse_count");
-            var wardKw = s.Schema.Keyword("ward");
-            var barrierKw = s.Schema.Keyword("barrier");
-            var stormKw = s.Schema.Keyword("storm");
-            var rushKw = s.Schema.Keyword("rush");
-            var ambushKw = s.Schema.Keyword("ambush");
-            var baneKw = s.Schema.Keyword("bane");
-            var cannotAtkKw = s.Schema.Keyword("cannot_attack");
-            var maxAtkKw = s.Schema.Keyword("max_attacks_per_turn");
-            Mix(own.Leader.Life);
-            Mix(foe.Leader.Life);
-            Mix(s.ReadCounter(me, s.Schema.Counter("pp")));
-            Mix(own.BonusPp);
-            Mix(s.ReadCounter(me, s.Schema.Counter("combo")));
-            Mix(s.ReadCounter(me, s.Schema.Counter("ep")));
-            Mix(s.ReadCounter(me, s.Schema.Counter("sep")));
-            Mix(s.ReadCounter(me, s.Schema.Counter("shadow")));
-            Mix(s.ReadCounter(me, s.Schema.Counter("rally")));
-            Mix(s.ReadCounter(me, s.Schema.Counter("earth_sigil")));
-            Mix(own.ManualEvolvedThisTurn ? 1 : 0);
-            Mix(own.ExArea.Count);
-            Mix(own.CrestArea.Count);
-            Mix(own.Deck.Count);
-            Mix(own.Cemetery.Count);
-            Mix(foe.ExArea.Count);
-            Mix(foe.CrestArea.Count);
-            Mix(foe.Deck.Count);
-            Mix(foe.Cemetery.Count);
-            foreach (var b in own.Board)
+            (startRunner, startTracker, 0.0)
+        };
+        var endTurnStates = new List<(MatchRunner Runner, PublicHandTracker Tracker)>(8);
+        var seenEndTurn = new HashSet<TurnStateKey128>();
+
+        for (int step = 0; step < maxMacroSteps && frontier.Count > 0; step++)
+        {
+            var nextCandidates = new List<(MatchRunner Runner, PublicHandTracker Tracker, double PriorScore)>(frontier.Count * 3);
+            foreach (var item in frontier)
             {
-                int kwBits = (b.IsEvolved ? 1 : 0) | (b.IsSuperEvolved ? 2 : 0) | (s.HasEffectiveKeyword(b, wardKw) ? 4 : 0)
-                    | (s.HasEffectiveKeyword(b, stormKw) ? 8 : 0) | (s.HasEffectiveKeyword(b, rushKw) ? 16 : 0)
-                    | (s.HasEffectiveKeyword(b, ambushKw) ? 32 : 0) | (s.HasEffectiveKeyword(b, barrierKw) ? 64 : 0)
-                    | (s.HasEffectiveKeyword(b, baneKw) ? 128 : 0) | (s.HasEffectiveKeyword(b, cannotAtkKw) ? 256 : 0);
-                int maxAtk = b.KeywordValues.TryGetValue(maxAtkKw, out int ma) ? ma : 1;
-                Mix(((long)(b.Def?.CardId ?? 0) << 24) ^ ((long)b.Attack << 16) ^ ((long)b.Life << 10) ^ (b.AttacksThisTurn << 6) ^ (maxAtk << 3) ^ b.EnteredTurn);
-                Mix(kwBits);
+                if (item.Runner.PendingChoice != null)
+                {
+                    await SettlePendingChoicesWithNetAsync(item.Runner, null, item.Tracker, me).ConfigureAwait(false);
+                    item.Tracker?.Sync(item.Runner.State);
+                }
+                int w = item.Runner.State.Winner();
+                if (w == me) return (1.0, null, null);
+                if (w == 1 - me) return (0.0, null, null);
+                if (item.Runner.Phase != MatchPhase.Playing || item.Runner.ActivePlayer != me)
+                {
+                    var ek = TurnStateSignature.Compute(item.Runner.State, me);
+                    if (seenEndTurn.Add(ek))
+                        endTurnStates.Add((item.Runner, item.Tracker));
+                    continue;
+                }
+
+                var acts = Arena.SmartLegalActions(item.Runner, capForFixedPolicy: false);
+                if (acts.Count == 0) continue;
+
+                var boardKill = TrySelectImmediateBoardLethalAction(item.Runner.State, acts, defender: 1 - me);
+                if (boardKill != null)
+                {
+                    var kState = item.Runner.State.CloneFastExact(Seeds.Combine(simSeed, 500 + step));
+                    var kRunner = MatchRunner.AttachPlaying(kState, item.Runner);
+                    var kTracker = item.Tracker?.CloneForRollout();
+                    var kAct = Arena.SmartLegalActions(kRunner, capForFixedPolicy: false).FirstOrDefault(a => ActionKey.From(a) == ActionKey.From(boardKill));
+                    if (kAct != null && kRunner.Execute(kAct))
+                    {
+                        await SettlePendingChoicesWithNetAsync(kRunner, null, kTracker, me).ConfigureAwait(false);
+                        kTracker?.Sync(kState);
+                        if (kState.Winner() == me) return (1.0, null, null);
+                        var ks = TurnStateSignature.Compute(kState, me);
+                        if (visited.Add(ks))
+                            nextCandidates.Add((kRunner, kTracker, item.PriorScore + 5.0));
+                    }
+                    continue;
+                }
+
+                var subObs = _encoder.EncodeFullMainPhase(item.Runner, acts, me, item.Tracker, _maskedZeroShotCardIds);
+                var subPred = await _inferencer.EvaluateAsync(subObs, OmegaOutput.Policy).ConfigureAwait(false);
+                int topK = Math.Min(3, subObs.ActionCount);
+                var ranked = Enumerable.Range(0, subObs.ActionCount)
+                    .OrderByDescending(i => subPred.PolicyLogits[i])
+                    .Take(topK)
+                    .ToArray();
+
+                for (int ri = 0; ri < ranked.Length; ri++)
+                {
+                    int aIdx = ranked[ri];
+                    var chosen = acts[aIdx];
+                    double priorDelta = subPred.PolicyLogits[aIdx];
+                    if (chosen.Kind == PlayerActionKind.EndTurn)
+                    {
+                        var eState = item.Runner.State.CloneFastExact(Seeds.Combine(simSeed, 700 + step * 16 + ri));
+                        var eRunner = MatchRunner.AttachPlaying(eState, item.Runner);
+                        var eTracker = item.Tracker?.CloneForRollout();
+                        await FlushFreeFaceAttacksAsync(eRunner, me, eTracker, me).ConfigureAwait(false);
+                        if (eState.Winner() == me) return (1.0, null, null);
+                        if (eState.Winner() == 1 - me) continue;
+                        var realEnd = eRunner.GetLegalActions().FirstOrDefault(a => a.Kind == PlayerActionKind.EndTurn);
+                        if (realEnd != null && eRunner.Execute(realEnd))
+                        {
+                            await SettlePendingChoicesWithNetAsync(eRunner, null, eTracker, me).ConfigureAwait(false);
+                            eTracker?.Sync(eState);
+                            if (eState.Winner() == me) return (1.0, null, null);
+                            var ek = TurnStateSignature.Compute(eState, me);
+                            if (seenEndTurn.Add(ek))
+                                endTurnStates.Add((eRunner, eTracker));
+                        }
+                        continue;
+                    }
+
+                    var cState = item.Runner.State.CloneFastExact(Seeds.Combine(simSeed, 900 + step * 16 + ri));
+                    var cRunner = MatchRunner.AttachPlaying(cState, item.Runner);
+                    var cTracker = item.Tracker?.CloneForRollout();
+                    var cAct = Arena.SmartLegalActions(cRunner, capForFixedPolicy: false).FirstOrDefault(a => ActionKey.From(a) == ActionKey.From(chosen));
+                    if (cAct == null || !cRunner.Execute(cAct)) continue;
+                    await SettlePendingChoicesWithNetAsync(cRunner, null, cTracker, me).ConfigureAwait(false);
+                    cTracker?.Sync(cState);
+                    int cw = cState.Winner();
+                    if (cw == me) return (1.0, null, null);
+                    if (cw == 1 - me) continue;
+
+                    if (cRunner.Phase != MatchPhase.Playing || cRunner.ActivePlayer != me)
+                    {
+                        var ek = TurnStateSignature.Compute(cState, me);
+                        if (seenEndTurn.Add(ek))
+                            endTurnStates.Add((cRunner, cTracker));
+                    }
+                    else
+                    {
+                        var sig = TurnStateSignature.Compute(cState, me);
+                        if (visited.Add(sig))
+                            nextCandidates.Add((cRunner, cTracker, item.PriorScore + priorDelta));
+                    }
+                }
             }
-            foreach (var b in foe.Board)
-                Mix(((long)(b.Def?.CardId ?? 0) << 20) ^ (b.Attack << 12) ^ (b.Life << 6) ^ (s.HasEffectiveKeyword(b, barrierKw) ? 1 : 0) ^ (s.HasEffectiveKeyword(b, wardKw) ? 2 : 0));
-            foreach (var hCard in own.Hand.OrderBy(x => x.Def?.CardId ?? 0).ThenBy(x => s.EffectiveCost(x)))
-            {
-                Mix(((long)(hCard.Def?.CardId ?? 0) << 20) ^ (s.EffectiveCost(hCard) << 12) ^ (hCard.Attack << 6) ^ hCard.Life);
-                Mix((s.ReadEntityCounter(hCard, sbCounter) << 12) ^ (s.ReadEntityCounter(hCard, xCounter) << 6) ^ s.ReadEntityCounter(hCard, fuseCounter));
-            }
-            return (long)h;
+
+            frontier = nextCandidates
+                .OrderByDescending(c => c.PriorScore)
+                .Take(beamWidth)
+                .ToList();
         }
+
+        // Flush remaining frontier nodes to EndTurn
+        foreach (var rem in frontier)
+        {
+            if (rem.Runner.Phase == MatchPhase.Playing && rem.Runner.ActivePlayer == me && !rem.Runner.IsWaitingForInput)
+            {
+                await FlushFreeFaceAttacksAsync(rem.Runner, me, rem.Tracker, me).ConfigureAwait(false);
+                if (rem.Runner.State.Winner() == me) return (1.0, null, null);
+                var realEnd = rem.Runner.GetLegalActions().FirstOrDefault(a => a.Kind == PlayerActionKind.EndTurn);
+                if (realEnd != null && rem.Runner.Execute(realEnd))
+                {
+                    await SettlePendingChoicesWithNetAsync(rem.Runner, null, rem.Tracker, me).ConfigureAwait(false);
+                    rem.Tracker?.Sync(rem.Runner.State);
+                }
+            }
+            if (rem.Runner.State.Winner() == me) return (1.0, null, null);
+            var ek = TurnStateSignature.Compute(rem.Runner.State, me);
+            if (seenEndTurn.Add(ek))
+                endTurnStates.Add((rem.Runner, rem.Tracker));
+        }
+
+        if (endTurnStates.Count == 0)
+            return (null, startRunner, startTracker);
+        if (endTurnStates.Count == 1)
+            return (null, endTurnStates[0].Runner, endTurnStates[0].Tracker);
+
+        var evalObs = new List<EncodedObservation>(endTurnStates.Count);
+        foreach (var (er, et) in endTurnStates)
+        {
+            int active = er.ActivePlayer;
+            evalObs.Add(_encoder.EncodeStateOnly(er, active, active == me ? et : null, _maskedZeroShotCardIds));
+        }
+        var preds = await _inferencer.EvaluateBatchAsync(evalObs, OmegaOutput.Value).ConfigureAwait(false);
+        int bestIdx = 0;
+        double bestVal = double.NegativeInfinity;
+        for (int i = 0; i < endTurnStates.Count; i++)
+        {
+            int w = endTurnStates[i].Runner.State.Winner();
+            double v = w == me ? 1.0 : w == 1 - me ? 0.0 : (endTurnStates[i].Runner.ActivePlayer == me ? preds[i].WinScore : 1.0 - preds[i].WinScore);
+            if (v > bestVal)
+            {
+                bestVal = v;
+                bestIdx = i;
+            }
+        }
+        return (null, endTurnStates[bestIdx].Runner, endTurnStates[bestIdx].Tracker);
     }
 
     /// <summary>按组合内容派生稳定哈希：同一组合恒定得同一值，内容不同则几乎必然不同。</summary>

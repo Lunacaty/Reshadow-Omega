@@ -68,7 +68,7 @@ internal sealed class HeadScopedInferencer(IOmegaInferencer inner, int headIdx) 
     public OmegaPrediction[] EvaluateBatch(IReadOnlyList<EncodedObservation> batch)
     {
         var res = new OmegaPrediction[batch.Count];
-        for (int i = 0; i < batch.Count; i++) res[i] = inner.EvaluateWithHead(batch[i], OmegaOutput.Full, HeadIdx);
+        res = inner.EvaluateBatchWithHeadAsync(batch, OmegaOutput.Full, HeadIdx).GetAwaiter().GetResult();
         return res;
     }
     public Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs) => inner.EvaluateWithHeadAsync(obs, OmegaOutput.Full, HeadIdx);
@@ -77,6 +77,7 @@ internal sealed class HeadScopedInferencer(IOmegaInferencer inner, int headIdx) 
     public Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output) => inner.EvaluateBatchWithHeadAsync(batch, output, HeadIdx);
     public OmegaPrediction EvaluateWithHead(in EncodedObservation obs, OmegaOutput output, int h) => inner.EvaluateWithHead(obs, output, h);
     public Task<OmegaPrediction> EvaluateWithHeadAsync(EncodedObservation obs, OmegaOutput output, int h) => inner.EvaluateWithHeadAsync(obs, output, h);
+    public Task<OmegaPrediction[]> EvaluateBatchWithHeadAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output, int h) => inner.EvaluateBatchWithHeadAsync(batch, output, h);
     public void Dispose() { }
 }
 
@@ -1854,8 +1855,8 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
         public void Fail(Exception ex) => Tcs.TrySetException(ex);
     }
     private readonly record struct Request(EncodedObservation Obs, OmegaOutput Output, byte Model,
-        TaskCompletionSource<OmegaPrediction> Tcs, BatchGroup Group = null, int GroupIndex = 0);
-    private readonly record struct Route(OmegaOutput Output, byte Model, int Width, bool HasOverride = false);
+        TaskCompletionSource<OmegaPrediction> Tcs, BatchGroup Group = null, int GroupIndex = 0, int HeadIdx = -1);
+    private readonly record struct Route(OmegaOutput Output, byte Model, int Width, bool HasOverride = false, int HeadIdx = -1);
     private Channel<Request> _channel;
     private sealed record Batch(Route Key, IReadOnlyList<EncodedObservation> Observations,
         List<Request> Requests = null, TaskCompletionSource<OmegaPrediction[]> Completion = null);
@@ -1872,8 +1873,9 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
     internal long ReservedPayloadByteLimit { get; }
     internal int PeakInFlight => Volatile.Read(ref _peakInFlight);
 
+    private readonly int _policyHeadCount;
     public CudaTcpBatchClient(string host, int port, int numCards, int maxBatch = 128, double batchWaitUs = 250,
-        int maxInFlight = 0, long maxPayloadBytes = 64 * 1024 * 1024, int pipelines = 1, string sharedDirectory = null)
+        int maxInFlight = 0, long maxPayloadBytes = 64 * 1024 * 1024, int pipelines = 1, string sharedDirectory = null, int policyHeadCount = 1)
     {
         if (maxBatch is < 1 or > 128 || numCards < 1 || batchWaitUs < 0 || maxInFlight < 0)
             throw new ArgumentException("Invalid CUDA broker limits.");
@@ -1884,6 +1886,7 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
         _batchWaitUs = batchWaitUs;
         _pipelines = Math.Clamp(pipelines, 1, 8);
         _sharedDirectory = sharedDirectory;
+        _policyHeadCount = Math.Max(1, policyHeadCount);
         // Reserve the largest wire contract, even for reduced-output requests.
         long payloadPerRequest = ReservationPerRequest(numCards);
         if (maxPayloadBytes < payloadPerRequest) throw new ArgumentException("CUDA byte budget cannot hold one request.");
@@ -1943,7 +1946,7 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
         throw new ObjectDisposedException(nameof(CudaTcpBatchClient));
     }
 
-    internal async Task<OmegaPrediction> SubmitAsync(EncodedObservation obs, OmegaOutput output = OmegaOutput.Full, byte model = 0)
+    internal async Task<OmegaPrediction> SubmitAsync(EncodedObservation obs, OmegaOutput output = OmegaOutput.Full, byte model = 0, int headIdx = -1)
     {
         using var submission = BeginSubmission();
         if (output != OmegaOutput.Value && obs.ActionCount > MaxCudaActions)
@@ -1959,7 +1962,8 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
         _pending.TryAdd(tcs, 0);
         try
         {
-            await _channel.Writer.WriteAsync(new Request(obs, output, model, tcs), _cts.Token).ConfigureAwait(false);
+            int normalizedHead = (output == OmegaOutput.Value || headIdx < 0) ? -1 : headIdx;
+            await _channel.Writer.WriteAsync(new Request(obs, output, model, tcs, HeadIdx: normalizedHead), _cts.Token).ConfigureAwait(false);
             return await tcs.Task.ConfigureAwait(false);
         }
         finally
@@ -1977,13 +1981,17 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
     public Task<OmegaPrediction> EvaluateAsync(EncodedObservation obs, OmegaOutput output) => SubmitAsync(obs, output);
     public Task<OmegaPrediction[]> EvaluateBatchAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output)
         => SubmitBatchAsync(batch, output, 0);
+    public Task<OmegaPrediction> EvaluateWithHeadAsync(EncodedObservation obs, OmegaOutput output, int headIdx)
+        => SubmitAsync(obs, output, 0, headIdx);
+    public Task<OmegaPrediction[]> EvaluateBatchWithHeadAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output, int headIdx)
+        => SubmitBatchAsync(batch, output, 0, headIdx);
 
     internal async Task<OmegaPrediction[]> SubmitBatchAsync(
-        IReadOnlyList<EncodedObservation> batch, OmegaOutput output, byte model)
+        IReadOnlyList<EncodedObservation> batch, OmegaOutput output, byte model, int headIdx = -1)
     {
         if (batch.Count == 0) return [];
         using var submission = BeginSubmission();
-        if (batch.Count == 1) return [await SubmitAsync(batch[0], output, model).ConfigureAwait(false)];
+        if (batch.Count == 1) return [await SubmitAsync(batch[0], output, model, (output == OmegaOutput.Value || headIdx < 0) ? -1 : headIdx).ConfigureAwait(false)];
         if (output != OmegaOutput.Value && batch.Any(obs => obs.ActionCount > MaxCudaActions))
             throw new ArgumentOutOfRangeException(nameof(batch), $"CUDA action width cannot exceed {MaxCudaActions}.");
         EnsureWorkerStarted();
@@ -2013,7 +2021,7 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
                 do { peak = Volatile.Read(ref _peakInFlight); }
                 while (active > peak && Interlocked.CompareExchange(ref _peakInFlight, active, peak) != peak);
                 for (int i = 0; i < count; i++)
-                    await _channel.Writer.WriteAsync(new Request(batch[i], output, model, null, group, i), _cts.Token).ConfigureAwait(false);
+                    await _channel.Writer.WriteAsync(new Request(batch[i], output, model, null, group, i, (output == OmegaOutput.Value || headIdx < 0) ? -1 : headIdx), _cts.Token).ConfigureAwait(false);
                 return await group.Tcs.Task.WaitAsync(_cts.Token).ConfigureAwait(false);
             }
             finally
@@ -2056,7 +2064,7 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
                         int peak;
                         do { peak = Volatile.Read(ref _peakInFlight); }
                         while (active > peak && Interlocked.CompareExchange(ref _peakInFlight, active, peak) != peak);
-                        var job = new Batch(new Route(output, model, widthKey, hasOverrideKey), observations, Completion: completion);
+                        var job = new Batch(new Route(output, model, widthKey, hasOverrideKey, (output == OmegaOutput.Value || headIdx < 0) ? -1 : headIdx), observations, Completion: completion);
                         await _batches.Writer.WriteAsync(job, _cts.Token).ConfigureAwait(false);
                         var predictions = await completion.Task.WaitAsync(_cts.Token).ConfigureAwait(false);
                         for (int i = 0; i < idxChunk.Length; i++) result[idxChunk[i]] = predictions[i];
@@ -2122,7 +2130,7 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
                 {
                     var key = new Route(request.Output, request.Model, request.Output == OmegaOutput.Value
                         ? OmegaEncoder.MaxActions : ActionWidth(request.Obs.ActionCount),
-                        request.Obs.OverrideDeckPosterior != null);
+                        request.Obs.OverrideDeckPosterior != null, (request.HeadIdx >= 0 && _policyHeadCount > 1 && request.Output != OmegaOutput.Value && ActionWidth(request.Obs.ActionCount) <= 512) ? -2 : request.HeadIdx);
                     if (!buckets.TryGetValue(key, out var bucket))
                     {
                         long deadline = Stopwatch.GetTimestamp() + waitTicks;
@@ -2301,8 +2309,15 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
                         OmegaPrediction[] preds;
                         try
                         {
+                            int[] chunkHeads = null;
+                            if (key.HeadIdx == -2 && batch.Requests != null)
+                            {
+                                chunkHeads = new int[len];
+                                for (int i = 0; i < len; i++) chunkHeads[i] = batch.Requests[offset + i].HeadIdx;
+                            }
                             preds = await SendBatchOverStreamAsync(stream!, chunk, NumCards, key.Output, key.Width,
-                                key.Model, shared, ioTimeout.Token).ConfigureAwait(false);
+                                key.Model, shared, ioTimeout.Token, key.HeadIdx, _policyHeadCount, chunkHeads).ConfigureAwait(false);
+
                         }
                         finally
                         {
@@ -2363,7 +2378,7 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
 
     private static async Task<OmegaPrediction[]> SendBatchOverStreamAsync(
         NetworkStream stream, IReadOnlyList<EncodedObservation> batch, int numCards, OmegaOutput output, int maxAct,
-        byte model, OmegaSharedPayload shared, CancellationToken ioCt)
+        byte model, OmegaSharedPayload shared, CancellationToken ioCt, int headIdx = -1, int policyHeadCount = 1, int[] itemHeads = null)
     {
         using var timing = OmegaTiming.Begin("cuda-socket", batch.Count);
         OmegaTiming.Batch(batch.Count);
@@ -2378,35 +2393,39 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
             + 2 * numCards + 1;
         if (output != OmegaOutput.Value)
             itemBytes += (wide ? 0 : 1) + 4 * maxAct + maxAct * OmegaEncoder.ActionFeatureDim * sizeof(float);
-        int headerBytes = (hasOverride || model != 0) ? 21 : wide ? 20 : 12;
+        bool allHeads = headIdx == -2 && policyHeadCount > 1 && output != OmegaOutput.Value;
+        int normalizedHead = allHeads ? -2 : (output == OmegaOutput.Value || headIdx < 0) ? -1 : headIdx;
+        int headerBytes = (hasOverride || model != 0 || normalizedHead >= 0 || allHeads) ? 21 : wide ? 20 : 12;
         int overrideBytes = hasOverride ? b * numCards * sizeof(float) : 0;
         int payloadBytes = b * itemBytes + overrideBytes;
         int reqTotalBytes = headerBytes + payloadBytes;
+        int polSpan = allHeads ? maxAct * policyHeadCount : maxAct;
         int respFloatsPerItem = output == OmegaOutput.Value ? 3
-            : output == OmegaOutput.Policy ? maxAct
-            : output == OmegaOutput.PolicyValue ? 3 + maxAct
-            : 3 + maxAct + numCards + 2 * maxTok;
+            : output == OmegaOutput.Policy ? polSpan
+            : output == OmegaOutput.PolicyValue ? 3 + polSpan
+            : 3 + polSpan + numCards + 2 * maxTok;
         int totalBytes = 4 + b * respFloatsPerItem * sizeof(float);
 
         if (shared != null)
         {
-            PackBatchHeader(shared.Header.AsSpan(0, headerBytes), b, numCards, maxAct, output, model, hasOverride);
+            PackBatchHeader(shared.Header.AsSpan(0, headerBytes), b, numCards, maxAct, output, model, hasOverride, normalizedHead);
             shared.WriteRequest(payloadBytes, (batch, b, numCards, maxTok, maxAct, output, hasOverride),
                 static (payload, st) => PackBatchPayload(payload, st.batch, st.b, st.numCards, st.maxTok, st.maxAct, st.output, st.hasOverride));
             await shared.SignalAsync(stream, headerBytes, totalBytes, ioCt).ConfigureAwait(false);
-            return shared.ReadResponse(totalBytes, (totalBytes, batch, b, numCards, maxTok, maxAct, respFloatsPerItem, output),
-                static (response, st) => UnpackBatchResponse(response, st.totalBytes, st.batch, st.b, st.numCards, st.maxTok, st.maxAct, st.respFloatsPerItem, st.output));
+            return shared.ReadResponse(totalBytes, (totalBytes, batch, b, numCards, maxTok, maxAct, polSpan, respFloatsPerItem, output, itemHeads),
+                static (response, st) => UnpackBatchResponse(response, st.totalBytes, st.batch, st.b, st.numCards, st.maxTok, st.maxAct, st.polSpan, st.respFloatsPerItem, st.output, st.itemHeads));
+
         }
 
         byte[] reqBuf = ArrayPool<byte>.Shared.Rent(reqTotalBytes);
         byte[] respBuf = ArrayPool<byte>.Shared.Rent(totalBytes);
         try
         {
-            PackBatchHeader(reqBuf.AsSpan(0, headerBytes), b, numCards, maxAct, output, model, hasOverride);
+            PackBatchHeader(reqBuf.AsSpan(0, headerBytes), b, numCards, maxAct, output, model, hasOverride, normalizedHead);
             PackBatchPayload(reqBuf.AsSpan(headerBytes, payloadBytes), batch, b, numCards, maxTok, maxAct, output, hasOverride);
             await stream.WriteAsync(reqBuf.AsMemory(0, reqTotalBytes), ioCt).ConfigureAwait(false);
             await stream.ReadExactlyAsync(respBuf.AsMemory(0, totalBytes), ioCt).ConfigureAwait(false);
-            return UnpackBatchResponse(respBuf, totalBytes, batch, b, numCards, maxTok, maxAct, respFloatsPerItem, output);
+            return UnpackBatchResponse(respBuf, totalBytes, batch, b, numCards, maxTok, maxAct, polSpan, respFloatsPerItem, output, itemHeads);
         }
         finally
         {
@@ -2415,10 +2434,13 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
         }
     }
 
-    private static void PackBatchHeader(Span<byte> header, int batchSize, int numCards, int maxAct, OmegaOutput output, byte model, bool hasOverride = false)
+    private static void PackBatchHeader(Span<byte> header, int batchSize, int numCards, int maxAct, OmegaOutput output, byte model, bool hasOverride = false, int headIdx = -1)
     {
         bool wide = maxAct > OmegaEncoder.MaxActions;
-        int magic = hasOverride ? 0x4F4D4738 : model != 0 ? 0x4F4D4737 : wide ? 0x4F4D4735
+        bool allHeads = headIdx == -2 && output != OmegaOutput.Value;
+        int normalizedHead = allHeads ? -2 : (output == OmegaOutput.Value || headIdx < 0) ? -1 : headIdx;
+        bool useModelHeader = model != 0 || normalizedHead >= 0 || allHeads;
+        int magic = hasOverride ? 0x4F4D4738 : useModelHeader ? 0x4F4D4737 : wide ? 0x4F4D4735
             : output == OmegaOutput.Full ? 0x4F4D4732
             : output == OmegaOutput.Value ? 0x4F4D4736
             : output == OmegaOutput.PolicyValue ? 0x4F4D4739
@@ -2426,12 +2448,14 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
         BinaryPrimitives.WriteInt32LittleEndian(header, magic);
         BinaryPrimitives.WriteInt32LittleEndian(header[4..], batchSize);
         BinaryPrimitives.WriteInt32LittleEndian(header[8..], numCards);
-        if (hasOverride || wide || model != 0)
+        if (hasOverride || wide || useModelHeader)
         {
             BinaryPrimitives.WriteInt32LittleEndian(header[12..], maxAct);
             int mode = output == OmegaOutput.PolicyValue ? 3 : output == OmegaOutput.Policy ? 2 : output == OmegaOutput.Value ? 1 : 0;
+            if (allHeads) mode |= 0x100;
+            else if (normalizedHead >= 0) mode |= (normalizedHead + 1) << 4;
             BinaryPrimitives.WriteInt32LittleEndian(header[16..], mode);
-            if (hasOverride || model != 0) header[20] = model;
+            if (hasOverride || useModelHeader) header[20] = model;
         }
     }
 
@@ -2484,7 +2508,7 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
     }
 
     private static OmegaPrediction[] UnpackBatchResponse(
-        ReadOnlySpan<byte> respBuf, int totalBytes, IReadOnlyList<EncodedObservation> batch, int b, int numCards, int maxTok, int maxAct, int respFloatsPerItem, OmegaOutput output)
+        ReadOnlySpan<byte> respBuf, int totalBytes, IReadOnlyList<EncodedObservation> batch, int b, int numCards, int maxTok, int maxAct, int polSpan, int respFloatsPerItem, OmegaOutput output, int[] itemHeads)
     {
         int respB = BinaryPrimitives.ReadInt32LittleEndian(respBuf);
         if (respB != b) throw new InvalidDataException($"批大小不匹配：{respB} != {b}");
@@ -2494,18 +2518,19 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
         for (int i = 0; i < b; i++)
         {
             int baseIdx = i * respFloatsPerItem;
+            int headOff = (itemHeads != null && itemHeads[i] >= 0) ? itemHeads[i] * maxAct : 0;
             if (output == OmegaOutput.PolicyValue)
             {
                 float pvLoss = floats[baseIdx + 0];
                 float pvDraw = floats[baseIdx + 1];
                 float pvWin = floats[baseIdx + 2];
-                float[] pvPolicy = floats.Slice(baseIdx + 3, batch[i].ActionCount).ToArray();
+                float[] pvPolicy = floats.Slice(baseIdx + 3 + headOff, batch[i].ActionCount).ToArray();
                 results[i] = new(pvPolicy, pvLoss, pvDraw, pvWin, pvWin + .5f * pvDraw, [], [], []);
                 continue;
             }
             if (output != OmegaOutput.Full)
             {
-                float[] policy = output == OmegaOutput.Policy ? floats.Slice(baseIdx, batch[i].ActionCount).ToArray() : [];
+                float[] policy = output == OmegaOutput.Policy ? floats.Slice(baseIdx + headOff, batch[i].ActionCount).ToArray() : [];
                 float loss = output == OmegaOutput.Value ? floats[baseIdx] : float.NaN;
                 float draw = output == OmegaOutput.Value ? floats[baseIdx + 1] : float.NaN;
                 float win = output == OmegaOutput.Value ? floats[baseIdx + 2] : float.NaN;
@@ -2517,10 +2542,10 @@ internal sealed class CudaTcpBatchClient : IOmegaInferencer
             float winP = floats[baseIdx + 2];
             int actN = batch[i].ActionCount;
             var logits = new float[actN];
-            floats.Slice(baseIdx + 3, actN).CopyTo(logits);
+            floats.Slice(baseIdx + 3 + headOff, actN).CopyTo(logits);
             var deckPost = new float[numCards];
-            floats.Slice(baseIdx + 3 + maxAct, numCards).CopyTo(deckPost);
-            int slotScoreOff = baseIdx + 3 + maxAct + numCards;
+            floats.Slice(baseIdx + 3 + polSpan, numCards).CopyTo(deckPost);
+            int slotScoreOff = baseIdx + 3 + polSpan + numCards;
             var slotScores = new float[maxTok];
             floats.Slice(slotScoreOff, maxTok).CopyTo(slotScores);
             int slotIdxOff = slotScoreOff + maxTok;
@@ -2595,11 +2620,109 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
     public int NumCards => _simdFast.NumCards;
     public int PolicyHeadCount => _simdFast.PolicyHeadCount;
     public OmegaPrediction EvaluateWithHead(in EncodedObservation obs, OmegaOutput output, int headIdx)
-        => (headIdx >= 0 && _simdFast.PolicyHeadCount > 1) ? _simdFast.Evaluate(obs, output, headIdx) : Evaluate(obs);
+        => EvaluateWithHeadAsync(obs, output, headIdx).GetAwaiter().GetResult();
     public Task<OmegaPrediction> EvaluateWithHeadAsync(EncodedObservation obs, OmegaOutput output, int headIdx)
-        => (headIdx >= 0 && _simdFast.PolicyHeadCount > 1)
-            ? Task.FromResult(_simdFast.Evaluate(obs, output, headIdx))
-            : EvaluateAsync(obs, output);
+    {
+        int normalizedHead = (output == OmegaOutput.Value || headIdx < 0 || _simdFast.PolicyHeadCount <= 1) ? -1 : headIdx;
+        if (normalizedHead < 0) return EvaluateAsync(obs, output);
+        return EvaluateWithHeadCudaAsync(obs, output, normalizedHead);
+    }
+    private async Task<OmegaPrediction> EvaluateWithHeadCudaAsync(EncodedObservation obs, OmegaOutput output, int headIdx)
+    {
+        if (_requireCuda && output != OmegaOutput.Value && obs.ActionCount > CudaTcpBatchClient.MaxCudaActions)
+            throw new InvalidOperationException($"CUDA actor cannot score {obs.ActionCount} actions.");
+        if ((output == OmegaOutput.Value || obs.ActionCount <= CudaTcpBatchClient.MaxCudaActions) && _aggregateSingles &&
+            TryGetOrStartCudaClient() is { } client)
+        {
+            try
+            {
+                var prediction = await client.EvaluateWithHeadAsync(obs, output, headIdx).ConfigureAwait(false);
+                Interlocked.Increment(ref _cudaItems);
+                RecordCudaSuccess();
+                return prediction;
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Increment(ref _faults);
+                DisableFaultedCudaClient(client, ex);
+                if (_requireCuda) throw;
+            }
+        }
+        Interlocked.Increment(ref _simdItems);
+        if (output != OmegaOutput.Value && obs.ActionCount > OmegaEncoder.MaxActions)
+            Interlocked.Increment(ref _wideActionSimdItems);
+        return _simdFast.Evaluate(obs, output, headIdx);
+    }
+    public async Task<OmegaPrediction[]> EvaluateBatchWithHeadAsync(IReadOnlyList<EncodedObservation> batch, OmegaOutput output, int headIdx)
+    {
+        if (batch.Count == 0) return [];
+        int normalizedHead = (output == OmegaOutput.Value || headIdx < 0 || _simdFast.PolicyHeadCount <= 1) ? -1 : headIdx;
+        if (normalizedHead < 0) return await EvaluateBatchAsync(batch, output).ConfigureAwait(false);
+        if (_allowCuda && output != OmegaOutput.Value && batch.Any(obs => obs.ActionCount > CudaTcpBatchClient.MaxCudaActions))
+        {
+            if (_requireCuda)
+                throw new InvalidOperationException($"CUDA actor cannot score more than {CudaTcpBatchClient.MaxCudaActions} actions.");
+            var predictions = new OmegaPrediction[batch.Count];
+            var small = new List<EncodedObservation>();
+            var smallIndices = new List<int>();
+            var wideTasks = new List<(int Index, Task<OmegaPrediction> Task)>();
+            for (int i = 0; i < batch.Count; i++)
+            {
+                bool forceSimd = output != OmegaOutput.Value && batch[i].ActionCount > CudaTcpBatchClient.MaxCudaActions;
+                if (forceSimd)
+                {
+                    var wideObs = batch[i];
+                    wideTasks.Add((i, Task.Run(() =>
+                    {
+                        var pred = _simdFast.Evaluate(wideObs, output, normalizedHead);
+                        Interlocked.Increment(ref _simdItems);
+                        if (output != OmegaOutput.Value && wideObs.ActionCount > OmegaEncoder.MaxActions)
+                            Interlocked.Increment(ref _wideActionSimdItems);
+                        return pred;
+                    })));
+                }
+                else
+                {
+                    small.Add(batch[i]);
+                    smallIndices.Add(i);
+                }
+            }
+            Task<OmegaPrediction[]> smallTask = small.Count > 0
+                ? EvaluateBatchWithHeadAsync(small, output, normalizedHead)
+                : Task.FromResult(Array.Empty<OmegaPrediction>());
+            var smallPredictions = await smallTask.ConfigureAwait(false);
+            for (int i = 0; i < smallIndices.Count; i++)
+                predictions[smallIndices[i]] = smallPredictions[i];
+            foreach (var (idx, task) in wideTasks)
+                predictions[idx] = await task.ConfigureAwait(false);
+            return predictions;
+        }
+        if ((_aggregateSingles || batch.Count >= CudaBatchThreshold) && TryGetOrStartCudaClient() is { } client)
+        {
+            try
+            {
+                var predictions = await client.EvaluateBatchWithHeadAsync(batch, output, normalizedHead).ConfigureAwait(false);
+                Interlocked.Add(ref _cudaItems, batch.Count);
+                RecordCudaSuccess();
+                return predictions;
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Increment(ref _faults);
+                DisableFaultedCudaClient(client, ex);
+                if (_requireCuda) throw;
+            }
+        }
+        Interlocked.Add(ref _simdItems, batch.Count);
+        var simdResults = new OmegaPrediction[batch.Count];
+        if (batch.Count >= 4)
+            Parallel.For(0, batch.Count, i => simdResults[i] = _simdFast.Evaluate(batch[i], output, normalizedHead));
+        else
+            for (int i = 0; i < batch.Count; i++) simdResults[i] = _simdFast.Evaluate(batch[i], output, normalizedHead);
+        return simdResults;
+    }
+
+
     public string WeightFingerprint { get; }
     public string BackendName => _cudaClient != null
         ? $"Hybrid(CUDA-{(_requireCuda ? "FP32" : "FP16")}:{_port},graphs={_cudaGraphs} + {_simdFast.BackendName})"
@@ -2693,7 +2816,7 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
                 int pipes = int.TryParse(Environment.GetEnvironmentVariable("OMEGA_CUDA_PIPELINES"), out int pCnt)
                     ? Math.Clamp(pCnt, 1, 8) : 2;
                 _cudaClient = new CudaTcpBatchClient("127.0.0.1", _port, NumCards, maxBatch, wait,
-                    maxPayloadBytes: _maxPayloadBytes, pipelines: pipes, sharedDirectory: _sharedDirectory);
+                    maxPayloadBytes: _maxPayloadBytes, pipelines: pipes, sharedDirectory: _sharedDirectory, policyHeadCount: _simdFast.PolicyHeadCount);
                 _cudaStartAttempts = 0;
                 return _cudaClient;
             }
@@ -3139,7 +3262,7 @@ internal sealed class ManagedCudaInferencer : IOmegaInferencer
             using var br = new BinaryReader(fs);
             if (fs.Length < 8 + 7 * 4) return false;
             string magic = new string(br.ReadChars(8));
-            if (magic != "RNETv220") return false;
+            if (magic != "RNETv220" && magic != "RNETv221") return false;
             int cards = br.ReadInt32();
             br.ReadInt32();     // d_model
             br.ReadInt32();     // n_heads

@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 _THIS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _THIS_DIR.parent.parent
@@ -219,37 +219,70 @@ def evaluate_takeover_tier(
 
 def compute_gate1_verdict(
     *,
-    u800_eval: dict,
+    u800_eval: Union[dict, List[dict]],
     control_evals: List[dict],
     a_evals: List[dict],
     ab_evals: List[dict],
     shuffle_evals: List[dict],
     train_episode_totals: Dict[str, int],
     global_budget_cap: int = 50000,
+    min_valid_coverage: float = 0.95,
+    takeover_control: Optional[Dict[str, List[dict]]] = None,
     takeover_a: Optional[Dict[str, List[dict]]] = None,
     takeover_ab: Optional[Dict[str, List[dict]]] = None,
+    takeover_shuffle: Optional[Dict[str, List[dict]]] = None,
+    adapter_off_evals: Optional[List[dict]] = None,
 ) -> dict:
-    """Computes complete Section 4.4 Gate 1 PASS/FAIL verdict + Section 4.5 stop-loss diagnosis."""
-    def _tag_seed(evals: List[dict]) -> List[dict]:
+    """Computes complete Section 4.4 Gate 1 PASS/FAIL verdict + Section 4.5 stop-loss diagnosis.
+
+    P1-1 fixed: Aligns all arms strictly by explicit `train_seed` dictionary (never positional `zip`).
+    P1-2 fixed: Uses opening-clustered paired bootstrap + mandatory valid-pair coverage gate (`>= 95%`).
+    P1-3 fixed: Reports complete Takeover Ladder (T0/T-1/T-3) metrics and secondary diagnostics alongside budget.
+    """
+    def _index_by_seed(arm_name: str, evals: List[dict]) -> Dict[int, dict]:
+        by_s: Dict[int, dict] = {}
+        for ev in evals:
+            ts = ev.get("train_seed")
+            if ts is None:
+                raise ValueError(f"P1-1 GUARD: Arm `{arm_name}` eval missing explicit `train_seed`!")
+            ts_i = int(ts)
+            if ts_i in by_s:
+                raise ValueError(f"P1-1 GUARD: Duplicate `train_seed={ts_i}` in arm `{arm_name}`!")
+            by_s[ts_i] = ev
+        return by_s
+
+    ctrl_map = _index_by_seed("control", control_evals)
+    a_map = _index_by_seed("a", a_evals)
+    ab_map = _index_by_seed("ab", ab_evals)
+    shuf_map = _index_by_seed("shuffle", shuffle_evals)
+
+    seeds = sorted(ab_map.keys())
+    for name, mp in (("control", ctrl_map), ("a", a_map), ("shuffle", shuf_map)):
+        if sorted(mp.keys()) != seeds:
+            raise ValueError(f"P1-1 GUARD: Seed set mismatch for arm `{name}`: {sorted(mp.keys())} != {seeds}")
+
+    def _flatten(mp: Dict[int, dict]) -> List[dict]:
         out = []
-        for idx, ev in enumerate(evals):
-            ts = ev.get("train_seed", idx)
-            for r in ev["records"]:
+        for ts in seeds:
+            for r in mp[ts]["records"]:
                 rr = dict(r)
                 rr["train_seed"] = ts
                 out.append(rr)
         return out
 
-    rec_ctrl = _tag_seed(control_evals)
-    rec_a = _tag_seed(a_evals)
-    rec_ab = _tag_seed(ab_evals)
-    rec_shuf = _tag_seed(shuffle_evals)
+    rec_ctrl = _flatten(ctrl_map)
+    rec_a = _flatten(a_map)
+    rec_ab = _flatten(ab_map)
+    rec_shuf = _flatten(shuf_map)
 
-    # Replicate u800 baseline records per train_seed for exact key alignment
+    # Align u800 baseline(s): supports either single shared u800_eval or per-eval_seed list
+    u800_list = u800_eval if isinstance(u800_eval, list) else [u800_eval]
+    u800_by_eval_seed = {int(e.get("eval_seed", -1)): e for e in u800_list}
     rec_u800 = []
-    for idx, ev in enumerate(ab_evals):
-        ts = ev.get("train_seed", idx)
-        for r in u800_eval["records"]:
+    for ts in seeds:
+        es = int(ab_map[ts].get("eval_seed", -1))
+        u_ev = u800_by_eval_seed.get(es, u800_list[0])
+        for r in u_ev["records"]:
             rr = dict(r)
             rr["train_seed"] = ts
             rec_u800.append(rr)
@@ -259,25 +292,88 @@ def compute_gate1_verdict(
     ci_ab_vs_u800 = paired_bootstrap_ci(rec_ab, rec_u800)
     ci_ab_vs_shuf = paired_bootstrap_ci(rec_ab, rec_shuf)
     ci_a_vs_ctrl = paired_bootstrap_ci(rec_a, rec_ctrl)
+    ci_a_vs_u800 = paired_bootstrap_ci(rec_a, rec_u800)
 
-    # Per-seed checks: both independent training seeds must be positive for A+B vs A
+    # Per-seed checks strictly aligned by `train_seed` dictionary (immune to file order!)
     per_seed_diffs = []
-    for ev_ab, ev_a in zip(ab_evals, a_evals):
-        c_s = paired_bootstrap_ci(ev_ab["records"], ev_a["records"])
-        per_seed_diffs.append({"train_seed": ev_ab.get("train_seed"), "ab_minus_a": c_s["mean_diff"], "ci": c_s})
+    for ts in seeds:
+        r_ab_s = [{**r, "train_seed": ts} for r in ab_map[ts]["records"]]
+        r_a_s = [{**r, "train_seed": ts} for r in a_map[ts]["records"]]
+        r_ctrl_s = [{**r, "train_seed": ts} for r in ctrl_map[ts]["records"]]
+        c_ab_a = paired_bootstrap_ci(r_ab_s, r_a_s)
+        c_a_ctrl = paired_bootstrap_ci(r_a_s, r_ctrl_s)
+        per_seed_diffs.append({
+            "train_seed": ts,
+            "ab_minus_a": c_ab_a["mean_diff"],
+            "ab_vs_a_ci": c_ab_a,
+            "a_minus_ctrl": c_a_ctrl["mean_diff"],
+            "a_vs_ctrl_ci": c_a_ctrl,
+        })
 
     both_seeds_positive = len(per_seed_diffs) >= 2 and all(s["ab_minus_a"] > 0.0 for s in per_seed_diffs)
-
-    # Global episode budget audit (train valid + train invalid + all eval + takeover)
-    eval_games_total = (
-        int(u800_eval["games"])
-        + sum(int(e["games"]) for e in control_evals + a_evals + ab_evals + shuffle_evals)
+    min_cov_observed = min(
+        ci_ab_vs_a["valid_pair_coverage"],
+        ci_ab_vs_ctrl["valid_pair_coverage"],
+        ci_ab_vs_u800["valid_pair_coverage"],
+        ci_ab_vs_shuf["valid_pair_coverage"],
     )
+    valid_coverage_ok = bool(min_cov_observed >= min_valid_coverage)
+
+    # Summarize arm metrics & secondary behavior diagnostics
+    def _arm_summary(evals: List[dict]) -> dict:
+        vg = sum(int(e.get("valid_games", 0)) for e in evals)
+        ig = sum(int(e.get("invalid_games", 0)) for e in evals)
+        wins = sum(int(e.get("wins", 0)) for e in evals)
+        draws = sum(int(e.get("draws", 0)) for e in evals)
+        z_opp = sum(float(e.get("zero_opportunities_per_game", 0.0)) * int(e.get("valid_games", 0)) for e in evals)
+        z_held = sum(float(e.get("zero_held_per_game", 0.0)) * int(e.get("valid_games", 0)) for e in evals)
+        z_ge2 = sum(float(e.get("zero_played_after_ge2_per_game", 0.0)) * int(e.get("valid_games", 0)) for e in evals)
+        return {
+            "valid_games": vg,
+            "invalid_games": ig,
+            "win_rate": (wins + 0.5 * draws) / max(1, vg),
+            "zero_opportunities_per_game": z_opp / max(1, vg),
+            "zero_held_per_game": z_held / max(1, vg),
+            "zero_played_after_ge2_per_game": z_ge2 / max(1, vg),
+            "zHold": z_held / max(1e-9, z_opp),
+            "mean_abs_delta_logit": float(np.mean([float(e.get("mean_abs_delta_logit", 0.0)) for e in evals])) if evals else 0.0,
+            "shuffle_cov": float(np.mean([float(e.get("shuffle_cov", 0.0)) for e in evals])) if evals else 0.0,
+        }
+
+    # Summarize Takeover Ladder (T0 / T-1 / T-3) results across arms
+    takeover_summary: Dict[str, dict] = {}
+    all_takeover_dicts = {
+        "control": takeover_control,
+        "a": takeover_a,
+        "ab": takeover_ab,
+        "shuffle": takeover_shuffle,
+    }
     takeover_games_total = 0
-    for td in (takeover_a, takeover_ab):
-        if td:
-            for tier_list in td.values():
-                takeover_games_total += sum(int(e.get("evaluated_cases", 0)) for e in tier_list)
+    for arm_k, td in all_takeover_dicts.items():
+        if not td:
+            continue
+        takeover_summary[arm_k] = {}
+        for tier_k, tier_list in sorted(td.items()):
+            ev_cases = sum(int(e.get("evaluated_cases", 0)) for e in tier_list)
+            vg = sum(int(e.get("valid_games", 0)) for e in tier_list)
+            ig = sum(int(e.get("invalid_games", 0)) for e in tier_list)
+            wins = sum(int(e.get("wins", 0)) for e in tier_list)
+            draws = sum(int(e.get("draws", 0)) for e in tier_list)
+            takeover_games_total += ev_cases
+            takeover_summary[arm_k][tier_k] = {
+                "evaluated_cases": ev_cases,
+                "valid_games": vg,
+                "invalid_games": ig,
+                "win_rate": (wins + 0.5 * draws) / max(1, vg),
+                "insufficient_samples": any(bool(e.get("insufficient_samples", False)) for e in tier_list),
+            }
+
+    # Global episode budget audit (train valid + train invalid + all eval + adapter_off + takeover)
+    eval_games_total = (
+        sum(int(e["games"]) for e in u800_list)
+        + sum(int(e["games"]) for e in control_evals + a_evals + ab_evals + shuffle_evals)
+        + sum(int(e["games"]) for e in (adapter_off_evals or []))
+    )
     train_games_total = sum(int(v) for v in train_episode_totals.values())
     global_games_total = train_games_total + eval_games_total + takeover_games_total
     within_budget = global_games_total <= global_budget_cap
@@ -288,6 +384,7 @@ def compute_gate1_verdict(
         "ab_vs_u800_positive": bool(ci_ab_vs_u800["mean_diff"] > 0.0),
         "ab_vs_a_ci_low_gt_0": bool(ci_ab_vs_a["ci_low"] > 0.0),
         "both_seeds_positive": bool(both_seeds_positive),
+        "valid_pair_coverage_ge_95pct": valid_coverage_ok,
         "within_global_budget_50k": bool(within_budget),
     }
     gate1_pass = all(primary_gates.values())
@@ -298,6 +395,8 @@ def compute_gate1_verdict(
             diagnosis = "CAPACITY_CONFOUND_WARNING: A+B beat A/Control, but Shuffle also improved similarly; credit not yet isolated to condition predictions."
         else:
             diagnosis = "GATE1_PASS: Condition resource supervision + ResourceAdapter achieved significant paired gain over Control, A, u800, and Shuffle."
+    elif not valid_coverage_ok:
+        diagnosis = f"INVALID_EVAL_COVERAGE: Minimum paired valid coverage {min_cov_observed*100:.1f}% < {min_valid_coverage*100:.1f}%."
     elif ci_ab_vs_a["ci_high"] < 0.03:
         if ci_a_vs_ctrl["ci_low"] > 0.0:
             diagnosis = "STOP_KEEP_A: Aux ConditionLoss (A) improved over Control, but explicit ResourceAdapter (A+B) ruled out >=+3pp gain."
@@ -310,14 +409,27 @@ def compute_gate1_verdict(
         "gate1_pass": gate1_pass,
         "diagnosis": diagnosis,
         "primary_gates": primary_gates,
+        "arm_summaries": {
+            "u800": _arm_summary(u800_list),
+            "control": _arm_summary(control_evals),
+            "a": _arm_summary(a_evals),
+            "ab": _arm_summary(ab_evals),
+            "shuffle": _arm_summary(shuffle_evals),
+            **({"adapter_off": _arm_summary(adapter_off_evals)} if adapter_off_evals else {}),
+        },
         "paired_comparisons": {
             "ab_vs_a": ci_ab_vs_a,
             "ab_vs_control": ci_ab_vs_ctrl,
             "ab_vs_u800": ci_ab_vs_u800,
             "ab_vs_shuffle": ci_ab_vs_shuf,
             "a_vs_control": ci_a_vs_ctrl,
+            "a_vs_u800": ci_a_vs_u800,
         },
-        "per_seed_ab_vs_a": per_seed_diffs,
+        "per_seed_breakdown": per_seed_diffs,
+        "takeover_ladder": takeover_summary,
+        "training_protocol_notes": {
+            "condition_loss_mix": "0.5 * online_cond_loss + 0.5 * offline_replay_cond_loss (offline replay sample count = 25% of online minibatch)",
+        },
         "budget_audit": {
             "train_episodes_incl_invalid": train_games_total,
             "full_eval_games": eval_games_total,
@@ -330,15 +442,15 @@ def compute_gate1_verdict(
 
 
 def run_gate1_self_test() -> None:
-    """Verifies Gate 1 primary gates, budget cap rejection, and stop-loss diagnostics."""
-    def _mk_ev(seed_id: int, scores: List[float]) -> dict:
+    """Verifies Gate 1 primary gates, seed-order invariance (P1-1), opening-cluster bootstrap & coverage (P1-2), and budget cap (P1-3)."""
+    def _mk_ev(seed_id: int, scores: List[float], eval_base: int = 90000001) -> dict:
         recs = [
-            {"key": f"{90000001 + i}:{i % 2}:{(i // 2) % 2}", "seed": 90000001 + i, "roach_seat": i % 2, "first": (i // 2) % 2, "score": s}
+            {"key": f"{eval_base + i}:{i % 2}:{(i // 2) % 2}", "seed": eval_base + i, "roach_seat": i % 2, "first": (i // 2) % 2, "score": s}
             for i, s in enumerate(scores)
         ]
-        return {"train_seed": seed_id, "games": len(scores), "records": recs}
+        vg = sum(1 for s in scores if s >= 0.0)
+        return {"train_seed": seed_id, "eval_seed": eval_base, "games": len(scores), "valid_games": vg, "invalid_games": len(scores) - vg, "wins": sum(1 for s in scores if s == 1.0), "draws": 0, "records": recs}
 
-    n = 200
     u800 = _mk_ev(0, [0.0] * 170 + [1.0] * 30)
     ctrl_0, ctrl_1 = _mk_ev(1, [0.0] * 165 + [1.0] * 35), _mk_ev(2, [0.0] * 165 + [1.0] * 35)
     a_0, a_1 = _mk_ev(1, [0.0] * 160 + [1.0] * 40), _mk_ev(2, [0.0] * 160 + [1.0] * 40)
@@ -355,6 +467,36 @@ def run_gate1_self_test() -> None:
         global_budget_cap=50000,
     )
     assert v_pass["gate1_pass"], f"Expected Gate 1 PASS, got: {v_pass}"
+
+    # P1-1 regression test: swapping a_evals file order must NOT flip FAIL -> PASS!
+    a_bad0 = _mk_ev(1, [0.0] * 100 + [1.0] * 100)  # A beats AB on seed 1 (-10pp)
+    a_bad1 = _mk_ev(2, [0.0] * 180 + [1.0] * 20)   # AB beats A on seed 2 (+40pp)
+    ab_bad0 = _mk_ev(1, [0.0] * 120 + [1.0] * 80)
+    ab_bad1 = _mk_ev(2, [0.0] * 100 + [1.0] * 100)
+    v_ord1 = compute_gate1_verdict(u800_eval=u800, control_evals=[ctrl_0, ctrl_1], a_evals=[a_bad0, a_bad1], ab_evals=[ab_bad0, ab_bad1], shuffle_evals=[shuf_0, shuf_1], train_episode_totals={"control": 1000})
+    v_ord2 = compute_gate1_verdict(u800_eval=u800, control_evals=[ctrl_0, ctrl_1], a_evals=[a_bad1, a_bad0], ab_evals=[ab_bad0, ab_bad1], shuffle_evals=[shuf_0, shuf_1], train_episode_totals={"control": 1000})
+    assert not v_ord1["gate1_pass"] and not v_ord2["gate1_pass"], "P1-1 FAIL: Seed order swapped verdict!"
+    assert abs(v_ord1["paired_comparisons"]["ab_vs_a"]["mean_diff"] - v_ord2["paired_comparisons"]["ab_vs_a"]["mean_diff"]) < 1e-12
+
+    # P1-2 regression test 1: duplicating identical opening keys across 2 seeds must NOT shrink CI!
+    s1_a = [{**r, "train_seed": 1} for r in _mk_ev(1, [0.0] * 97 + [1.0] * 3)["records"]]
+    s1_b = [{**r, "train_seed": 1} for r in _mk_ev(1, [0.0] * 100)["records"]]
+    ci_one = paired_bootstrap_ci(s1_a, s1_b, seed=42)
+    s2_a = s1_a + [{**r, "train_seed": 2} for r in _mk_ev(2, [0.0] * 97 + [1.0] * 3)["records"]]
+    s2_b = s1_b + [{**r, "train_seed": 2} for r in _mk_ev(2, [0.0] * 100)["records"]]
+    ci_dup = paired_bootstrap_ci(s2_a, s2_b, seed=42)
+    assert abs(ci_one["ci_low"] - ci_dup["ci_low"]) < 1e-12 and abs(ci_one["ci_high"] - ci_dup["ci_high"]) < 1e-12, (
+        f"P1-2 FAIL: Duplicated openings shrunk CI! one={ci_one} dup={ci_dup}"
+    )
+
+    # P1-2 regression test 2: 99/100 invalid games must FAIL valid_pair_coverage gate!
+    inv_a0, inv_a1 = _mk_ev(1, [-1.0] * 99 + [0.0]), _mk_ev(2, [-1.0] * 99 + [0.0])
+    inv_ab0, inv_ab1 = _mk_ev(1, [-1.0] * 99 + [1.0]), _mk_ev(2, [-1.0] * 99 + [1.0])
+    inv_u = _mk_ev(0, [-1.0] * 99 + [0.0])
+    v_inv = compute_gate1_verdict(u800_eval=inv_u, control_evals=[inv_a0, inv_a1], a_evals=[inv_a0, inv_a1], ab_evals=[inv_ab0, inv_ab1], shuffle_evals=[inv_a0, inv_a1], train_episode_totals={"control": 1000})
+    assert not v_inv["gate1_pass"] and not v_inv["primary_gates"]["valid_pair_coverage_ge_95pct"], "P1-2 FAIL: 99% invalid passed!"
+
+    # P1-3 budget cap rejection
     v_over = compute_gate1_verdict(
         u800_eval=u800,
         control_evals=[ctrl_0, ctrl_1],
@@ -365,7 +507,7 @@ def run_gate1_self_test() -> None:
         global_budget_cap=50000,
     )
     assert not v_over["gate1_pass"] and not v_over["primary_gates"]["within_global_budget_50k"]
-    print("[Gate1-SelfTest PASS] Primary gates, stratified paired CI, budget cap, and stop-loss diagnostics verified")
+    print("[Gate1-SelfTest PASS] Primary gates, P1-1 seed-keyed alignment, P1-2 opening-cluster CI & coverage, and P1-3 budget cap verified")
 
 
 def main() -> None:

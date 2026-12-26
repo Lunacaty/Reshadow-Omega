@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "dgSpecHash": "hzpy8Oe2kgQ=",
+  "success": true,
+  "projectFilePath": "E:\\text\\reshadow\\tools\\reshadow_omega\\fighter2_control_collector\\Control.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\Erocatss\\.nuget\\packages\\microsoft.netcore.app.runtime.linux-x64\\10.0.1\\microsoft.netcore.app.runtime.linux-x64.10.0.1.nupkg.sha512",
+    "C:\\Users\\Erocatss\\.nuget\\packages\\microsoft.aspnetcore.app.runtime.linux-x64\\10.0.1\\microsoft.aspnetcore.app.runtime.linux-x64.10.0.1.nupkg.sha512",
+    "C:\\Users\\Erocatss\\.nuget\\packages\\microsoft.netcore.app.host.linux-x64\\10.0.1\\microsoft.netcore.app.host.linux-x64.10.0.1.nupkg.sha512"
+  ],
+  "logs": []
+}

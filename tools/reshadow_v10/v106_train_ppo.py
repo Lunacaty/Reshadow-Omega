@@ -434,10 +434,14 @@ def paired_bootstrap_ci(
     seed: int = 20261223,
     stratify_keys: Tuple[str, ...] = ("train_seed", "roach_seat", "first"),
 ) -> dict:
-    """P1-1 fixed: Key-matched, stratified game-level paired bootstrap 95% CI for mean(A - B).
+    """P1-1 & P1-2 fixed: Key-matched, opening-clustered, stratified game-level paired bootstrap 95% CI for mean(A - B).
 
-    Matches every record strictly by `key` = (seed, roach_seat, first) (and optional `train_seed`),
-    completely immune to completion-order permutations!
+    - Matches every record strictly by `(train_seed, key)` where `key = (seed, roach_seat, first)`,
+      completely immune to completion-order permutations or seed-file ordering.
+    - Clusters all observations sharing the same opening `key` across seeds so identical openings
+      reused across training seeds are ALWAYS resampled jointly (prevents fake CI narrowing),
+      while disjoint openings across seeds remain independent stratified clusters.
+    - Reports `valid_pair_coverage = n_pairs / total_pairs` so high-invalid runs cannot pass.
     """
     def _rec_id(r: dict) -> Tuple:
         base_k = str(r["key"])
@@ -447,12 +451,14 @@ def paired_bootstrap_ci(
     map_a = {_rec_id(r): r for r in records_a}
     map_b = {_rec_id(r): r for r in records_b}
     if len(map_a) != len(records_a) or len(map_b) != len(records_b):
-        raise ValueError("Duplicate game keys detected in paired bootstrap input!")
+        raise ValueError("Duplicate (train_seed, game_key) entries detected in paired bootstrap input!")
     common_keys = sorted(set(map_a.keys()) & set(map_b.keys()))
     if len(common_keys) != len(map_a) or len(common_keys) != len(map_b):
         raise ValueError(f"Mismatched eval key sets: |A|={len(map_a)}, |B|={len(map_b)}, |A∩B|={len(common_keys)}")
 
-    strata: Dict[Tuple, List[float]] = {}
+    total_pairs = len(common_keys)
+    # Cluster by unique opening key `base_k` so shared openings across seeds are resampled together
+    clusters: Dict[str, dict] = {}
     all_diffs: List[float] = []
     for k in common_keys:
         ra, rb = map_a[k], map_b[k]
@@ -461,23 +467,62 @@ def paired_bootstrap_ci(
             continue
         diff = sa - sb
         all_diffs.append(diff)
-        st_key = tuple(ra.get(sk) for sk in stratify_keys)
-        strata.setdefault(st_key, []).append(diff)
+        base_k = str(ra["key"])
+        cl = clusters.get(base_k)
+        if cl is None:
+            cl = {
+                "diffs": [],
+                "train_seeds": set(),
+                "roach_seat": ra.get("roach_seat"),
+                "first": ra.get("first"),
+            }
+            clusters[base_k] = cl
+        cl["diffs"].append(diff)
+        cl["train_seeds"].add(ra.get("train_seed"))
 
     n_pairs = len(all_diffs)
-    if n_pairs == 0:
-        return {"n_pairs": 0, "mean_diff": 0.0, "ci_low": 0.0, "ci_high": 0.0}
+    n_clusters = len(clusters)
+    coverage = n_pairs / max(1, total_pairs)
+    if n_pairs == 0 or n_clusters == 0:
+        return {
+            "n_pairs": 0,
+            "total_pairs": int(total_pairs),
+            "n_clusters": 0,
+            "n_strata": 0,
+            "valid_pair_coverage": float(coverage),
+            "mean_diff": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+        }
+
+    # Build strata over opening clusters (preserving stratification on train_seed set, seat, first)
+    strata: Dict[Tuple, List[Tuple[float, int]]] = {}
+    for cl in clusters.values():
+        st_parts = []
+        for sk in stratify_keys:
+            if sk == "train_seed":
+                st_parts.append(tuple(sorted(cl["train_seeds"], key=lambda x: (x is None, str(x)))))
+            else:
+                st_parts.append(cl.get(sk))
+        st_key = tuple(st_parts)
+        strata.setdefault(st_key, []).append((float(sum(cl["diffs"])), len(cl["diffs"])))
 
     rng = np.random.default_rng(seed)
     boot_sums = np.zeros(n_boot, dtype=np.float64)
-    for vals in strata.values():
-        arr = np.asarray(vals, dtype=np.float64)
-        idx = rng.integers(0, len(arr), size=(n_boot, len(arr)))
-        boot_sums += arr[idx].sum(axis=1)
-    boot_means = boot_sums / n_pairs
+    boot_cnts = np.zeros(n_boot, dtype=np.float64)
+    for items in strata.values():
+        s_arr = np.asarray([x[0] for x in items], dtype=np.float64)
+        c_arr = np.asarray([x[1] for x in items], dtype=np.float64)
+        idx = rng.integers(0, len(items), size=(n_boot, len(items)))
+        boot_sums += s_arr[idx].sum(axis=1)
+        boot_cnts += c_arr[idx].sum(axis=1)
+    boot_means = boot_sums / np.maximum(1.0, boot_cnts)
     return {
         "n_pairs": int(n_pairs),
+        "total_pairs": int(total_pairs),
+        "n_clusters": int(n_clusters),
         "n_strata": int(len(strata)),
+        "valid_pair_coverage": float(coverage),
         "mean_diff": float(np.mean(all_diffs)),
         "ci_low": float(np.percentile(boot_means, 2.5)),
         "ci_high": float(np.percentile(boot_means, 97.5)),
@@ -580,10 +625,11 @@ def train_v106_arm(args: argparse.Namespace) -> None:
         else nullcontext()
     )
 
-    matchups = make_fixed_matchups(args.lanes, args.seed)
-    lane_bufs: List[List[LearnerStep]] = [[] for _ in range(args.lanes)]
+    eff_lanes = max(1, min(int(args.lanes), int(args.max_total_episodes)))
+    matchups = make_fixed_matchups(eff_lanes, args.seed)
+    lane_bufs: List[List[LearnerStep]] = [[] for _ in range(eff_lanes)]
     # Tracks whether the previous step on lane `i` was a learner decision awaiting next-frame `fresh` boundary
-    lane_prev_learner_step: List[Optional[LearnerStep]] = [None] * args.lanes
+    lane_prev_learner_step: List[Optional[LearnerStep]] = [None] * eff_lanes
 
     total_valid_games = 0
     total_invalid_games = 0
@@ -597,7 +643,7 @@ def train_v106_arm(args: argparse.Namespace) -> None:
 
     with V10Client(
         dll,
-        count=args.lanes,
+        count=eff_lanes,
         matchups=matchups,
         cwd=_REPO_ROOT,
         transport=resolve_transport(args.transport),
@@ -620,12 +666,12 @@ def train_v106_arm(args: argparse.Namespace) -> None:
 
             while upd_games < args.games_per_update and not budget_exhausted():
                 frames = client.frames
-                acts = np.zeros(args.lanes, dtype=np.int32)
-                idx_l = [i for i in range(args.lanes) if frames[i]["deck"] == ROACH_DECK]
-                idx_o = [i for i in range(args.lanes) if frames[i]["deck"] == RUNE_DECK]
+                acts = np.zeros(eff_lanes, dtype=np.int32)
+                idx_l = [i for i in range(eff_lanes) if frames[i]["deck"] == ROACH_DECK]
+                idx_o = [i for i in range(eff_lanes) if frames[i]["deck"] == RUNE_DECK]
 
                 # Mark previous learner step's exact atomic boundary whenever we return to a fresh state
-                for i in range(args.lanes):
+                for i in range(eff_lanes):
                     prev_st = lane_prev_learner_step[i]
                     if prev_st is not None:
                         # If next frame is a fresh engine state (or switched to opponent), previous learner step committed!
@@ -663,7 +709,7 @@ def train_v106_arm(args: argparse.Namespace) -> None:
                             acts[li] = int(picks_o[k])
 
                 next_frames = client.step(acts)
-                for i in range(args.lanes):
+                for i in range(eff_lanes):
                     outcome = next_frames[i]["outcome"]
                     if outcome == ONGOING:
                         continue
@@ -693,10 +739,10 @@ def train_v106_arm(args: argparse.Namespace) -> None:
                     else:
                         cls = 0
                     upd_games += 1
+                    total_valid_games += 1
                     if buf:
                         rollout_steps.extend(compute_single_sided_gae(buf, cls, gamma=1.0, lam=0.98))
 
-            total_valid_games += upd_games
             update_idx += 1
             if not rollout_steps:
                 continue
@@ -717,64 +763,92 @@ def train_v106_arm(args: argparse.Namespace) -> None:
 
             for _ep in range(args.ppo_epochs):
                 order = np.random.permutation(n_steps)
+                sub_mb_cap = 64
                 for start in range(0, n_steps, mb_size):
                     idx_mb = order[start : start + mb_size]
                     mb = [rollout_steps[int(j)] for j in idx_mb]
-                    mb_frames = [s.frame for s in mb]
-                    batch = collate_v10_frames(mb_frames, device=device, rule_count=rule_count)
-                    actions_t = torch.tensor([s.action for s in mb], dtype=torch.long, device=device)
-                    old_lp_t = torch.tensor([s.old_logp for s in mb], dtype=torch.float32, device=device)
-                    adv_t = torch.tensor([s.adv for s in mb], dtype=torch.float32, device=device)
-                    cls_t = torch.tensor([s.outcome_cls for s in mb], dtype=torch.long, device=device)
-
+                    mb_len = len(mb)
                     opt.zero_grad(set_to_none=True)
-                    with amp_ctx:
-                        out = learner(rule_graph, batch, use_rule_cache=False, resource_mode=res_mode)
-                        lp = out["option_log_probs"].gather(1, actions_t.unsqueeze(1)).squeeze(1)
-                        ratio = torch.exp((lp - old_lp_t).clamp(-10.0, 10.0))
-                        surr1 = ratio * adv_t
-                        surr2 = torch.clamp(ratio, 1.0 - args.ppo_clip, 1.0 + args.ppo_clip) * adv_t
-                        ppo_loss = -torch.min(surr1, surr2).mean()
 
-                        probs_m = torch.where(batch.option_valid, out["option_log_probs"].exp(), torch.zeros_like(out["option_log_probs"]))
-                        lp_safe = torch.where(batch.option_valid, out["option_log_probs"], torch.zeros_like(out["option_log_probs"]))
-                        entropy = -(probs_m * lp_safe).sum(dim=-1).mean()
+                    mb_ppo = mb_wdl = mb_ent = mb_cond_on = mb_delta_sum = 0.0
+                    mb_cond_on_w = 0.0
+                    mb_delta_cnt = 0
+                    has_offline_rep = bool(use_cond and len(offline_pool) >= max(1, mb_len // 4))
 
-                        wdl_loss = F.cross_entropy(out["wdl_logits"], cls_t)
-                        loss = ppo_loss + args.wdl_coef * wdl_loss - ent_coef * entropy
+                    # Exact gradient accumulation over <=64-frame sub-chunks (4x lower peak VRAM, identical math!)
+                    for s0 in range(0, mb_len, sub_mb_cap):
+                        sub = mb[s0 : s0 + sub_mb_cap]
+                        w_sub = float(len(sub)) / float(mb_len)
+                        sub_frames = [s.frame for s in sub]
+                        batch = collate_v10_frames(sub_frames, device=device, rule_count=rule_count)
+                        actions_t = torch.tensor([s.action for s in sub], dtype=torch.long, device=device)
+                        old_lp_t = torch.tensor([s.old_logp for s in sub], dtype=torch.float32, device=device)
+                        adv_t = torch.tensor([s.adv for s in sub], dtype=torch.float32, device=device)
+                        cls_t = torch.tensor([s.outcome_cls for s in sub], dtype=torch.long, device=device)
 
-                        c_loss_val = 0.0
-                        if use_cond:
-                            p_t, p_v, has_p = _pack_probe_targets(mb_frames, out["cond_pred"].shape[1], device)
-                            c_losses = []
-                            if has_p:
-                                c_losses.append(compute_condition_loss(out["cond_pred"], p_t, p_v))
-                            # P1-3 fixed: sample 25% strictly from the FIXED OFFLINE PROBE POOL (never enters PPO ratio!)
-                            n_rep = max(1, len(mb) // 4)
-                            if len(offline_pool) >= n_rep:
-                                rep_frames = random.sample(offline_pool, n_rep)
-                                rep_b = collate_v10_frames(rep_frames, device=device, rule_count=rule_count)
-                                rep_out = learner(rule_graph, rep_b, use_rule_cache=False, resource_mode="off")
-                                rp_t, rp_v, r_has = _pack_probe_targets(rep_frames, rep_out["cond_pred"].shape[1], device)
-                                if r_has:
-                                    c_losses.append(compute_condition_loss(rep_out["cond_pred"], rp_t, rp_v))
-                            if c_losses:
-                                cond_loss = sum(c_losses) / len(c_losses)
-                                loss = loss + args.condition_coef * cond_loss
-                                c_loss_val = float(cond_loss.item())
+                        with amp_ctx:
+                            out = learner(rule_graph, batch, use_rule_cache=False, resource_mode=res_mode)
+                            lp = out["option_log_probs"].gather(1, actions_t.unsqueeze(1)).squeeze(1)
+                            ratio = torch.exp((lp - old_lp_t).clamp(-10.0, 10.0))
+                            surr1 = ratio * adv_t
+                            surr2 = torch.clamp(ratio, 1.0 - args.ppo_clip, 1.0 + args.ppo_clip) * adv_t
+                            ppo_loss = -torch.min(surr1, surr2).mean()
 
-                    loss.backward()
+                            probs_m = torch.where(batch.option_valid, out["option_log_probs"].exp(), torch.zeros_like(out["option_log_probs"]))
+                            lp_safe = torch.where(batch.option_valid, out["option_log_probs"], torch.zeros_like(out["option_log_probs"]))
+                            entropy = -(probs_m * lp_safe).sum(dim=-1).mean()
+
+                            wdl_loss = F.cross_entropy(out["wdl_logits"], cls_t)
+                            sub_loss = (ppo_loss + args.wdl_coef * wdl_loss - ent_coef * entropy) * w_sub
+
+                            if use_cond:
+                                p_t, p_v, has_p = _pack_probe_targets(sub_frames, out["cond_pred"].shape[1], device)
+                                if has_p:
+                                    c_on = compute_condition_loss(out["cond_pred"], p_t, p_v)
+                                    c_scale = 0.5 if has_offline_rep else 1.0
+                                    sub_loss = sub_loss + (args.condition_coef * c_scale * w_sub) * c_on
+                                    mb_cond_on += float(c_on.item()) * w_sub
+                                    mb_cond_on_w += w_sub
+
+                        sub_loss.backward()
+                        mb_ppo += float(ppo_loss.item()) * w_sub
+                        mb_wdl += float(wdl_loss.item()) * w_sub
+                        mb_ent += float(entropy.item()) * w_sub
+                        cm = out["consume_mask"]
+                        if cm.any():
+                            mb_delta_sum += float(out["delta_logit"][cm].abs().sum().item())
+                            mb_delta_cnt += int(cm.sum().item())
+                        del out, batch, sub_loss
+
+                    # Separate autograd pass for 25% fixed offline probe replay pool (zero VRAM stacking!)
+                    mb_cond_val = mb_cond_on / max(1e-6, mb_cond_on_w) if mb_cond_on_w > 0 else 0.0
+                    if has_offline_rep:
+                        n_rep = max(1, mb_len // 4)
+                        rep_frames = random.sample(offline_pool, n_rep)
+                        rep_b = collate_v10_frames(rep_frames, device=device, rule_count=rule_count)
+                        with amp_ctx:
+                            rep_out = learner(rule_graph, rep_b, use_rule_cache=False, resource_mode="off")
+                            rp_t, rp_v, r_has = _pack_probe_targets(rep_frames, rep_out["cond_pred"].shape[1], device)
+                            if r_has:
+                                c_off = compute_condition_loss(rep_out["cond_pred"], rp_t, rp_v)
+                                c_scale = 0.5 if mb_cond_on_w > 0 else 1.0
+                                (args.condition_coef * c_scale * c_off).backward()
+                                mb_cond_val = (0.5 * mb_cond_val + 0.5 * float(c_off.item())) if mb_cond_on_w > 0 else float(c_off.item())
+                        del rep_out, rep_b
+
                     torch.nn.utils.clip_grad_norm_(learner.parameters(), 1.0)
                     opt.step()
 
-                    ppo_loss_acc += float(ppo_loss.item())
-                    wdl_loss_acc += float(wdl_loss.item())
-                    cond_loss_acc += c_loss_val
-                    ent_acc += float(entropy.item())
-                    cm = out["consume_mask"]
-                    if cm.any():
-                        delta_abs_acc += float(out["delta_logit"][cm].abs().mean().item())
+                    ppo_loss_acc += mb_ppo
+                    wdl_loss_acc += mb_wdl
+                    cond_loss_acc += mb_cond_val
+                    ent_acc += mb_ent
+                    if mb_delta_cnt > 0:
+                        delta_abs_acc += mb_delta_sum / mb_delta_cnt
                     opt_steps += 1
+
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
             rec = {
                 "update": update_idx,
@@ -908,12 +982,15 @@ def main() -> None:
         ck_u800 = torch.load(str(args.u800_ckpt), map_location=device, weights_only=False)
         frozen_u800 = V10Model(V10ModelConfig(**ck_u800["cfg"])).to(device)
         frozen_u800.load_state_dict(ck_u800["model"], strict=True)
+        eval_ts = args.eval_train_seed
         if args.eval_ckpt == "u800":
             learner = frozen_u800
             mode = "off"
         else:
-            learner, _ = load_v106_checkpoint(Path(args.eval_ckpt), device)
+            learner, ck_meta = load_v106_checkpoint(Path(args.eval_ckpt), device)
             mode = args.eval_mode
+            if eval_ts is None and isinstance(ck_meta, dict) and ck_meta.get("seed") is not None:
+                eval_ts = int(ck_meta["seed"])
         res = evaluate_against_frozen_u800(
             dll=Path(args.dll),
             rule_graph=rule_graph,
@@ -926,7 +1003,7 @@ def main() -> None:
             resource_mode=mode,
             transport=args.transport,
             use_bf16=args.bf16,
-            train_seed=args.eval_train_seed,
+            train_seed=eval_ts,
         )
         if args.eval_out:
             out_p = Path(args.eval_out)

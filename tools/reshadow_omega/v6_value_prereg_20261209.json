@@ -1,0 +1,38 @@
+{
+  "schema": "reshadow.v6.value_smoke_registration.v1",
+  "scope": "one local post-C public-WDL-only optimizer step; no candidate selection or cloud deployment",
+  "dateLocal": "2026-12-09 23:10 UTC+8",
+  "trainSeeds": [
+    2026120967,
+    2026120968,
+    2026120969,
+    2026120970,
+    2026120971,
+    2026120972,
+    2026120973,
+    2026120974
+  ],
+  "expectedGames": 8,
+  "behaviorRnetSha256": "b4ea74f0036de0a68c5c064ab2e2ada590369373001f2b7a1c7af36260fb1451",
+  "basePtSha256": "622b45e594f336126a78e5789346496e5658d38a5adebd53252133beecc3a2c0",
+  "bankSha256": "d963c45dcdbe25bb2a74ff50e9f97492f2e7f6ae61de396005b26c30929f2d6b",
+  "baseReceiptSha256": "b66b7462a7b721f3703cbdb618a65e761ba859dcc23c039f77f097c914743cb6",
+  "strictNetSourceSha256": "472728f555d0edf4b707414b89f91486b51296866d6a6619f40628dd3e1e21b5",
+  "projection": "reshadow.v6a.strict_public_action_capture.v1",
+  "collection": "one predetermined first eligible natural main-phase root per episode; identical zero-search post-C actors at both seats, no selection on winner/branch result; exact deterministic replay from seed",
+  "invalidPolicy": "all eight eligible, terminal and reproducible across fresh reruns implicitly or no update; no synthetic/adversarial/fixture side labels",
+  "labels": "viewer loss=0 draw=1 win=2; one equally weighted observation per complete game, no class rebalancing",
+  "optimizer": {
+    "steps": 1,
+    "algorithm": "SGD",
+    "learningRate": 0.001,
+    "allowedKeys": [
+      "wdl_hid.weight",
+      "wdl_hid.bias",
+      "wdl_out.weight",
+      "wdl_out.bias"
+    ],
+    "unchangedControl": "unchanged post-C .pt and bitwise-identical policy logits for training roots; heldout play separate"
+  },
+  "output": "game/.omega-work/v6-research-dot-20261209-02/round2/value"
+}

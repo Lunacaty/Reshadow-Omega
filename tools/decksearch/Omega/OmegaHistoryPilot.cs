@@ -24,6 +24,8 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
     private readonly OmegaEncoder _encoder;
     private readonly IOmegaInferencer _inferencer;
     private readonly int _simulationBudget;
+    private readonly int _playoutCapFullBudget;
+    private readonly double _playoutCapFullProb;
     private readonly int _leafBatchSize;
     private readonly int _maxSearchDepth;
     private readonly int _maxSearchTurns;
@@ -227,7 +229,9 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         List<TrajectoryStepRecord> trajectorySink = null,
         bool? fastLeafEval = null,
         int maxSearchMs = 0,
-        bool recordChoicePolicy = false)
+        bool recordChoicePolicy = false,
+        int playoutCapFullBudget = 0,
+        double playoutCapFullProb = 0.0)
     {
         _encoder = encoder;
         _inferencer = inferencer;
@@ -235,8 +239,11 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         if (opponentRoster != null)
             _particles = new(opponentRoster, encoder.IndexToCardId);
         _simulationBudget = Math.Max(0, simulationBudget);
+        _playoutCapFullBudget = Math.Max(0, playoutCapFullBudget);
+        _playoutCapFullProb = Math.Clamp(playoutCapFullProb, 0.0, 1.0);
         // 263.md 5.2：低预算 (sims<=32) 收紧单树波宽上限为 3，避免同波次多 walker 撞在同一未展开子节点上
-        int effectiveLeafBatch = _simulationBudget is > 0 and <= 32 ? Math.Min(leafBatchSize, 3) : leafBatchSize;
+        int peakBudget = Math.Max(_simulationBudget, _playoutCapFullBudget);
+        int effectiveLeafBatch = peakBudget is > 0 and <= 32 ? Math.Min(leafBatchSize, 3) : leafBatchSize;
         _leafBatchSize = Math.Clamp(effectiveLeafBatch, 1, 64);
         _maxSearchDepth = Math.Clamp(maxSearchDepth, 1, 36);
         _maxSearchTurns = Math.Clamp(maxSearchTurns, 0, 4);
@@ -531,8 +538,12 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         float[] baseProbs = rootEval.PolicyProbs;
         LastSearchWdl = (rootEval.LossProb, rootEval.DrawProb, rootEval.WinProb);
         int gumbelWinner = -1;
+        bool pcrActive = _simulationBudget > 0 && _playoutCapFullBudget > _simulationBudget && _playoutCapFullProb > 0.0;
+        bool isFullSearch = !pcrActive || new Random(Seeds.Combine(stepSeed, 9137)).NextDouble() < _playoutCapFullProb;
+        int stepBudget = (pcrActive && isFullSearch) ? _playoutCapFullBudget : _simulationBudget;
+        int stepLeafBatch = stepBudget is > 0 and <= 32 ? Math.Min(_leafBatchSize, 3) : _leafBatchSize;
 
-        if (_simulationBudget > 0 && !runner.IsWaitingForInput)
+        if (stepBudget > 0 && !runner.IsWaitingForInput)
         {
             var beliefPrior = BuildBeliefDeckPrior(rootEval.OpponentDeckPosterior, runner.State, viewer);
             string opponentClan = runner.State.Players[1 - viewer].Leader?.Def?.Clan.Name;
@@ -569,7 +580,7 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
             // 仅作用于 rootNode.Priors（驱动 PUCT 试探被教师压成 0.1% 的冷门长线动作如拍引擎护符），
             // 绝不污染 rootNode.RawLogits（确保 Completed-Q 蒸馏目标纯净），且评估/实战（_useGumbelNoise=false）完全不触发。
             float[] rootPriors = rootEval.PolicyProbs;
-            if (_useGumbelNoise && rootPriors.Length > 1)
+            if (_useGumbelNoise && isFullSearch && rootPriors.Length > 1)
             {
                 double eps = double.TryParse(Environment.GetEnvironmentVariable("OMEGA_ROOT_DIRICHLET_EPS"),
                     System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double envEps)
@@ -641,11 +652,11 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
             // 放宽根节点候选宽度：Sequential Halving 总模拟次数由 _simulationBudget 硬锁定，放宽 maxM 几乎零额外算力，
             // 却能让排在第 3~8 名的正确出牌顺序（如先铺小怪再吃群体 Buff）真正进入搜索树比较。
             // N=16/20 -> maxM=8 (8->4->2 折半), N>=32 -> 8..12；也支持 OMEGA_ROOT_MAX_M 显式覆盖。
-            int defaultMaxM = _simulationBudget >= 4
-                ? (_simulationBudget <= 28
-                    ? Math.Clamp(_simulationBudget / 2, 2, 8)
-                    : Math.Clamp(_simulationBudget / 3, 8, 12))
-                : Math.Max(1, _simulationBudget);
+            int defaultMaxM = stepBudget >= 4
+                ? (stepBudget <= 28
+                    ? Math.Clamp(stepBudget / 2, 2, 8)
+                    : Math.Clamp(stepBudget / 3, 8, 12))
+                : Math.Max(1, stepBudget);
             if (int.TryParse(Environment.GetEnvironmentVariable("OMEGA_ROOT_MAX_M"), out int envMaxM) && envMaxM >= 2)
                 defaultMaxM = Math.Clamp(envMaxM, 2, 16);
             int maxM = Math.Min(legalActions.Count, defaultMaxM);
@@ -659,20 +670,20 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
             int rounds = Math.Max(1, (int)Math.Ceiling(Math.Log2(Math.Max(2, activeCandidates.Count))));
             int simsDone = 0;
 
-            for (int r = 0; r < rounds && simsDone < _simulationBudget && activeCandidates.Count > 0; r++)
+            for (int r = 0; r < rounds && simsDone < stepBudget && activeCandidates.Count > 0; r++)
             {
                 if (_maxSearchMs > 0 && searchWatch.ElapsedMilliseconds >= _maxSearchMs) break;
-                int remBudget = _simulationBudget - simsDone;
+                int remBudget = stepBudget - simsDone;
                 int visitsPerCand = Math.Max(1, remBudget / Math.Max(1, (rounds - r) * activeCandidates.Count));
                 var roundBatch = new List<int>(activeCandidates.Count * visitsPerCand);
                 for (int v = 0; v < visitsPerCand && roundBatch.Count < remBudget; v++)
                     for (int ci = 0; ci < activeCandidates.Count && roundBatch.Count < remBudget; ci++)
                         roundBatch.Add(activeCandidates[ci]);
-                // 每轮按 _leafBatchSize 切片批量评估
-                for (int offset = 0; offset < roundBatch.Count && simsDone < _simulationBudget; offset += _leafBatchSize)
+                // 每轮按 stepLeafBatch 切片批量评估
+                for (int offset = 0; offset < roundBatch.Count && simsDone < stepBudget; offset += stepLeafBatch)
                 {
                     if (_maxSearchMs > 0 && searchWatch.ElapsedMilliseconds >= _maxSearchMs) break;
-                    int waveSize = Math.Min(_leafBatchSize, Math.Min(roundBatch.Count - offset, _simulationBudget - simsDone));
+                    int waveSize = Math.Min(stepLeafBatch, Math.Min(roundBatch.Count - offset, stepBudget - simsDone));
                     var pendingLeaves = new List<(List<(HistoryNode Node, int ActIdx)> Path, List<(HistoryNode Node, int Action)> AvailabilityUpdates, HistoryNode ExpandParent, int ExpandActIdx, ulong ExpandPostHash, string ExpandKey, EncodedObservation[] LeafPages, int LeafActivePlayer, string[] LeafActionKeys, (float Loss, float Draw, float Win)? ImmediateWdl, EncodedObservation EvalStateObs, int EvalStateActive)>(waveSize);
 
                     var ownTails = new List<(int Leaf, MatchRunner Runner, PublicHandTracker Tracker)>();
@@ -1238,8 +1249,14 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
         }
 
         LastRootSearchProbs = baseProbs;
-        if (_simulationBudget > 0 && _trajectorySink != null && LastSimulationsSucceeded > 0)
-            RecordSearchTrajectoryStep(runner.State, viewer, handTracker, paginated.Pages, baseProbs, LabelSource.Search);
+        if (stepBudget > 0 && _trajectorySink != null && LastSimulationsSucceeded > 0)
+        {
+            bool recordPolicyTarget = !pcrActive || isFullSearch;
+            double sampleProb = pcrActive ? (isFullSearch ? _playoutCapFullProb : 1.0 - _playoutCapFullProb) : 1.0;
+            RecordSearchTrajectoryStep(runner.State, viewer, handTracker, paginated.Pages,
+                recordPolicyTarget ? baseProbs : null, LabelSource.Search,
+                rootBudget: stepBudget, policyTargetValid: recordPolicyTarget, rootSampleProbability: sampleProb);
+        }
         if (_simulationBudget == 0 && _sampleFromVisitDistribution)
         {
             LastRootSamplingProbs = SoftmaxLogits(rootEval.RawLogits, rootEval.RawLogits.Length, _temperature);
@@ -1255,17 +1272,19 @@ internal sealed class OmegaHistoryPilot : IAsyncTacticalAgent
     }
 
     private void RecordSearchTrajectoryStep(BattleState state, int viewer, PublicHandTracker tracker,
-        EncodedObservation[] pages, float[] targetPolicy, LabelSource source = LabelSource.Search)
+        EncodedObservation[] pages, float[] targetPolicy, LabelSource source = LabelSource.Search,
+        int? rootBudget = null, bool policyTargetValid = true, double rootSampleProbability = 1.0)
     {
-        if (_trajectorySink == null || pages == null || pages.Length == 0 || targetPolicy == null || targetPolicy.Length == 0)
+        if (_trajectorySink == null || pages == null || pages.Length == 0 || (policyTargetValid && (targetPolicy == null || targetPolicy.Length == 0)))
             return;
         var merged = OmegaActionAudit.MergeActionPages(pages);
         var (bag, slots) = TrajectorySerializer.CaptureGroundTruthForBelief(state, viewer, _encoder, merged);
         // 268.md P0-1：完整终局自对弈轨迹必须置 SearchWdl: null（非空 SearchWdl 仅用于截断重分析根，否则 AppendMatchSteps 必抛异常）
         _trajectorySink.Add(new TrajectoryStepRecord(
             viewer, state.TurnNumber, state.Players[viewer].Leader.Life / 20f,
-            state.Players[1 - viewer].Leader.Life / 20f, 0, merged, targetPolicy, bag, slots,
-            Source: source, RootBudget: _simulationBudget, SearchWdl: null));
+            state.Players[1 - viewer].Leader.Life / 20f, 0, merged, policyTargetValid ? targetPolicy : null, bag, slots,
+            Source: source, RootBudget: rootBudget ?? _simulationBudget, RootSampleProbability: rootSampleProbability,
+            PolicyTargetValid: policyTargetValid, SearchWdl: null));
     }
 
     private void RecordUnsearchedPhaseTrajectoryStep(BattleState state, int viewer, EncodedObservation obs,

@@ -31,6 +31,7 @@ from omega_core import (
     use_checkpoint_semantics,
 )
 from omega_optim import HybridMuonAdamW, ModelEma, adam_decay_exempt
+from v7_her_goals import extract_hindsight_goals
 
 
 def build_traj_dtype(num_cards: int) -> np.dtype:
@@ -191,10 +192,19 @@ def value_surprise_replay_weights(wdl_logits, wdl_targets, valid, mix):
     return torch.where(valid, relative_mass.clamp(0.25, 4).sqrt(), torch.ones_like(relative_mass))
 
 
-def terminal_head_losses(wdl_logits, wdl_targets, auxiliary_predictions, auxiliary_targets, valid, replay_weights=None):
+def terminal_head_losses(wdl_logits, wdl_targets, auxiliary_predictions, auxiliary_targets, valid, replay_weights=None, label_smooth=0.0):
     weights = valid.to(dtype=torch.float32)
     denominator = weights.sum().clamp_min(1)
-    outcome_rows = smoothed_wdl_cross_entropy(wdl_logits, wdl_targets)
+    if label_smooth > 0.0:
+        lbl = wdl_targets.clamp(0, 2).long()
+        logp = F.log_softmax(wdl_logits.float(), dim=-1)
+        chosen = logp.gather(-1, lbl.unsqueeze(-1)).squeeze(-1)
+        opposite = logp.gather(-1, (2 - lbl).unsqueeze(-1)).squeeze(-1)
+        draw_sym = 0.5 * (logp[..., 0] + logp[..., 2])
+        smooth_other = torch.where(lbl == 1, draw_sym, opposite)
+        outcome_rows = -((1.0 - label_smooth) * chosen + label_smooth * smooth_other)
+    else:
+        outcome_rows = smoothed_wdl_cross_entropy(wdl_logits, wdl_targets)
     outcome_weights = weights if replay_weights is None else weights * replay_weights
     outcome_loss = (outcome_rows * outcome_weights).sum() / outcome_weights.sum().clamp_min(1e-6)
     safe_auxiliary = torch.where(valid.unsqueeze(-1), auxiliary_targets, torch.zeros_like(auxiliary_targets))
@@ -325,6 +335,23 @@ def _train_pipeline(args, batch_scope):
         load_compatible_state_dict(model, args.init_ckpt, ast_bank, device)
         if args.upgrade_ast_parents:
             model.ast_enc.configure_ast_parents(True)
+    model.wdl_dropout = float(getattr(args, "wdl_dropout", 0.0) or 0.0)
+    pol_prior_scale = float(getattr(args, "pol_prior_scale", 0.0) or 0.0)
+    if pol_prior_scale > 0.0:
+        model.init_pol_prior(pol_prior_scale, seed=20261210)
+    wdl_prior_scale = float(getattr(args, "wdl_prior_scale", 0.0) or 0.0)
+    if wdl_prior_scale > 0.0:
+        model.init_wdl_prior(wdl_prior_scale, seed=20261211)
+    pop_iso = bool(getattr(args, "pop_member_isolation", False))
+    if pop_iso:
+        assert model.pol_heads > 1, "--pop-member-isolation requires --pol-heads > 1"
+        assert model.pol_member_w2 is not None and model.wdl_member_w2 is not None, (
+            "Hard assertion failed: per-member adapter/value parameters missing on model"
+        )
+    if wdl_prior_scale > 0.0 and model.pol_heads > 1:
+        assert model.wdl_prior_w2.abs().max().item() > 0.0, (
+            "Hard assertion failed: wdl_prior_w2 is all zero despite --wdl-prior-scale > 0"
+        )
 
     num_cards = model.num_cards
     zero_shot_mask = torch.zeros(num_cards, dtype=torch.bool, device=device)
@@ -437,6 +464,7 @@ def _train_pipeline(args, batch_scope):
     train_data, val_data, train_episodes, val_episodes = load_trajectory_splits(
         active_traj_files, trajectory_dtype, args.columnar_cache, split_sources, verify_cache=args.verify_cache)
     bc_train, bc_val = None, None
+    effective_replay_fraction = float(args.replay_bc_fraction)
     if args.replay_bc_file:
         if os.path.abspath(args.replay_bc_file) in {os.path.abspath(p) for p in args.traj_files}:
             raise ValueError("BC replay must be supplied separately from the active trajectories")
@@ -447,6 +475,17 @@ def _train_pipeline(args, batch_scope):
             train_episodes += bc_train_episodes
         else:
             bc_train = None
+    elif getattr(args, "elite_traj_file", None) and float(getattr(args, "elite_fraction", 0.0) or 0.0) > 0.0:
+        elite_path = args.elite_traj_file
+        if os.path.isfile(elite_path) and os.path.getsize(elite_path) > 0:
+            # Independent episode-hash split preserves exact train/val isolation while avoiding duplicate-content errors
+            # when an elite episode is still inside the sliding window.
+            elite_train, _, elite_tr_ep, _ = load_trajectory_splits(
+                [elite_path], trajectory_dtype, args.columnar_cache, None, verify_cache=args.verify_cache)
+            if len(elite_train):
+                bc_train = elite_train
+                effective_replay_fraction = float(args.elite_fraction)
+                train_episodes += elite_tr_ep
     cf_train, cf_val = None, None
     if args.counterfactual_weight > 0:
         if not args.counterfactual_file:
@@ -510,7 +549,7 @@ def _train_pipeline(args, batch_scope):
                 s.load_state_dict(st)
 
     use_muon = bool(getattr(args, "use_muon", False))
-    bc_count_cfg = (min(args.batch_size - 1, round(args.batch_size * args.replay_bc_fraction))
+    bc_count_cfg = (min(args.batch_size - 1, round(args.batch_size * effective_replay_fraction))
                     if bc_train is not None else 0)
     active_stride_cfg = max(1, args.batch_size - bc_count_cfg)
     total_steps = max(1, args.epochs * ((len(train_pages.heads) + active_stride_cfg - 1) // active_stride_cfg))
@@ -529,16 +568,23 @@ def _train_pipeline(args, batch_scope):
             scheds.append(torch.optim.lr_scheduler.LambdaLR(optimizer.muon, lr_lambda=lr_factor))
         scheduler = _MultiScheduler(scheds)
     else:
-        decay_p, nodecay_p = [], []
+        wdl_wd = float(getattr(args, "wdl_weight_decay", 1e-4) or 1e-4)
+        decay_p, wdl_decay_p, nodecay_p = [], [], []
         for pname, p in model.named_parameters():
             if not p.requires_grad:
                 continue
             if adam_decay_exempt(pname, p):
                 nodecay_p.append(p)
+            elif wdl_wd != 1e-4 and (pname.startswith("wdl_hid.") or pname.startswith("wdl_out.")):
+                wdl_decay_p.append(p)
             else:
                 decay_p.append(p)
+        param_groups = [{"params": decay_p, "weight_decay": 1e-4}]
+        if wdl_decay_p:
+            param_groups.append({"params": wdl_decay_p, "weight_decay": wdl_wd})
+        param_groups.append({"params": nodecay_p, "weight_decay": 0.0})
         optimizer = torch.optim.AdamW(
-            [{"params": decay_p, "weight_decay": 1e-4}, {"params": nodecay_p, "weight_decay": 0.0}],
+            param_groups,
             lr=args.lr, fused=(device.type == "cuda"),
         )
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_factor)
@@ -639,13 +685,14 @@ def _train_pipeline(args, batch_scope):
         vp_sum, vw_sum, va_sum, vb_sum = val_sums.cpu().tolist()
         d_n = max(1, v_cnt)
         vp_m, vw_m, va_m, vb_m = vp_sum / max(1, policy_count), vw_sum / max(1, value_count), va_sum / max(1, value_count), vb_sum / d_n
+        bel_comp_w = 0.0 if getattr(args, "disable_belief_loss", False) else 0.15
         return {
             "valPolicyLoss": round(vp_m, 4),
             "valPolicyRows": policy_count,
             "valWdlLoss": round(vw_m, 4),
             "valAuxLoss": round(va_m, 4),
             "valBeliefLoss": round(vb_m, 4),
-            "valComposite": round(vp_m + 0.30 * vw_m + 0.05 * va_m + 0.15 * vb_m, 4),
+            "valComposite": round(vp_m + 0.30 * vw_m + 0.05 * va_m + bel_comp_w * vb_m, 4),
             "valOutcomeRows": value_count,
         }
 
@@ -722,6 +769,18 @@ def _train_pipeline(args, batch_scope):
     if anchor_model is not None and args.rnad_kl > 0 and model.ast_enc.id_dropout > 0.15:
         model.ast_enc.id_dropout = 0.15
 
+    v7_her_w = float(getattr(args, "v7_her_weight", 0.0) or 0.0)
+    her_train = None
+    her_bc = None
+    if v7_her_w > 0.0:
+        t_her0 = time.time()
+        her_train = extract_hindsight_goals(train_data, seed=args.seed)
+        if bc_train is not None:
+            her_bc = extract_hindsight_goals(bc_train, seed=args.seed + 13)
+        n_her_valid = int(her_train[2].sum())
+        n_her_cards = int((her_train[1] >= 0).sum())
+        print(f"[V7-HER] Extracted hindsight goals in {time.time()-t_her0:.2f}s: valid={n_her_valid}/{len(train_data)} ({100.0*n_her_valid/max(1,len(train_data)):.1f}%), withNovelCard={n_her_cards}", flush=True)
+
     for epoch in range(first_epoch, args.epochs + 1):
         model.train()
         if saved_epoch is not None:
@@ -756,7 +815,7 @@ def _train_pipeline(args, batch_scope):
             cf_rng.bit_generator.state = saved_epoch["cf_rng"]
             saved_epoch = None
 
-        bc_count = (min(args.batch_size - 1, round(args.batch_size * args.replay_bc_fraction))
+        bc_count = (min(args.batch_size - 1, round(args.batch_size * effective_replay_fraction))
                     if bc_train is not None else 0)
         active_stride = max(1, args.batch_size - bc_count)
         raw_batches = (batch_scope.enter_context(DoubleBufferedBatches(train_data, ep_perm, next_batch, active_stride, device))
@@ -873,7 +932,9 @@ def _train_pipeline(args, batch_scope):
                 terminal_valid = (phases & 8) == 0
                 outcome_rows.add_(terminal_valid.sum())
                 prior_rows = ((phases >> 4) & 7) == 4
+                lethal_rows = ((phases >> 4) & 7) == 6
                 source_weight = torch.where(prior_rows, args.policy_prior_weight, 1.0)
+                source_weight = torch.where(lethal_rows, 1.5, source_weight)
                 phase_actor_rows = recorded_choice_rows(phases, chosen_act_t)
                 distill_pol = target_pol.masked_fill(phase_actor_rows[:, None], 0.0)
 
@@ -921,30 +982,55 @@ def _train_pipeline(args, batch_scope):
                         head_index = safe_h[:, None, None].expand(-1, pol_all.shape[1], 1)
                         choice_logits = pol_all.gather(2, head_index).squeeze(-1)
                         active_mask = F.one_hot(safe_h, num_classes=k_heads).float()
-                        boot_p = float(getattr(args, "bootstrap_mask_prob", 0.5))
-                        boot_mask = (torch.rand_like(active_mask) < boot_p).float() * (1.0 - active_mask) * 0.15
-                        head_weights = active_mask + boot_mask
+                        if pop_iso:
+                            # 严格整局成员隔离：成员 k 仅由 head_idx == k 的整局经验更新，零跨头平均污染
+                            head_weights = active_mask
+                        else:
+                            boot_p = float(getattr(args, "bootstrap_mask_prob", 0.5))
+                            boot_mask = (torch.rand_like(active_mask) < boot_p).float() * (1.0 - active_mask) * 0.15
+                            head_weights = active_mask + boot_mask
+                            lethal_head_weights = active_mask + (1.0 - active_mask) * 0.35
+                            head_weights = torch.where(lethal_rows.unsqueeze(-1), lethal_head_weights, head_weights)
                         row_valid = ((distill_pol.sum(dim=-1) > 0) & free_actions).float() * source_weight
                         w_hk = head_weights * row_valid.unsqueeze(-1)
                         loss_pol = (per_head_ce * w_hk).sum() / w_hk.sum().clamp_min(1.0)
                     else:
                         loss_pol = policy_target_loss(log_pi, distill_pol, source_weight, legal_mask=l_msk)
-                    loss_choice = terminal_choice_policy_loss(choice_logits, target_pol, chosen_act_t, wdl_logits,
+
+                    wdl_all = critic.get("wdl_all") if isinstance(critic, dict) else None
+                    if pop_iso and wdl_all is not None and wdl_all.shape[1] > 1:
+                        safe_wh = head_idx_t.clamp(0, wdl_all.shape[1] - 1)
+                        active_wdl_logits = wdl_all[torch.arange(len(safe_wh), device=device), safe_wh]
+                    else:
+                        active_wdl_logits = wdl_logits
+                    loss_choice = terminal_choice_policy_loss(choice_logits, target_pol, chosen_act_t, active_wdl_logits,
                         wdl_target, phase_actor_rows & terminal_valid & free_actions)
 
-                    # 2. 100% 真实对局胜平负 WDL 交叉熵
-                    loss_wdl, loss_aux = terminal_head_losses(wdl_logits, wdl_target, aux_preds, aux_targets,
-                        terminal_valid, replay_weights=surprise_weights)
+                    # 世界线/精英全胜样本策略专用开关：仅更新策略与选择头，屏蔽价值头防止全胜幸存者偏差污染
+                    value_valid = terminal_valid
+                    elite_value_mask = None
+                    if getattr(args, "elite_policy_only", False) and replay_count > 0:
+                        value_valid = terminal_valid.clone()
+                        value_valid[-replay_count:] = False
+                        elite_value_mask = torch.ones((len(terminal_valid),), device=device, dtype=torch.bool)
+                        elite_value_mask[-replay_count:] = False
 
-                    # 4. Opponent Belief Loss
-                    b_bel_mask = model.belief_candidates(clan, opp_b, zero_shot_mask)
-                    loss_bel_deck = model.belief_deck_loss(deck_post_logits, true_hid_bag, opp_b, b_bel_mask)
-                    loss_bel_slot = model.belief_slot_loss(slot_logits_all, true_slots, b_bel_mask)
+                    # 2. 100% 真实对局胜平负 WDL 交叉熵（pop_iso 开启时严格按整局成员隔离更新各自价值头）
+                    loss_wdl, loss_aux = terminal_head_losses(active_wdl_logits, wdl_target, aux_preds, aux_targets,
+                        value_valid, replay_weights=None, label_smooth=0.14)
 
-                    prediction_count = (deck_posterior.float() * b_bel_mask).sum(dim=1) / 40.
-                    observed_count = (true_hid_bag * b_bel_mask).sum(dim=1) / 40.
-                    loss_bel = loss_bel_deck + 0.25 * loss_bel_slot + 0.05 * F.smooth_l1_loss(
-                        prediction_count, observed_count)
+                    # 4. Opponent Belief Loss (masked out when --disable-belief-loss is set for deckless dummy bootcamp)
+                    if getattr(args, "disable_belief_loss", False):
+                        loss_bel = torch.zeros((), device=device, dtype=torch.float32)
+                    else:
+                        b_bel_mask = model.belief_candidates(clan, opp_b, zero_shot_mask)
+                        loss_bel_deck = model.belief_deck_loss(deck_post_logits, true_hid_bag, opp_b, b_bel_mask)
+                        loss_bel_slot = model.belief_slot_loss(slot_logits_all, true_slots, b_bel_mask)
+
+                        prediction_count = (deck_posterior.float() * b_bel_mask).sum(dim=1) / 40.
+                        observed_count = (true_hid_bag * b_bel_mask).sum(dim=1) / 40.
+                        loss_bel = loss_bel_deck + 0.25 * loss_bel_slot + 0.05 * F.smooth_l1_loss(
+                            prediction_count, observed_count)
 
                     # 5. R-NaD 正则化锚点策略变换 (排除强制单动作行)
                     loss_rnad = torch.tensor(0.0, device=device)
@@ -998,14 +1084,54 @@ def _train_pipeline(args, batch_scope):
                         loss_repel = -((bounded_kl * repel_valid * repel_mult).sum() / repel_valid.sum().clamp_min(1.0))
 
                     # V5: 策略主导的均衡损失配比，防止辅助/信念头在早期压垮策略头并引发 Epoch-2 过拟合早停
-                    total_loss = loss_pol + 0.50 * loss_wdl + 0.10 * loss_aux + 0.35 * loss_bel + args.rnad_kl * loss_rnad + repel_w * loss_repel
+                    total_loss = loss_pol + 0.25 * loss_wdl + 0.10 * loss_aux + 0.35 * loss_bel + args.rnad_kl * loss_rnad + repel_w * loss_repel
                     total_loss = total_loss + args.phase_policy_weight * loss_choice
+                    # V5.3 通用自模仿学习 (Self-Imitation Learning): 对超预期胜局的实际执行动作施加正优势加权 NLL
+                    sil_w = float(getattr(args, "sil_weight", 0.0) or 0.0)
+                    if sil_w > 0.0:
+                        sil_ok = ((phases & 3) == 0) & terminal_valid & free_actions & (chosen_act_t >= 0) & (chosen_act_t < l_msk.shape[1])
+                        if sil_ok.any():
+                            safe_c = chosen_act_t.clamp(0, l_msk.shape[1] - 1)
+                            sil_legal = l_msk.gather(1, safe_c.unsqueeze(-1)).squeeze(-1)
+                            sil_ok = sil_ok & sil_legal
+                            if sil_ok.any():
+                                wdl_p = F.softmax(wdl_logits.detach().float(), dim=-1)
+                                v_exp = wdl_p[:, 2] + 0.5 * wdl_p[:, 1]
+                                z_out = wdl_target.float() / 2.0
+                                adv_pos = torch.clamp(z_out - v_exp, min=0.0)
+                                sil_logp = F.log_softmax(
+                                    choice_logits.float().masked_fill(~l_msk, -1e9), dim=-1
+                                ).gather(1, safe_c.unsqueeze(-1)).squeeze(-1)
+                                sil_mask_f = sil_ok.float()
+                                loss_sil = -((adv_pos * sil_logp * sil_mask_f).sum() / sil_mask_f.sum().clamp_min(1.0))
+                                total_loss = total_loss + sil_w * loss_sil
+                    # 双边主阶段优势更新（正优势强化超预期赢法 + 负优势有界 Unlikelihood 抑制早期乱交败着）
+                    bi_adv_w = float(getattr(args, "bilateral_adv_weight", 0.0) or 0.0)
+                    if bi_adv_w > 0.0:
+                        bi_ok = ((phases & 3) == 0) & terminal_valid & free_actions & (chosen_act_t >= 0) & (chosen_act_t < l_msk.shape[1])
+                        if bi_ok.any():
+                            safe_bc = chosen_act_t.clamp(0, l_msk.shape[1] - 1)
+                            bi_ok = bi_ok & l_msk.gather(1, safe_bc.unsqueeze(-1)).squeeze(-1)
+                            if bi_ok.any():
+                                wdl_bp = F.softmax(active_wdl_logits.detach().float(), dim=-1)
+                                v_b = wdl_bp[:, 2] + 0.5 * wdl_bp[:, 1]
+                                z_b = wdl_target.float() / 2.0
+                                adv_b = torch.clamp(z_b - v_b, min=-1.0, max=1.0)
+                                bi_logits = choice_logits.float().masked_fill(~l_msk, -1e9)
+                                bi_logp = F.log_softmax(bi_logits, dim=-1).gather(1, safe_bc.unsqueeze(-1)).squeeze(-1)
+                                bi_prob = bi_logp.exp().clamp(1e-6, 1.0 - 1e-4)
+                                pos_term = torch.clamp(adv_b, min=0.0) * (-bi_logp)
+                                neg_term = torch.clamp(-adv_b, min=0.0) * (-torch.log((1.0 - bi_prob).clamp_min(1e-4)))
+                                bi_mask_f = bi_ok.float()
+                                loss_bi_adv = ((pos_term + neg_term) * bi_mask_f).sum() / bi_mask_f.sum().clamp_min(1.0)
+                                total_loss = total_loss + bi_adv_w * loss_bi_adv
                     # Phase 1.3 方案 A：动作后果辅助学习（DynamicsAuxHead，与主干联合反向传播）
                     loss_dyn_s = torch.zeros((), device=device, dtype=torch.float32)
                     loss_dyn_h = torch.zeros((), device=device, dtype=torch.float32)
                     k_head_kl = torch.zeros((), device=device, dtype=torch.float32)
                     if isinstance(critic, dict) and "pol_all" in critic and critic["pol_all"].shape[-1] > 1:
-                        with torch.no_grad():
+                        head_div_w = float(getattr(args, "head_diversity_kl", 0.0) or 0.0)
+                        with torch.enable_grad() if head_div_w > 0.0 else torch.no_grad():
                             # pol_all shape: (B, A, K)
                             pa_m = critic["pol_all"].float().masked_fill(~l_msk.unsqueeze(-1), -1e9)
                             pa_logp = F.log_softmax(pa_m, dim=1)
@@ -1013,6 +1139,11 @@ def _train_pipeline(args, batch_scope):
                             p_bar = pa_p.mean(dim=-1, keepdim=True).clamp_min(1e-8)
                             kl_row = (pa_p * (pa_logp - p_bar.log())).sum(dim=1).mean(dim=-1)
                             k_head_kl = (kl_row * policy_valid).sum() / policy_valid.sum().clamp_min(1.0)
+                            if head_div_w > 0.0:
+                                div_cap = float(getattr(args, "head_diversity_cap", 0.15) or 0.15)
+                                bounded_div = (kl_row.clamp_max(div_cap) * policy_valid).sum() / policy_valid.sum().clamp_min(1.0)
+                                total_loss = total_loss - head_div_w * bounded_div
+                                k_head_kl = k_head_kl.detach()
                     dyn_s_w = float(getattr(args, "dyn_loss_weight", 0.25))
                     dyn_h_w = float(getattr(args, "dyn_hand_weight", 0.15))
                     if (dyn_s_w > 0.0 or dyn_h_w > 0.0) and isinstance(critic, dict) and "joint" in critic and hasattr(model, "compute_dynamics_aux"):
@@ -1034,23 +1165,65 @@ def _train_pipeline(args, batch_scope):
                                     )
                                     total_loss = total_loss + dyn_h_w * loss_dyn_h
                     priv_ctx = critic["critic"] if isinstance(critic, dict) and "critic" in critic else critic
-                    priv_w = float(getattr(args, "priv_critic_weight", 0.25))
+                    priv_w = 0.0 if getattr(args, "disable_belief_loss", False) else float(getattr(args, "priv_critic_weight", 0.25))
                     if priv_w > 0.0 and hasattr(model, "compute_privileged_wdl"):
                         priv_logits = model.compute_privileged_wdl(true_hid_bag, true_slots, context=priv_ctx, detach_public=True)
                         priv_ce = smoothed_wdl_cross_entropy(priv_logits, wdl_target)
-                        tv_f = terminal_valid.float()
+                        tv_f = value_valid.float()
                         loss_priv = (priv_ce * tv_f).sum() / tv_f.sum().clamp_min(1.0)
                         total_loss = total_loss + priv_w * loss_priv
                     hl_w = float(getattr(args, "hl_gauss_weight", 0.05))
                     if hl_w > 0.0 and hasattr(model, "compute_hl_gauss_logits"):
                         m_log, r_log = model.compute_hl_gauss_logits(priv_ctx)
-                        safe_aux = torch.where(terminal_valid[:, None], aux_targets, 0.0)
+                        safe_aux = torch.where(value_valid[:, None], aux_targets, 0.0)
                         m_tgt = hl_gauss_targets(safe_aux[:, 1] + safe_aux[:, 2], -3.0, 3.0, 15)
                         r_tgt = hl_gauss_targets(safe_aux[:, 3], 0.0, 1.5, 15)
                         # 263.md 4.1：对两个 HL-Gauss 头取均值而非相加，防止辅助损失压垮策略梯度
                         hl_row = 0.5 * (-(m_tgt * F.log_softmax(m_log.float(), dim=-1)).sum(dim=-1) - (r_tgt * F.log_softmax(r_log.float(), dim=-1)).sum(dim=-1))
-                        tv_f = terminal_valid.float()
+                        tv_f = value_valid.float()
                         total_loss = total_loss + hl_w * ((hl_row * tv_f).sum() / tv_f.sum().clamp_min(1.0))
+                    dc_w = float(getattr(args, "dual_clock_weight", 0.10))
+                    if dc_w > 0.0 and hasattr(model, "compute_dual_clock_preds"):
+                        dc_pred = model.compute_dual_clock_preds(priv_ctx).float()
+                        own_life = e_fts[:, 0, 3].clamp_min(0.0) * 20.0
+                        foe_life = e_fts[:, 0, 4].clamp_min(0.0) * 20.0
+                        is_board = (~p_msk) & ((e_fts[:, :, 0] == 6.0) | (e_fts[:, :, 0] == 7.0)) & (e_fts[:, :, 7] > 0.5)
+                        own_b_atk = ((is_board & (e_fts[:, :, 1] > 0.0)).float() * (e_fts[:, :, 4].clamp_min(0.0) * 10.0)).sum(dim=-1)
+                        foe_b_atk = ((is_board & (e_fts[:, :, 1] < 0.0)).float() * (e_fts[:, :, 4].clamp_min(0.0) * 10.0)).sum(dim=-1)
+                        own_ward = ((is_board & (e_fts[:, :, 1] > 0.0) & (e_fts[:, :, 12] > 0.5)).float() * (e_fts[:, :, 5].clamp_min(0.0) * 10.0)).sum(dim=-1)
+                        foe_ward = ((is_board & (e_fts[:, :, 1] < 0.0) & (e_fts[:, :, 12] > 0.5)).float() * (e_fts[:, :, 5].clamp_min(0.0) * 10.0)).sum(dim=-1)
+                        static_def = ((own_life + own_ward) / foe_b_atk.clamp_min(1.0) / 10.0).clamp(0.0, 1.5)
+                        static_off = ((foe_life + foe_ward) / own_b_atk.clamp_min(1.0) / 10.0).clamp(0.0, 1.5)
+                        rem_t = aux_targets[:, 3].float().clamp(0.0, 1.5)
+                        dc_tgt = torch.stack([rem_t, rem_t, static_def, static_off], dim=-1)
+                        loss_m = (value_valid & (wdl_target == 0)).float()
+                        win_m = (value_valid & (wdl_target == 2)).float()
+                        all_m = elite_value_mask.float() if elite_value_mask is not None else torch.ones_like(loss_m)
+                        dc_mask = torch.stack([loss_m, win_m, all_m, all_m], dim=-1)
+                        dc_err = F.smooth_l1_loss(dc_pred, dc_tgt, reduction="none") * dc_mask
+                        total_loss = total_loss + dc_w * (dc_err.sum() / dc_mask.sum().clamp_min(1.0))
+                    if v7_her_w > 0.0 and her_train is not None and isinstance(critic, dict) and "joint" in critic and hasattr(model, "compute_v7_her_losses"):
+                        g_sc_np = her_train[0][active_indices]
+                        g_cid_np = her_train[1][active_indices]
+                        g_val_np = her_train[2][active_indices]
+                        if bc_indices is not None and her_bc is not None:
+                            g_sc_np = np.concatenate([g_sc_np, her_bc[0][bc_indices]], axis=0)
+                            g_cid_np = np.concatenate([g_cid_np, her_bc[1][bc_indices]], axis=0)
+                            g_val_np = np.concatenate([g_val_np, her_bc[2][bc_indices]], axis=0)
+                        elif bc_indices is not None:
+                            pad_n = len(bc_indices)
+                            g_sc_np = np.concatenate([g_sc_np, np.zeros((pad_n, 8), dtype=np.float32)], axis=0)
+                            g_cid_np = np.concatenate([g_cid_np, np.full((pad_n,), -1, dtype=np.int64)], axis=0)
+                            g_val_np = np.concatenate([g_val_np, np.zeros((pad_n,), dtype=np.bool_)], axis=0)
+                        g_sc_t = torch.from_numpy(g_sc_np).to(device)
+                        g_cid_t = torch.from_numpy(g_cid_np).to(device)
+                        g_val_t = torch.from_numpy(g_val_np).to(device)
+                        l_gc, l_reach, l_g2w = model.compute_v7_her_losses(
+                            priv_ctx.state_sum, critic["joint"], l_msk, chosen_act_t,
+                            wdl_target, terminal_valid, priv_ctx.card_embeddings,
+                            g_sc_t, g_cid_t, g_val_t,
+                        )
+                        total_loss = total_loss + v7_her_w * (l_gc + 0.5 * l_reach + 0.35 * l_g2w)
                     if cf_train is not None:
                         subset = cf_train[cf_rng.integers(len(cf_train), size=min(64, len(cf_train)))]
                         cf_loss = transition_loss(subset, training=True, card_tables=card_tables)
@@ -1234,19 +1407,20 @@ def _train_pipeline(args, batch_scope):
             seen[known_indices[known_indices >= 0]] = True
             seen |= shard["own_bag"][sl].any(axis=0) | shard["opp_bag"][sl].any(axis=0) | shard["true_opp_hid_bag"][sl].any(axis=0)
     wdl_calibration = None
-    if calibration_rows is not None:
+    cal_source = calibration_rows if calibration_rows is not None else (val_data if len(val_data) >= 64 else None)
+    if cal_source is not None:
         from calibrate_wdl_temperature import fit_and_apply_wdl_temperature
         model.eval()
         cal_logits, cal_targets = [], []
         with torch.no_grad():
             cal_tables = model.ast_enc.compute_card_tables(training_mode=False, zero_shot_mask=zero_shot_mask)
             cal_indices = (
-                np.unique(np.linspace(0, len(calibration_rows) - 1, 4000).round().astype(np.int64))
-                if len(calibration_rows) > 4000
-                else np.arange(len(calibration_rows), dtype=np.int64)
+                np.unique(np.linspace(0, len(cal_source) - 1, 4000).round().astype(np.int64))
+                if len(cal_source) > 4000
+                else np.arange(len(cal_source), dtype=np.int64)
             )
             for st in range(0, len(cal_indices), args.batch_size):
-                vb = calibration_rows[cal_indices[st:st + args.batch_size]]
+                vb = cal_source[cal_indices[st:st + args.batch_size]]
                 valid_out = (vb["phase_flag"] & (8 | CONTINUATION_PAGE)) == 0
                 if not valid_out.any():
                     continue
@@ -1265,10 +1439,13 @@ def _train_pipeline(args, batch_scope):
                     )
                 cal_logits.append(wl.float().cpu())
                 cal_targets.append(torch.from_numpy(vb["wdl"].astype(np.int64)))
-        if not cal_logits or sum(len(logits) for logits in cal_logits) < 32:
+        if cal_logits and sum(len(logits) for logits in cal_logits) >= 32:
+            wdl_calibration = fit_and_apply_wdl_temperature(
+                model, torch.cat(cal_logits, dim=0), torch.cat(cal_targets, dim=0), min_temp=0.7, max_temp=4.0
+            )
+            print("[wdl-cal] " + json.dumps(wdl_calibration, ensure_ascii=False), flush=True)
+        elif calibration_rows is not None:
             raise ValueError("WDL calibration requires at least 32 valid held-out decisions")
-        if cal_logits:
-            wdl_calibration = fit_and_apply_wdl_temperature(model, torch.cat(cal_logits, dim=0), torch.cat(cal_targets, dim=0))
 
     # 分卡组策略诊断（entropy / stepKl / peakKl）：供动态 Peak 状态机判断是否已偏离旧峰与是否收敛
     deck_stats = {}
@@ -1439,6 +1616,14 @@ if __name__ == "__main__":
     p.add_argument("--dyn-loss-weight", type=float, default=0.25, help="Phase 1.3 方案 A 标量差值辅助损失权重")
     p.add_argument("--dyn-hand-weight", type=float, default=0.15, help="Phase 1.3 方案 A 手牌变形分类辅助损失权重")
     p.add_argument("--bootstrap-mask-prob", type=float, default=0.5, help="Phase 1.4 非活跃探索头独立 Bootstrap 掩码概率")
+    p.add_argument("--pol-prior-scale", type=float, default=0.0, help="Frozen zero-mean orthogonal randomized prior scale for K>1 policy heads")
+    p.add_argument("--wdl-prior-scale", type=float, default=0.0, help="Frozen zero-mean randomized value prior scale on player-visible state_sum")
+    p.add_argument("--pop-member-isolation", action="store_true", help="Strict per-episode member isolation for K>1 policy & value heads")
+    p.add_argument("--bilateral-adv-weight", type=float, default=0.0, help="Bilateral main-phase advantage weight (positive NLL + bounded negative unlikelihood)")
+    p.add_argument("--head-diversity-kl", type=float, default=0.0, help="Bounded inter-head JS diversity weight")
+    p.add_argument("--head-diversity-cap", type=float, default=0.15, help="Per-state cap (nats) for inter-head JS diversity")
+    p.add_argument("--wdl-dropout", type=float, default=0.0, help="Dropout applied to WDL value head hidden layer during training")
+    p.add_argument("--wdl-weight-decay", type=float, default=1e-4, help="Weight decay specifically for WDL value head weights")
     p.add_argument("--rnad-kl", type=float, default=0.05)
     p.add_argument("--repel-ckpts", nargs="*", default=None, help="Frozen archive peak checkpoints for bounded Min-KL repulsion")
     p.add_argument("--repel-kl", type=float, default=0.0, help="Bounded repulsive KL weight (0=disabled)")
@@ -1488,6 +1673,18 @@ if __name__ == "__main__":
                    help="Terminal-outcome policy loss for logged mulligan and prompt decisions")
     p.add_argument("--value-surprise-mix", type=float, default=0.0,
                    help="Mixture proportion for terminal WDL surprise replay with partial importance correction")
+    p.add_argument("--sil-weight", type=float, default=0.0,
+                   help="Generic Self-Imitation Learning weight on positive-advantage chosen actions")
+    p.add_argument("--v7-her-weight", type=float, default=0.0,
+                   help="V7-HER training-time Hindsight Goal-Conditioned Policy + Reachability + G2W weight")
+    p.add_argument("--disable-belief-loss", action="store_true",
+                   help="Zero out opponent belief & privileged critic losses (for deckless dummy bootcamp)")
+    p.add_argument("--elite-traj-file", default=None,
+                   help="Optional mined positive-surprise elite trajectory (.otraj) for upsampled replay")
+    p.add_argument("--elite-fraction", type=float, default=0.0,
+                   help="Per-batch sampling fraction from --elite-traj-file (in [0, 0.5])")
+    p.add_argument("--elite-policy-only", action="store_true",
+                   help="Mask WDL/Priv/HL-Gauss/Dual-Clock value losses on --elite-traj-file rows so all-win worldline samples train policy/choice heads only")
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=1.5e-3)
@@ -1495,6 +1692,7 @@ if __name__ == "__main__":
     p.add_argument("--wdl-deck-dropout", type=float, default=0.35)
     p.add_argument("--priv-critic-weight", type=float, default=0.25)
     p.add_argument("--hl-gauss-weight", type=float, default=0.05)
+    p.add_argument("--dual-clock-weight", type=float, default=0.10, help="双时钟辅助头损失权重（防御生存/进攻斩杀时钟）")
     p.add_argument("--ema-decay", type=float, default=0.0)
     p.add_argument("--use-muon", action="store_true")
     p.add_argument("--confident-prob-thresh", type=float, default=0.92)

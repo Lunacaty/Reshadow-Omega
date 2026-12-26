@@ -1,0 +1,14 @@
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\bin\Release\net10.0\OvernightControl.exe
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\bin\Release\net10.0\OvernightControl.deps.json
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\bin\Release\net10.0\OvernightControl.runtimeconfig.json
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\bin\Release\net10.0\OvernightControl.dll
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\bin\Release\net10.0\OvernightControl.pdb
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\obj\Release\net10.0\Control.GeneratedMSBuildEditorConfig.editorconfig
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\obj\Release\net10.0\Control.AssemblyInfoInputs.cache
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\obj\Release\net10.0\Control.AssemblyInfo.cs
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\obj\Release\net10.0\Control.csproj.CoreCompileInputs.cache
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\obj\Release\net10.0\OvernightControl.dll
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\obj\Release\net10.0\refint\OvernightControl.dll
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\obj\Release\net10.0\OvernightControl.pdb
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\obj\Release\net10.0\Control.genruntimeconfig.cache
+E:\text\reshadow\tools\reshadow_omega\fighter2_control_collector\obj\Release\net10.0\ref\OvernightControl.dll

@@ -1,0 +1,14 @@
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\obj\Release\net10.0\ValueCapture.GeneratedMSBuildEditorConfig.editorconfig
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\bin\Release\net10.0\V6ValueCapture.exe
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\bin\Release\net10.0\V6ValueCapture.deps.json
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\bin\Release\net10.0\V6ValueCapture.runtimeconfig.json
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\bin\Release\net10.0\V6ValueCapture.dll
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\bin\Release\net10.0\V6ValueCapture.pdb
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\obj\Release\net10.0\ValueCapture.AssemblyInfoInputs.cache
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\obj\Release\net10.0\ValueCapture.AssemblyInfo.cs
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\obj\Release\net10.0\ValueCapture.csproj.CoreCompileInputs.cache
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\obj\Release\net10.0\V6ValueCapture.dll
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\obj\Release\net10.0\refint\V6ValueCapture.dll
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\obj\Release\net10.0\V6ValueCapture.pdb
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\obj\Release\net10.0\ValueCapture.genruntimeconfig.cache
+E:\text\reshadow\tools\reshadow_omega\v6_value_capture\obj\Release\net10.0\ref\V6ValueCapture.dll

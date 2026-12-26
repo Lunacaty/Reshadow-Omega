@@ -2400,9 +2400,29 @@ internal static class OmegaTrainingPipeline
             return 1;
         }
 
-        using var infA = new NativeSimdInferencer(rnetChallenger);
-        using var infB = (!string.Equals(defenderSpec, "legacy", StringComparison.OrdinalIgnoreCase) && File.Exists(defenderSpec))
-            ? new NativeSimdInferencer(defenderSpec) : null;
+        bool useCudaBench = (Environment.GetEnvironmentVariable("OMEGA_USE_CUDA") == "1" && sims > 0)
+            || Environment.GetEnvironmentVariable("OMEGA_BENCH_CUDA") == "1";
+        string repoRoot = Directory.GetParent(gameRoot)!.FullName;
+        string envAst = Environment.GetEnvironmentVariable("OMEGA_AST_BANK");
+        string effectiveAst = !string.IsNullOrWhiteSpace(envAst) && File.Exists(envAst)
+            ? envAst
+            : File.Exists(astBank)
+                ? astBank
+                : Path.Combine(repoRoot, "tools", "decksearch", "models", "adapted_43d39ed55785_ast.json");
+        string ckptA = Path.ChangeExtension(rnetChallenger, ".pt");
+        string ckptB = (!string.Equals(defenderSpec, "legacy", StringComparison.OrdinalIgnoreCase) && File.Exists(defenderSpec))
+            ? Path.ChangeExtension(defenderSpec, ".pt") : null;
+        bool sharedCuda = useCudaBench && File.Exists(ckptA) && File.Exists(effectiveAst);
+        bool cudaB = sharedCuda && ckptB != null && File.Exists(ckptB);
+        ManagedCudaInferencer managedCuda = sharedCuda
+            ? ManagedCudaInferencer.CreateOnPolicy(gameRoot, effectiveAst, ckptA, rnetChallenger, Array.Empty<int>(), cudaB ? new[] { ckptB } : null)
+            : null;
+        using IOmegaInferencer infA = managedCuda ?? (IOmegaInferencer)new NativeSimdInferencer(rnetChallenger);
+        IOmegaInferencer infB = (!string.Equals(defenderSpec, "legacy", StringComparison.OrdinalIgnoreCase) && File.Exists(defenderSpec))
+            ? (cudaB ? managedCuda!.UseOpponent(1, defenderSpec) : new NativeSimdInferencer(defenderSpec))
+            : null;
+        using IDisposable infBDispose = cudaB ? null : infB;
+        Console.WriteLine($"[DeckBench] backend infA={infA.GetType().Name} infB={(infB != null ? infB.GetType().Name : "Legacy")} ast={Path.GetFileName(effectiveAst)}");
         var res = EvaluateDecksVsBenchmark(workerPools, encoder, infA, infB, ladder, benchDeck,
             gamesPerDeck: Math.Clamp(gamesPerDeck, 2, 400), sims: Math.Max(0, sims), baseSeed: 720000);
         double avgWr = res.Count > 0 ? res.Values.Average(v => v.WinRate) : 0.0;
@@ -3384,10 +3404,27 @@ internal static class OmegaTrainingPipeline
             : null;
         int stage5Sims = Setting("OMEGA_STAGE5_SIMS", 24, 0, 64);
         int lethalNodes = Setting("OMEGA_STAGE5_LETHAL_NODES", 128, 1, 950);
+        int pcrFastSims = Setting("OMEGA_PCR_FAST_SIMS", 0, 0, 64);
+        int pcrFullSims = Setting("OMEGA_PCR_FULL_SIMS", 0, 0, 128);
+        double pcrFullProb = double.TryParse(
+            Environment.GetEnvironmentVariable("OMEGA_PCR_FULL_PROB"),
+            System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out double parsedPcrProb)
+            ? Math.Clamp(parsedPcrProb, 0.0, 1.0)
+            : 0.0;
+        bool pcrEnabled = pcrFullSims > 0 && pcrFullProb > 0.0;
+        int selfPlayBaseSims = pcrEnabled ? (pcrFastSims > 0 ? pcrFastSims : Math.Max(4, stage5Sims)) : stage5Sims;
+        int selfPlayFullSims = pcrEnabled ? Math.Max(selfPlayBaseSims, pcrFullSims) : 0;
+        double selfPlayFullProb = pcrEnabled ? pcrFullProb : 0.0;
+        int dummyRatioPct = Setting("OMEGA_DUMMY_RATIO_PCT", 0, 0, 100);
+        int maxSearchTurns = Setting("OMEGA_MAX_SEARCH_TURNS", 1, 1, 3);
         bool recordChoicePolicy = Environment.GetEnvironmentVariable("OMEGA_LEARN_CHOICE_POLICY") == "1";
-        object collectionSemantics = recordChoicePolicy
-            ? new { episodeOffset, stage5Sims, lethalNodes, recordChoicePolicy }
-            : new { episodeOffset, stage5Sims, lethalNodes };
+        object collectionSemantics = (pcrEnabled || dummyRatioPct > 0 || maxSearchTurns != 1)
+            ? new { episodeOffset, stage5Sims, lethalNodes, recordChoicePolicy, selfPlayBaseSims, selfPlayFullSims, selfPlayFullProb, dummyRatioPct, maxSearchTurns }
+            : (recordChoicePolicy
+                ? (object)new { episodeOffset, stage5Sims, lethalNodes, recordChoicePolicy }
+                : new { episodeOffset, stage5Sims, lethalNodes });
         var shards = CaptureShards(outPath, encoder, decks, "gumbel-selfplay", games, baseSeed, zeroShotExcludedIds,
             [currentModel.WeightFingerprint, historicalAnchorModel.WeightFingerprint], excludedCores: excludedCores,
             semantics: collectionSemantics);
@@ -3490,10 +3527,11 @@ internal static class OmegaTrainingPipeline
 
                 // Phase 1.1：启用全阶段自回归控制（useAutoregressiveChoice: true），消除多选/弃牌/模式选择的静默硬编码截断
                 ITacticalAgent a0 = new OmegaHistoryPilot(encoder, scopedCur0,
-                    simulationBudget: stage5Sims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: 1,
+                    simulationBudget: selfPlayBaseSims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: maxSearchTurns,
                     enableEnemyResponse: true, useGumbelNoise: true, useAutoregressiveChoice: true,
                     maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes, trajectorySink: steps,
-                    recordChoicePolicy: recordChoicePolicy);
+                    recordChoicePolicy: recordChoicePolicy,
+                    playoutCapFullBudget: selfPlayFullSims, playoutCapFullProb: selfPlayFullProb);
 
                 int mode = episode % 20;
                 IOmegaInferencer histOpponent = (historicalPool != null && historicalPool.Count > 0)
@@ -3501,22 +3539,33 @@ internal static class OmegaTrainingPipeline
                     : historicalAnchorModel;
                 ITacticalAgent a1 = mode < 12
                     ? new OmegaHistoryPilot(encoder, scopedCur1,
-                        simulationBudget: stage5Sims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: 1,
+                        simulationBudget: selfPlayBaseSims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: maxSearchTurns,
                         enableEnemyResponse: true, useGumbelNoise: true, useAutoregressiveChoice: true,
                         maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes, trajectorySink: steps,
-                        recordChoicePolicy: recordChoicePolicy)
+                        recordChoicePolicy: recordChoicePolicy,
+                        playoutCapFullBudget: selfPlayFullSims, playoutCapFullProb: selfPlayFullProb)
                     : new OmegaHistoryPilot(encoder, histOpponent,
                         simulationBudget: anchorSims, leafBatchSize: 4, maxSearchDepth: 16, maxSearchTurns: 1,
                         enableEnemyResponse: true, useGumbelNoise: false, useAutoregressiveChoice: true,
                         maskedZeroShotCardIds: zsMask, pool: rt, exactLethalNodeLimit: lethalNodes);
 
-                var (_, winner) = Environment.GetEnvironmentVariable("OMEGA_SYNCHRONOUS_MATCHES") == "1"
-                    ? PlayAndRecordMatch(rt, vw, encoder, d0, d1, a0, a1, seed, episode & 1,
-                        recordFromTeacherP0: false, recordFromTeacherP1: false, externalSink: steps, maskedZeroShotCardIds: zsMask,
-                        headIdxP0: head0, headIdxP1: head1)
-                    : await PlayAndRecordMatchAsync(rt, vw, encoder, d0, d1, a0, a1, seed, episode & 1,
-                        recordFromTeacherP0: false, recordFromTeacherP1: false, externalSink: steps, maskedZeroShotCardIds: zsMask,
-                        headIdxP0: head0, headIdxP1: head1);
+                int winner;
+                if (dummyRatioPct > 0 && mutRng.Next(100) < dummyRatioPct)
+                {
+                    var dummyArch = ArchetypeDummyEngine.AllArchetypes[episode % ArchetypeDummyEngine.AllArchetypes.Length];
+                    (winner, _) = await ArchetypeDummyEngine.PlayDummyMatchAsync(
+                        rt, vw, d0, a0, dummyArch, seed, episode & 1, externalSink: steps, headIdxP0: head0);
+                }
+                else
+                {
+                    (_, winner) = Environment.GetEnvironmentVariable("OMEGA_SYNCHRONOUS_MATCHES") == "1"
+                        ? PlayAndRecordMatch(rt, vw, encoder, d0, d1, a0, a1, seed, episode & 1,
+                            recordFromTeacherP0: false, recordFromTeacherP1: false, externalSink: steps, maskedZeroShotCardIds: zsMask,
+                            headIdxP0: head0, headIdxP1: head1)
+                        : await PlayAndRecordMatchAsync(rt, vw, encoder, d0, d1, a0, a1, seed, episode & 1,
+                            recordFromTeacherP0: false, recordFromTeacherP1: false, externalSink: steps, maskedZeroShotCardIds: zsMask,
+                            headIdxP0: head0, headIdxP1: head1);
+                }
 
                 if (winner is not (0 or 1 or -2))
                 {
@@ -3558,7 +3607,8 @@ internal static class OmegaTrainingPipeline
         }
         GC.Collect(1, GCCollectionMode.Optimized);
         RequireHealthyInference(currentModel);
-        RequireHealthyInference(historicalAnchorModel);
+        if (historicalAnchorModel is not NativeSimdInferencer)
+            RequireHealthyInference(historicalAnchorModel);
         shards.Assemble(games, baseSeed, episodeOffset);
         return totalSteps;
     }
@@ -3622,6 +3672,7 @@ internal static class OmegaTrainingPipeline
         var histPool = new List<IOmegaInferencer>();
         try
         {
+            bool histPreferCuda = preferCuda && Environment.GetEnvironmentVariable("OMEGA_HIST_PREFER_CUDA") == "1";
             if (!string.IsNullOrWhiteSpace(anchorRnetPath) && !string.Equals(anchorRnetPath, "none", StringComparison.OrdinalIgnoreCase))
             {
                 foreach (var hp in anchorRnetPath.Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -3631,7 +3682,7 @@ internal static class OmegaTrainingPipeline
                     string hCkpt = Path.ChangeExtension(hp, ".pt");
                     histPool.Add(ManagedCudaInferencer.CreateBestAvailable(
                         cudaRepoRoot, astBankPath, File.Exists(hCkpt) ? hCkpt : (anchorCkptPath ?? hCkpt), hp,
-                        encoder.NumCards, preferCuda: preferCuda, encoder: encoder));
+                        encoder.NumCards, preferCuda: histPreferCuda, encoder: encoder));
                 }
             }
             var fallbackAnc = histPool.Count > 0 ? histPool[^1] : curInf;
@@ -3639,7 +3690,10 @@ internal static class OmegaTrainingPipeline
                 repoRoot, workerPools, encoder, sharedProfiles, curInf, fallbackAnc,
                 trainCandidates, games, baseSeed, outTrajPath, heldOutIds, heldOutCores.ToArray(),
                 historicalPool: histPool);
-            Console.WriteLine($"[collect-gumbel] games={games} steps={steps} decks={trainCandidates.Length} histPool={histPool.Count} sims={Setting("OMEGA_STAGE5_SIMS", 24, 0, 64)} backend={curInf.BackendName} -> {outTrajPath}");
+            string pcrTag = Setting("OMEGA_PCR_FULL_SIMS", 0, 0, 128) > 0
+                ? $" pcr={Setting("OMEGA_PCR_FAST_SIMS", 0, 0, 64)}/{Setting("OMEGA_PCR_FULL_SIMS", 0, 0, 128)}@{Environment.GetEnvironmentVariable("OMEGA_PCR_FULL_PROB") ?? "0"}"
+                : "";
+            Console.WriteLine($"[collect-gumbel] games={games} steps={steps} decks={trainCandidates.Length} histPool={histPool.Count} sims={Setting("OMEGA_STAGE5_SIMS", 24, 0, 64)}{pcrTag} backend={curInf.BackendName} -> {outTrajPath}");
             return steps > 0 ? 0 : 1;
         }
         finally

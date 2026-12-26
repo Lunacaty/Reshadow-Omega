@@ -677,11 +677,37 @@ class ReshadowOmegaModel(nn.Module):
         self.pol_out = nn.Linear(d_model // 2, self.pol_heads)
         nn.init.normal_(self.pol_out.weight, std=0.05)
         nn.init.zeros_(self.pol_out.bias)
+        self.register_buffer("pol_prior_weight", torch.zeros(self.pol_heads, d_model // 2, dtype=torch.float32))
+        self.pol_member_rank = 32
+        self.wdl_member_dim = 64
+        if self.pol_heads > 1:
+            self.pol_member_w1 = nn.Parameter(torch.empty(self.pol_heads, d_model // 2, self.pol_member_rank))
+            nn.init.normal_(self.pol_member_w1, std=0.05)
+            self.pol_member_w2 = nn.Parameter(torch.zeros(self.pol_heads, self.pol_member_rank, d_model // 2))
+        else:
+            self.pol_member_w1 = None
+            self.pol_member_w2 = None
+        self.wdl_dropout = 0.0
         self.bi_scale = nn.Parameter(torch.zeros(d_model))
 
         # WDL Value Head (V5: 读出 CLS + OPP_BELIEF_CTX + MY_DECK_CTX = 3*D)
         self.wdl_hid = nn.Linear(3 * d_model, d_model)
         self.wdl_out = nn.Linear(d_model, 3)
+        if self.pol_heads > 1:
+            self.wdl_member_w1 = nn.Parameter(torch.empty(self.pol_heads, 3 * d_model, self.wdl_member_dim))
+            nn.init.normal_(self.wdl_member_w1, std=0.05)
+            self.wdl_member_b1 = nn.Parameter(torch.zeros(self.pol_heads, self.wdl_member_dim))
+            self.wdl_member_w2 = nn.Parameter(torch.zeros(self.pol_heads, self.wdl_member_dim, 3))
+            self.wdl_member_b2 = nn.Parameter(torch.zeros(self.pol_heads, 3))
+            self.register_buffer("wdl_prior_w1", torch.zeros(self.pol_heads, 3 * d_model, 32, dtype=torch.float32))
+            self.register_buffer("wdl_prior_w2", torch.zeros(self.pol_heads, 32, 3, dtype=torch.float32))
+        else:
+            self.wdl_member_w1 = None
+            self.wdl_member_b1 = None
+            self.wdl_member_w2 = None
+            self.wdl_member_b2 = None
+            self.register_buffer("wdl_prior_w1", torch.zeros(1, 3 * d_model, 32, dtype=torch.float32))
+            self.register_buffer("wdl_prior_w2", torch.zeros(1, 32, 3, dtype=torch.float32))
 
         # 训练期辅助头（导出 RNETv220 时完全裁剪，推理零开销）
         self.aux_head = nn.Sequential(
@@ -710,6 +736,12 @@ class ReshadowOmegaModel(nn.Module):
             nn.SiLU(),
             nn.Linear(d_model // 2, 30),
         )
+        # 双时钟辅助头（预测防御生存时钟与进攻斩杀时钟，仅训练期挂载，导出 .rnet 时完全裁剪）
+        self.dual_clock_head = nn.Sequential(
+            nn.Linear(3 * d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, 4),
+        )
         # Phase 1.3 方案 A：动作后果辅助头（DynamicsAuxHead，仅训练期挂载，导出 .rnet 时完全裁剪）
         self.dyn_scalar_head = nn.Sequential(
             nn.Linear(d_model, d_model),
@@ -721,6 +753,106 @@ class ReshadowOmegaModel(nn.Module):
             nn.SiLU(),
             nn.Linear(d_model, num_cards + 1),
         )
+        # V7-HER: 训练期通用后见目标条件化模块（Goal-Conditioned Policy + Reachability + Goal-to-Win Utility）
+        # 100% 通用状态差值 + AST 语义目标卡嵌入，零卡名硬编码；导出 .rnet 时自动裁剪，推理零开销。
+        self.v7_goal_scalar_proj = nn.Sequential(
+            nn.Linear(8, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.v7_goal_card_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v7_goal_norm = RMSNorm(d_model, eps=1e-5)
+        self.v7_gc_film = nn.Linear(d_model, 2 * d_model)
+        nn.init.zeros_(self.v7_gc_film.weight)
+        nn.init.zeros_(self.v7_gc_film.bias)
+        self.v7_gc_pol_head = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, 1),
+        )
+        self.v7_reach_head = nn.Sequential(
+            nn.Linear(3 * d_model, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 1),
+        )
+        self.v7_g2w_head = nn.Sequential(
+            nn.Linear(4 * d_model, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 3),
+        )
+
+    def compute_v7_her_losses(
+        self,
+        state_sum: torch.Tensor,         # [B, 3*D]
+        joint: torch.Tensor,             # [B, A, D]
+        legal_mask: torch.Tensor,        # [B, A] bool
+        chosen_action: torch.Tensor,     # [B] int64
+        wdl_target: torch.Tensor,        # [B] int64
+        terminal_valid: torch.Tensor,    # [B] bool
+        card_embeddings: torch.Tensor,   # [num_cards, D]
+        goal_scalars: torch.Tensor,      # [B, 8] float32
+        goal_card_idx: torch.Tensor,     # [B] int64 (-1 if none)
+        goal_valid: torch.Tensor,        # [B] bool
+    ):
+        """V7-HER 联合训练损失：从胜局与败局统一学习目标条件化策略、可达率与目标胜率价值。"""
+        zero = state_sum.new_zeros((), dtype=torch.float32)
+        bsz, act_n, _ = joint.shape
+        if bsz < 2 or not goal_valid.any():
+            return zero, zero, zero
+
+        valid = (
+            goal_valid
+            & (legal_mask.sum(dim=-1) > 1)
+            & (chosen_action >= 0)
+            & (chosen_action < act_n)
+        )
+        safe_act = chosen_action.clamp(0, max(0, act_n - 1))
+        act_is_legal = legal_mask.gather(1, safe_act.unsqueeze(-1)).squeeze(-1)
+        valid = valid & act_is_legal
+        if not valid.any():
+            return zero, zero, zero
+
+        # 1. Encode 100% generic hindsight goal (8-dim state delta + AST card embedding if any)
+        g_vec = self.v7_goal_scalar_proj(goal_scalars.to(joint.dtype))
+        has_card = (goal_card_idx >= 0) & (goal_card_idx < self.num_cards)
+        safe_cid = goal_card_idx.clamp(0, max(0, self.num_cards - 1))
+        card_emb = card_embeddings.to(joint.dtype)[safe_cid]
+        card_emb = torch.where(has_card.unsqueeze(-1), self.v7_goal_card_proj(card_emb), torch.zeros_like(g_vec))
+        z_g = self.v7_goal_norm(g_vec + card_emb)  # [B, D]
+
+        # 2. Goal-Conditioned Policy Loss pi(a | s, g) — learns from BOTH wins and losses!
+        film = self.v7_gc_film(z_g)
+        gamma, beta = film.chunk(2, dim=-1)
+        act_cond = joint * (1.0 + gamma.unsqueeze(1)) + beta.unsqueeze(1)  # [B, A, D]
+        gc_logits = self.v7_gc_pol_head(act_cond).squeeze(-1).float()      # [B, A]
+        gc_logits = 30.0 * torch.tanh(gc_logits / 30.0)
+        gc_logits = gc_logits.masked_fill(~legal_mask, -1e9)
+        gc_logp = F.log_softmax(gc_logits, dim=-1).gather(1, safe_act.unsqueeze(-1)).squeeze(-1)
+        v_f = valid.float()
+        loss_gc_pol = -(gc_logp * v_f).sum() / v_f.sum().clamp_min(1.0)
+
+        # 3. Goal Reachability Contrastive Loss P(reach g | s, a_chosen)
+        h_chosen = joint[torch.arange(bsz, device=joint.device), safe_act]  # [B, D]
+        pos_in = torch.cat([h_chosen, z_g, h_chosen * z_g], dim=-1)
+        z_g_neg = torch.roll(z_g, shifts=1, dims=0).detach()
+        neg_in = torch.cat([h_chosen, z_g_neg, h_chosen * z_g_neg], dim=-1)
+        pos_logit = self.v7_reach_head(pos_in).squeeze(-1).float()
+        neg_logit = self.v7_reach_head(neg_in).squeeze(-1).float()
+        pos_bce = F.binary_cross_entropy_with_logits(pos_logit, torch.ones_like(pos_logit), reduction="none")
+        neg_bce = F.binary_cross_entropy_with_logits(neg_logit, torch.zeros_like(neg_logit), reduction="none")
+        loss_reach = (0.5 * (pos_bce + neg_bce) * v_f).sum() / v_f.sum().clamp_min(1.0)
+
+        # 4. Backward Goal-to-Win Utility Loss V(s, g) -> WDL
+        g2w_valid = valid & terminal_valid
+        if g2w_valid.any():
+            g2w_logits = self.v7_g2w_head(torch.cat([state_sum.to(z_g.dtype), z_g], dim=-1))
+            g2w_ce = smoothed_wdl_cross_entropy(g2w_logits, wdl_target)
+            g2w_f = g2w_valid.float()
+            loss_g2w = (g2w_ce * g2w_f).sum() / g2w_f.sum().clamp_min(1.0)
+        else:
+            loss_g2w = zero
+
+        return loss_gc_pol, loss_reach, loss_g2w
 
     def compute_dynamics_aux(self, x: torch.Tensor, joint: torch.Tensor, chosen_action: torch.Tensor):
         """方案 A：基于所选动作表征 joint[b, a] 与手牌槽表征 x[:, 3:12, :] 预测 8 维标量差值与 9 槽手牌变形类别。"""
@@ -901,6 +1033,10 @@ class ReshadowOmegaModel(nn.Module):
         out = self.hl_gauss_head(context.state_sum)
         return out[:, :15], out[:, 15:]
 
+    def compute_dual_clock_preds(self, context: CriticContext) -> torch.Tensor:
+        """训练期双时钟辅助头，返回 [B, 4]: (hindsight_loss_turns, hindsight_win_turns, static_def_clock, static_off_clock)。"""
+        return self.dual_clock_head(context.state_sum)
+
     def _critic_context(self, state_sum, full_emb, x, pad_mask, entity_feats, pub_wdl_logits):
         valid = ~pad_mask
         zones = entity_feats[:, :, 0]
@@ -975,6 +1111,7 @@ class ReshadowOmegaModel(nn.Module):
         detach_heads: bool = False,
         compact_slot_output: bool = False,
         deck_drop_mask: Optional[torch.Tensor] = None,
+        head_idx: Optional[int] = None,
     ):
         """V5 前向：信念网 + 每层关系偏置 Transformer 主干 + 3-Token WDL/Aux 价值头。"""
         if output_mode not in (0, 1, 2, 3) or (training_mode and (output_mode or hidden_positions is not None)):
@@ -1160,12 +1297,34 @@ class ReshadowOmegaModel(nn.Module):
         # 4. WDL Value Head & KataGo Aux Head (V5: 完整读出 x[:,0], x[:,1], x[:,2])
         hx = x.detach() if detach_heads else x
         state_sum = torch.cat([hx[:, 0], hx[:, 1], hx[:, 2]], dim=-1)
-        wdl_logits = self.wdl_out(F.silu(self.wdl_hid(state_sum)))
+        wdl_h = F.silu(self.wdl_hid(state_sum))
+        if training_mode and self.wdl_dropout > 0.0:
+            wdl_h = F.dropout(wdl_h, p=self.wdl_dropout, training=True)
+        base_wdl = self.wdl_out(wdl_h)
+        wdl_all = None
+        if self.pol_heads > 1 and self.wdl_member_w1 is not None:
+            if head_idx is not None and 0 <= head_idx < self.pol_heads:
+                mh = F.silu(state_sum @ self.wdl_member_w1[head_idx] + self.wdl_member_b1[head_idx])
+                m_delta = mh @ self.wdl_member_w2[head_idx] + self.wdl_member_b2[head_idx]
+                ph = torch.tanh(state_sum.float() @ self.wdl_prior_w1[head_idx].float())
+                p_delta = ph @ self.wdl_prior_w2[head_idx].float()
+                wdl_logits = base_wdl.float() + m_delta.float() + p_delta
+            else:
+                mh_all = F.silu(torch.einsum("bd,kdm->bkm", state_sum, self.wdl_member_w1) + self.wdl_member_b1)
+                m_delta_all = torch.einsum("bkm,kmc->bkc", mh_all, self.wdl_member_w2) + self.wdl_member_b2
+                ph_all = torch.tanh(torch.einsum("bd,kdm->bkm", state_sum.float(), self.wdl_prior_w1.float()))
+                p_delta_all = torch.einsum("bkm,kmc->bkc", ph_all, self.wdl_prior_w2.float())
+                wdl_all = base_wdl.float().unsqueeze(1) + m_delta_all.float() + p_delta_all
+                wdl_logits = wdl_all.mean(dim=1)
+        else:
+            wdl_logits = base_wdl
         # 265.md §3.1.2：输出头保持 FP32，消除无意义 BF16/FP16 回降量化误差
         wdl_probs = F.softmax(wdl_logits.float(), dim=-1)
         aux_preds = self.aux_head(state_sum) if (training_mode and compute_aux) else None
         result = (x, wdl_logits, wdl_probs, deck_post_logits, deck_posterior, slot_logits_all, aux_preds)
-        return (*result, self._critic_context(state_sum, full_emb, hx, pad_mask, entity_feats, wdl_logits)) if return_context else result
+        if return_context:
+            return (*result, {"critic": self._critic_context(state_sum, full_emb, hx, pad_mask, entity_feats, wdl_logits), "wdl_all": wdl_all})
+        return result
 
     def forward(
         self,
@@ -1194,6 +1353,7 @@ class ReshadowOmegaModel(nn.Module):
         detach_heads: bool = False,
         compact_slot_output: bool = False,
         deck_drop_mask: Optional[torch.Tensor] = None,
+        head_idx: Optional[int] = None,
     ):
         encoded = self.encode_state(
             card_indices, pad_mask, entity_feats, own_deck_bag, obs_opp_bag, opp_clan_idx,
@@ -1203,7 +1363,7 @@ class ReshadowOmegaModel(nn.Module):
             return_context=return_context, compute_aux=compute_aux and transition_action is None,
             override_deck_posterior=override_deck_posterior,
             detach_heads=detach_heads, compact_slot_output=compact_slot_output,
-            deck_drop_mask=deck_drop_mask,
+            deck_drop_mask=deck_drop_mask, head_idx=head_idx,
         )
         x, wdl_logits, wdl_probs, deck_post_logits, deck_posterior, slot_logits_all, aux_preds = encoded[:7]
         if output_mode == 1:
@@ -1213,7 +1373,7 @@ class ReshadowOmegaModel(nn.Module):
         pol_logits, aux_preds, pol_all, joint = self.score_actions(
             x, act_kinds, act_src, act_dst, act_feats, legal_mask,
             transition_action=transition_action, existing_aux_preds=aux_preds,
-            return_extras=True,
+            head_idx=head_idx, return_extras=True,
         )
         result = (pol_logits, wdl_logits, wdl_probs, deck_post_logits, deck_posterior, slot_logits_all, aux_preds)
         if return_context:
@@ -1278,7 +1438,20 @@ class ReshadowOmegaModel(nn.Module):
         aux_preds = existing_aux_preds
         if transition_action is not None:
             aux_preds = self.transition_head(joint[torch.arange(bsz, device=x.device), transition_action])
-        pol_raw = self.pol_out(F.silu(self.pol_hid(joint)))  # [B, A, K]
+        pol_h = F.silu(self.pol_hid(joint))  # [B, A, H]
+        pol_w = self.pol_out.weight + self.pol_prior_weight.to(self.pol_out.weight.dtype)
+        if self.pol_heads > 1 and self.pol_member_w1 is not None and head_idx is not None and 0 <= head_idx < self.pol_heads and not return_extras:
+            h_adapt = pol_h + F.silu(pol_h @ self.pol_member_w1[head_idx]) @ self.pol_member_w2[head_idx]
+            pol_raw_h = F.linear(h_adapt, pol_w[head_idx:head_idx + 1], self.pol_out.bias[head_idx:head_idx + 1]).squeeze(-1)
+            pol_logits = (30.0 * torch.tanh(pol_raw_h.float() / 30.0)).masked_fill(~legal_mask, -1e9)
+            return pol_logits, aux_preds
+        if self.pol_heads > 1 and self.pol_member_w1 is not None:
+            mid = F.silu(torch.einsum("bah,khr->bakr", pol_h, self.pol_member_w1))
+            delta = torch.einsum("bakr,krh->bakh", mid, self.pol_member_w2)
+            h_all = pol_h.unsqueeze(2) + delta
+            pol_raw = torch.einsum("bakh,kh->bak", h_all, pol_w) + self.pol_out.bias
+        else:
+            pol_raw = F.linear(pol_h, pol_w, self.pol_out.bias)  # [B, A, K]
         # 265.md §3.1.2：策略 logits 保持 FP32 + -1e9 掩码
         pol_all = 30.0 * torch.tanh(pol_raw.float() / 30.0)
         pol_all = pol_all.masked_fill(~legal_mask.unsqueeze(-1), -1e9)
@@ -1298,6 +1471,47 @@ class ReshadowOmegaModel(nn.Module):
         query = self.bel_card_query.weight.to(device=ast_only.device)
         residual = self.bel_deck.weight.to(device=ast_only.device)
         return residual + (ast_only @ query) / math.sqrt(self.d_model)
+
+    @torch.no_grad()
+    def init_pol_prior(self, scale: float, seed: int = 20261210):
+        """Initialize zero-mean orthogonal frozen randomized prior for K>1 policy heads (idempotent)."""
+        if scale <= 0.0 or self.pol_heads <= 1:
+            return False
+        if self.pol_prior_weight.abs().max().item() > 0.0:
+            return False
+        k_heads, hid_dim = self.pol_prior_weight.shape
+        gen = torch.Generator(device="cpu").manual_seed(int(seed))
+        raw = torch.randn((k_heads, hid_dim), generator=gen, dtype=torch.float32)
+        if hid_dim >= k_heads:
+            q, _ = torch.linalg.qr(raw.t(), mode="reduced")
+            prior = q.t() * math.sqrt(hid_dim)
+        else:
+            prior = raw
+        prior = prior - prior.mean(dim=0, keepdim=True)
+        row_std = prior.std(dim=-1, keepdim=True).clamp_min(1e-6)
+        prior = prior / row_std * float(scale)
+        self.pol_prior_weight.copy_(prior.to(device=self.pol_prior_weight.device, dtype=self.pol_prior_weight.dtype))
+        return True
+
+    @torch.no_grad()
+    def init_wdl_prior(self, scale: float, seed: int = 20261211):
+        """Initialize zero-mean frozen randomized value prior on player-visible state_sum (idempotent)."""
+        if scale <= 0.0 or self.pol_heads <= 1:
+            return False
+        if self.wdl_prior_w2.abs().max().item() > 0.0:
+            return False
+        k_heads, in_dim, hid_dim = self.wdl_prior_w1.shape
+        gen = torch.Generator(device="cpu").manual_seed(int(seed))
+        w1 = torch.randn((k_heads, in_dim, hid_dim), generator=gen, dtype=torch.float32) / math.sqrt(in_dim)
+        w2 = torch.randn((k_heads, hid_dim, 3), generator=gen, dtype=torch.float32) / math.sqrt(hid_dim)
+        # Zero-mean across K members and across 3 WDL classes so ensemble average is unbiased at init
+        w2 = w2 - w2.mean(dim=0, keepdim=True)
+        w2 = w2 - w2.mean(dim=-1, keepdim=True)
+        w2_std = w2.std(dim=(1, 2), keepdim=True).clamp_min(1e-6)
+        w2 = w2 / w2_std * float(scale) / math.sqrt(hid_dim)
+        self.wdl_prior_w1.copy_(w1.to(device=self.wdl_prior_w1.device, dtype=self.wdl_prior_w1.dtype))
+        self.wdl_prior_w2.copy_(w2.to(device=self.wdl_prior_w2.device, dtype=self.wdl_prior_w2.dtype))
+        return True
 
     @torch.no_grad()
     def export_rnet(self, out_path: str, zero_shot_mask: Optional[torch.Tensor] = None):
@@ -1393,7 +1607,7 @@ class ReshadowOmegaModel(nn.Module):
                 write_t(f, ablk.ffn_scale.view(1))
                 write_t(f, ablk.action_rel_bias)  # [5, act_heads]
             write_t(f, self.pol_hid.weight); write_t(f, self.pol_hid.bias)
-            write_t(f, self.pol_out.weight.view(-1))
+            write_t(f, (self.pol_out.weight + self.pol_prior_weight.to(self.pol_out.weight.dtype)).view(-1))
             write_t(f, self.pol_out.bias.view(-1))
 
             write_t(f, self.wdl_hid.weight); write_t(f, self.wdl_hid.bias)  # [D, 3*D]
@@ -1513,6 +1727,19 @@ def load_compatible_state_dict(
             )
         )
     )
+    # A/B 对照兼容：K>1 多头 checkpoint 折叠为 K=1 精确集成均值单头
+    if ("pol_out.weight" in state_dict and "pol_out.weight" in model.state_dict()
+            and state_dict["pol_out.weight"].shape[0] > 1 and model.pol_out.weight.shape[0] == 1):
+        eff_w = state_dict["pol_out.weight"].float()
+        if "pol_prior_weight" in state_dict and state_dict["pol_prior_weight"].shape == eff_w.shape:
+            eff_w = eff_w + state_dict["pol_prior_weight"].float()
+        state_dict["pol_out.weight"] = eff_w.mean(dim=0, keepdim=True).to(state_dict["pol_out.weight"].dtype)
+        state_dict["pol_out.bias"] = state_dict["pol_out.bias"].float().mean(dim=0, keepdim=True).to(state_dict["pol_out.bias"].dtype)
+        if "pol_prior_weight" in state_dict:
+            state_dict["pol_prior_weight"] = torch.zeros_like(model.state_dict()["pol_prior_weight"])
+        for drop_k in list(state_dict.keys()):
+            if drop_k.startswith(("pol_member_", "wdl_member_", "wdl_prior_")):
+                del state_dict[drop_k]
     # Phase 1.4 兼容：单头 pol_out checkpoint 自动平滑扩展至 K=4 多头
     if ("pol_out.weight" in state_dict and "pol_out.weight" in model.state_dict()
             and state_dict["pol_out.weight"].shape[0] == 1 and model.pol_out.weight.shape[0] > 1):
@@ -1527,7 +1754,7 @@ def load_compatible_state_dict(
     weight_keys = set(model.state_dict())
     unavailable = weight_keys - state_dict.keys()
     if exact_same_pool and state_dict.keys() <= weight_keys and all(
-        k.startswith(("transition_head.", "dyn_scalar_head.", "dyn_hand_head.")) or k == "bel_ctx_out.weight" for k in unavailable
+        k.startswith(("transition_head.", "dyn_scalar_head.", "dyn_hand_head.", "dual_clock_head.", "v7_", "pol_member_", "wdl_member_", "wdl_prior_")) or k in ("bel_ctx_out.weight", "pol_prior_weight") for k in unavailable
     ) and all(
         model.state_dict()[key].shape == value.shape for key, value in state_dict.items()
     ):
@@ -1865,7 +2092,13 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
     def load_worker_model(dev, checkpoint, bank, config, export, graph_pool=None):
         torch.manual_seed(20260417)
         width, heads, layers, version = config
-        m = ReshadowOmegaModel(bank, d_model=width, n_heads=heads, n_layers=layers, arch_version=version).to(dev)
+        pol_heads = DEFAULT_POL_HEADS
+        if checkpoint and os.path.isfile(checkpoint):
+            _ckpt_sd = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            if "pol_out.weight" in _ckpt_sd:
+                pol_heads = int(_ckpt_sd["pol_out.weight"].shape[0])
+            del _ckpt_sd
+        m = ReshadowOmegaModel(bank, d_model=width, n_heads=heads, n_layers=layers, arch_version=version, pol_heads=pol_heads).to(dev)
         if checkpoint and os.path.exists(checkpoint):
             load_compatible_state_dict(m, checkpoint, bank, dev)
         m.eval()
@@ -1884,7 +2117,7 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
         for _unused in ("ast_enc", "priv_deck_pool", "priv_slot_proj", "priv_kv_norm",
                         "priv_cross_attn", "priv_query_pool", "priv_wdl_head",
                         "aux_head", "transition_head", "hl_gauss_head",
-                        "dyn_scalar_head", "dyn_hand_head"):
+                        "dyn_scalar_head", "dyn_hand_head", "dual_clock_head"):
             if hasattr(m, _unused):
                 delattr(m, _unused)
         dev_amp_dtype = cuda_amp_dtype(dev) if fp16 and use_bf16_daemon else torch.float16
@@ -1896,7 +2129,7 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
             m.inference_zs_table = m.inference_zs_table.to(dev_amp_dtype)
 
         def make_forward(model_ref, ast_t, full_table_ref, holdout_mask):
-            def _fwd(*inputs, output_mode=0, override_deck_posterior=None):
+            def _fwd(*inputs, output_mode=0, override_deck_posterior=None, head_idx=None, all_heads=False):
                 c_idx = inputs[0].long()
                 p_msk = inputs[1]
                 e_fts = inputs[2]
@@ -1907,14 +2140,19 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
                 if output_mode == 1:
                     return model_ref.encode_state(
                         *state, precomputed_tables=(ast_t, full_table_ref), zero_shot_mask=holdout_mask,
-                        output_mode=1, override_deck_posterior=override_deck_posterior)[2].float()
+                        output_mode=1, override_deck_posterior=override_deck_posterior,
+                        head_idx=head_idx)[2].float()
                 act_inputs = (inputs[6].long(), inputs[7].long(), inputs[8].long(), inputs[9], inputs[10])
                 x_enc, _, wdl_p, _, deck_post, slots, _ = model_ref.encode_state(
                     *state, training_mode=False, precomputed_tables=(ast_t, full_table_ref),
                     zero_shot_mask=holdout_mask, output_mode=output_mode,
                     override_deck_posterior=override_deck_posterior,
-                    compact_slot_output=(output_mode == 0))
-                pol, _ = model_ref.score_actions(x_enc, *act_inputs)
+                    compact_slot_output=(output_mode == 0), head_idx=head_idx)
+                if all_heads:
+                    _, _, pol_all, _ = model_ref.score_actions(x_enc, *act_inputs, head_idx=None, return_extras=True)
+                    pol = pol_all.permute(0, 2, 1).reshape(pol_all.shape[0], -1)
+                else:
+                    pol, _ = model_ref.score_actions(x_enc, *act_inputs, head_idx=head_idx)
                 if output_mode == 2:
                     return pol.float()
                 if output_mode == 3:
@@ -1933,9 +2171,19 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
         fwd_fn = make_forward(m, ast_only_t, full_t, holdout)
         fwds = {}
         for mode in (0, 1, 2, 3):
-            fwds[(mode, False)] = (lambda *inputs, f=fwd_fn, mode=mode: f(*inputs, output_mode=mode, override_deck_posterior=None))
+            fwds[(mode, False)] = (lambda *inputs, f=fwd_fn, mode=mode: f(*inputs, output_mode=mode, override_deck_posterior=None, head_idx=None))
             # 263.md 6.2：OMG8 (override_deck_posterior) 接入独立 CUDA Graph 路由，不再退回 Eager
-            fwds[(mode, True)] = (lambda *inputs, f=fwd_fn, mode=mode: f(*inputs[:-1], output_mode=mode, override_deck_posterior=inputs[-1]))
+            fwds[(mode, True)] = (lambda *inputs, f=fwd_fn, mode=mode: f(*inputs[:-1], output_mode=mode, override_deck_posterior=inputs[-1], head_idx=None))
+        if m.pol_heads > 1:
+            for mode in (0, 1, 2, 3):
+                if mode != 1:
+                    wire_all = mode | 0x100
+                    fwds[(wire_all, False)] = (lambda *inputs, f=fwd_fn, mode=mode: f(*inputs, output_mode=mode, override_deck_posterior=None, all_heads=True))
+                    fwds[(wire_all, True)] = (lambda *inputs, f=fwd_fn, mode=mode: f(*inputs[:-1], output_mode=mode, override_deck_posterior=inputs[-1], all_heads=True))
+                for h in range(m.pol_heads):
+                    wire_mode = mode | ((h + 1) << 4)
+                    fwds[(wire_mode, False)] = (lambda *inputs, f=fwd_fn, mode=mode, h=h: f(*inputs, output_mode=mode, override_deck_posterior=None, head_idx=h))
+                    fwds[(wire_mode, True)] = (lambda *inputs, f=fwd_fn, mode=mode, h=h: f(*inputs[:-1], output_mode=mode, override_deck_posterior=inputs[-1], head_idx=h))
         grps = {key: CudaInferenceGraphs(forward, limit=32, pool=graph_pool, autocast_dtype=dev_amp_dtype if fp16 else None)
                 for key, forward in fwds.items()} if use_graphs else {}
         return m.num_cards, fwds, grps, dev_amp_dtype
@@ -2140,6 +2388,7 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
                 if magic not in request_modes or c_cnt != num_cards or not 1 <= bsz <= 4096:
                     break
                 output_mode = request_modes[magic]
+                raw_output_mode = output_mode
                 action_width = MAX_ACTIONS
                 model_id = 0
                 has_override_post = magic == 0x4F4D4738
@@ -2148,14 +2397,15 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
                     extra = recv_exact(conn, extension_size)
                     if not extra or len(extra) != extension_size:
                         break
-                    action_width, output_mode = struct.unpack_from("<ii", extra)
+                    action_width, raw_output_mode = struct.unpack_from("<ii", extra)
+                    output_mode = raw_output_mode & 0xF
                     if magic in (0x4F4D4737, 0x4F4D4738):
                         model_id = extra[8]
-                        if (magic == 0x4F4D4737 and not 0 < model_id < len(models)) or (
+                        if (magic == 0x4F4D4737 and not 0 <= model_id < len(models)) or (
                             magic == 0x4F4D4738 and not 0 <= model_id < len(models)
                         ):
                             break
-                        if output_mode == 1 and action_width == MAX_ACTIONS:
+                        if output_mode == 1 and action_width == MAX_ACTIONS and raw_output_mode == 1:
                             wire_dtype = dt_state
                         elif output_mode in (0, 2, 3) and action_width == MAX_ACTIONS:
                             wire_dtype = dt_item
@@ -2164,7 +2414,7 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
                         else:
                             break
                     else:
-                        if action_width not in wide_dtypes or output_mode not in (0, 2, 3):
+                        if action_width not in wide_dtypes or raw_output_mode not in (0, 2, 3):
                             break
                         wire_dtype = wide_dtypes[action_width]
                 else:
@@ -2205,7 +2455,9 @@ def serve_cuda_daemon(ast_bank_path: str, ckpt_path: Optional[str], export_rnet_
                 w_lock = w["lock"]
                 w_forwards = w["forwards"]
                 w_graphs = w["graphs"]
-                route = (model_id, output_mode, has_override_post)
+                route = (model_id, raw_output_mode, has_override_post)
+                if route not in w_forwards:
+                    break
                 forward = w_graphs[route] if use_graphs else w_forwards[route]
                 w_amp_dtype = w["amp_dtype"]
                 chunk_size = physical_batch or batch_cap
@@ -2394,6 +2646,14 @@ if __name__ == "__main__":
             m.export_rnet(args.rnet, zero_shot_mask=None if args.unseen_id_only else zs_mask)
         print(f"ADAPT_OK cards={m.num_cards} adapted={adapted}")
     elif args.mode == "daemon":
+        forced_ckpt = os.environ.get("OMEGA_FORCE_DAEMON_CKPT", "").strip()
+        if forced_ckpt:
+            if not os.path.exists(forced_ckpt):
+                raise FileNotFoundError(f"OMEGA_FORCE_DAEMON_CKPT not found: {forced_ckpt}")
+            if os.path.abspath(forced_ckpt) != os.path.abspath(args.ckpt or ""):
+                import sys
+                print(f"[Omega] OMEGA_FORCE_DAEMON_CKPT override: {args.ckpt} -> {forced_ckpt}", file=sys.stderr, flush=True)
+            args.ckpt = forced_ckpt
         serve_cuda_daemon(args.ast_bank, args.ckpt, args.rnet, args.port, fp16=args.fp16,
                           opponent_checkpoints=args.opponent_checkpoint,
                           shared_directory=args.shared_memory,

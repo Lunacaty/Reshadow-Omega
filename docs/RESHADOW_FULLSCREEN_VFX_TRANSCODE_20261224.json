@@ -1,0 +1,283 @@
+{
+  "schema": "reshadow-fullscreen-vfx-transcode/v1",
+  "sourceDirectory": "game/src/Ui/Artwork/全屏特效",
+  "outputDirectory": "game/src/Ui/Artwork/FullscreenVfx",
+  "opaqueBackground": true,
+  "alpha": false,
+  "audio": false,
+  "ffmpeg": "libtheora q:v=7; passthrough fps; threads=1; no audio/trim/retime",
+  "sourceAllSha256": {
+    "full_cathedral_key.png": "2cf5fe5d0b463741e1571024f3409d97e7a2db481d1d8500777c3a6992bf9502",
+    "full_cathedral_master.mp4": "ac3dc731d4146cc0893353d2bd41ec4c2cf2ab9f2d47f9a8eca456acf34b7c12",
+    "full_dragon_storm_key.png": "e0d36b8becf7e3830e15410d522b020ff14831524e9c3ace612d79576859c261",
+    "full_dragon_storm_master.mp4": "b63739372c7a17c786a0b3e4ec49c99ddfef0902390b175a16a1a3756f243c71",
+    "full_eclipse_key.png": "2ff36e8f1493613f079bc2b1e3d5adfae0b2444d460e15905a17d1eabcb044ce",
+    "full_eclipse_master.mp4": "f68c4b35d189b64aefef5f8bab3738b76f71aca0410bcfe5aa3945e2bc241a68",
+    "full_gate_key.png": "7373c4971c2f8bc00a0f3187214aaee3e25115605c9fb81d7655c7bcea2a4b3f",
+    "full_gate_master.mp4": "4c334f32da670c77b3fa8acd62349c6ae128ee322b1eeb34c1208c010b0d3440",
+    "full_grimoire_key.png": "4369eaf42ff2524da0310306384f1d90fdec72be1562df982f2a83e7519b67ab",
+    "full_grimoire_master.mp4": "49198d1f77cd54cca1447f31a3b08a729e214ebb8ecfd173726ab248f15e2b06",
+    "full_rift_key.png": "fd38b09016d9f23db5d73c7b691f7dee88af616ace7c888c397d79666a6b42aa",
+    "full_rift_master.mp4": "935642450d156f45cdd6c14e9cd73e16a304aa36fbc7c82619f1d88fd646d676"
+  },
+  "items": [
+    {
+      "id": "full_gate",
+      "source": {
+        "filename": "full_gate_master.mp4",
+        "bytes": 1822873,
+        "sha256": "4c334f32da670c77b3fa8acd62349c6ae128ee322b1eeb34c1208c010b0d3440",
+        "probe": {
+          "codec": "h264",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "30/1",
+          "time_base": "1/15360",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      },
+      "output": {
+        "filename": "full_gate.ogv",
+        "bytes": 1308765,
+        "sha256": "0e540b0ecf89aa0e6c9cb34c305d158f1dbd1ee1414f4d6ad8d6236a13005cae",
+        "probe": {
+          "codec": "theora",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "0/0",
+          "time_base": "1/30",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      }
+    },
+    {
+      "id": "full_rift",
+      "source": {
+        "filename": "full_rift_master.mp4",
+        "bytes": 2374219,
+        "sha256": "935642450d156f45cdd6c14e9cd73e16a304aa36fbc7c82619f1d88fd646d676",
+        "probe": {
+          "codec": "h264",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "30/1",
+          "time_base": "1/15360",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      },
+      "output": {
+        "filename": "full_rift.ogv",
+        "bytes": 2000687,
+        "sha256": "c3b343f6d089e5ecfdfd13d071a4cb9816bc91b5dd4675cc19903e939fd58a30",
+        "probe": {
+          "codec": "theora",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "0/0",
+          "time_base": "1/30",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      }
+    },
+    {
+      "id": "full_eclipse",
+      "source": {
+        "filename": "full_eclipse_master.mp4",
+        "bytes": 1056200,
+        "sha256": "f68c4b35d189b64aefef5f8bab3738b76f71aca0410bcfe5aa3945e2bc241a68",
+        "probe": {
+          "codec": "h264",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "30/1",
+          "time_base": "1/15360",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      },
+      "output": {
+        "filename": "full_eclipse.ogv",
+        "bytes": 679495,
+        "sha256": "977859d7672cbd46d74e2728371c804f73126da3aabb08fb66102f92ed6a1f19",
+        "probe": {
+          "codec": "theora",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "0/0",
+          "time_base": "1/30",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      }
+    },
+    {
+      "id": "full_cathedral",
+      "source": {
+        "filename": "full_cathedral_master.mp4",
+        "bytes": 1057293,
+        "sha256": "ac3dc731d4146cc0893353d2bd41ec4c2cf2ab9f2d47f9a8eca456acf34b7c12",
+        "probe": {
+          "codec": "h264",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "30/1",
+          "time_base": "1/15360",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      },
+      "output": {
+        "filename": "full_cathedral.ogv",
+        "bytes": 545923,
+        "sha256": "51b405768c9bd99bcd95bfa625552212dcb0a65e1503aff15793ff90694f48df",
+        "probe": {
+          "codec": "theora",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "0/0",
+          "time_base": "1/30",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      }
+    },
+    {
+      "id": "full_grimoire",
+      "source": {
+        "filename": "full_grimoire_master.mp4",
+        "bytes": 2567606,
+        "sha256": "49198d1f77cd54cca1447f31a3b08a729e214ebb8ecfd173726ab248f15e2b06",
+        "probe": {
+          "codec": "h264",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "30/1",
+          "time_base": "1/15360",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      },
+      "output": {
+        "filename": "full_grimoire.ogv",
+        "bytes": 1932771,
+        "sha256": "f63fb05c35e1a8ae52aaca16db63555e446b1606952fbd1bc931ea546784722a",
+        "probe": {
+          "codec": "theora",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "0/0",
+          "time_base": "1/30",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      }
+    },
+    {
+      "id": "full_dragon_storm",
+      "source": {
+        "filename": "full_dragon_storm_master.mp4",
+        "bytes": 2853493,
+        "sha256": "b63739372c7a17c786a0b3e4ec49c99ddfef0902390b175a16a1a3756f243c71",
+        "probe": {
+          "codec": "h264",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "30/1",
+          "time_base": "1/15360",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      },
+      "output": {
+        "filename": "full_dragon_storm.ogv",
+        "bytes": 1983732,
+        "sha256": "961588e04d16d909bc91170981bf112d28700c6876d68fb6e7d52c86082b06a7",
+        "probe": {
+          "codec": "theora",
+          "kind": "video",
+          "width": 1280,
+          "height": 720,
+          "pix_fmt": "yuv420p",
+          "r_frame_rate": "30/1",
+          "avg_frame_rate": "0/0",
+          "time_base": "1/30",
+          "duration": 4.0,
+          "frames": 120,
+          "all_pts_exact_30fps": true,
+          "stream_count": 1,
+          "start_time": 0.0
+        }
+      }
+    }
+  ]
+}

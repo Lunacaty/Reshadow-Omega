@@ -239,6 +239,7 @@ internal static class V10Live
 
     private sealed class Lane
     {
+        internal V12Coverage Coverage;
         internal int Cell, Seed, LegacySeat=-1, Episode, Outcome=Ongoing, TurnActions, EpisodeSubsteps, TurnSeat=-1, Turn=-1;
         internal int ExtraPpTogglesThisTurn, CancelsThisTurn;
         internal readonly V10OwnHandClock Clock=new();
@@ -246,12 +247,14 @@ internal static class V10Live
         internal readonly ZeroOpportunityAudit OperatingAudit=new();
         internal readonly float[] CompletedTelemetry=new float[EpTelemetryDim];
         internal readonly int[] CompletedOperating=new int[OperatingTelemetryDim];
+        internal V106OtkAudit.LaneTracker OtkAudit;
         internal void FinalizeEpisode()
         {
             Telemetry.FinalizeTo(World,Outcome,CompletedTelemetry);
             CompletedOperating[0]=World.Deck0Index; CompletedOperating[1]=World.Deck1Index;
             CompletedOperating[2]=World.FirstPlayer;
             OperatingAudit.WriteTo(CompletedOperating.AsSpan(3));
+            OtkAudit?.FinalizeAndWrite(World,Outcome,OperatingAudit);
         }
         internal readonly int[] AgeScratch=new int[16];
         internal readonly MemoryStream WireBuf=new(4096);
@@ -270,8 +273,10 @@ internal static class V10Live
 
     public static int Run(string[] args)
     {
+        if(args is ["--v10-v12-coverage-contract"]) return V12Coverage.Contract(WriteOption);
         if(args is ["--v10-fog-test"]) return V10ContractTests.RunFog();
         if(args is ["--v10-v106-probe-test"]) return V106ConditionProbe.RunContractTests();
+        if(args.Length>=1 && args[0]=="--v10-v107-scan") return V107Step0.Scan(args);
         if(args.Length>=1 && args[0]=="--v10-v106-build-takeover-bank") return V106Takeover.BuildBank(args);
         if(args.Length>=1 && args[0]=="--v10-v106-takeover") return V106Takeover.RunLiveTakeover(args);
         if(args.Length>=1 && args[0]=="--v10-teacher-probe") return V10TeacherProbe.Run(args);
@@ -300,6 +305,16 @@ internal static class V10Live
         if(args is ["--v10-contract-test"]) return V10ContractTests.Run();
         if(args is ["--v10-export-rules", var graphPath, var treePath]) return ExportRules(graphPath,treePath,null);
         if(args is ["--v10-export-rules", var graphPath2, var treePath2, var rolesPath2]) return ExportRules(graphPath2,treePath2,rolesPath2);
+        bool coverage=args.Length>0 && args[^1]=="--v12-coverage";
+        if(coverage) args=args[..^1];
+        int[][] pricing=null;
+        const string tailFlag="--v12-opening-tails=";
+        if(args.Length>0 && args[^1].StartsWith(tailFlag,StringComparison.Ordinal))
+        {
+            pricing=args[^1][tailFlag.Length..].Split(',').Select(x=>x.Split('.')
+                .Select(y=>int.Parse(y,System.Globalization.CultureInfo.InvariantCulture)).ToArray()).ToArray();
+            args=args[..^1];
+        }
         bool useShm=args.Length==5 && args[0]=="--v10-shm";
         bool usePipe=args.Length==2 && args[0]=="--v10-live";
         if(!(useShm||usePipe) || !int.TryParse(args[1],out int count) || count is <1 or >1024)
@@ -318,8 +333,18 @@ internal static class V10Live
         var graph=V9RuleGraphCompiler.Compile(pool,roster.SelectMany(x=>x.Deck.Cards.Select(c=>c.cardId)).Distinct().ToArray(),permuteSeed:0);
         var index=V9RuleGraphExporter.BuildIndexOnly(graph);
         bool fixedDecks=string.Equals(Environment.GetEnvironmentVariable("RESHADOW_V10_FIXED_DECKS"),"1",StringComparison.Ordinal);
+        if(pricing!=null && (coverage || !fixedDecks || pricing.Length!=count || pricing.Any(x=>x.Length!=3)))
+            throw new InvalidDataException("Expected one offline suffix per fixed matchup");
         bool emitV106Probes=string.Equals(Environment.GetEnvironmentVariable("RESHADOW_V106_PROBES"),"1",StringComparison.Ordinal);
         var probeAtlas=emitV106Probes ? new V9Debt.Atlas(graph) : null;
+        if(coverage && (!fixedDecks || !emitV106Probes))
+            throw new InvalidDataException("Coverage requires fixed decks and public probes.");
+        string otkAuditPath=Environment.GetEnvironmentVariable("RESHADOW_V106_OTK_AUDIT_JSONL");
+        int otkAuditBudget=int.TryParse(Environment.GetEnvironmentVariable("RESHADOW_V106_OTK_BUDGET"),out int reqBudget) ? reqBudget : 240;
+        bool otkForensicDetail=string.Equals(Environment.GetEnvironmentVariable("RESHADOW_V106_OTK_FORENSIC_DETAIL"),"1",StringComparison.Ordinal);
+        using var otkAuditCtx=!string.IsNullOrWhiteSpace(otkAuditPath)
+            ? new V106OtkAudit.Context(graph,otkAuditPath.Trim(),V106OtkAudit.DefaultTargetDeck,otkAuditBudget,otkForensicDetail)
+            : null;
         int workers=int.TryParse(Environment.GetEnvironmentVariable("RESHADOW_V10_WORKERS"),out int requestedWorkers)
             ? Math.Clamp(requestedWorkers,1,count)
             : Math.Max(1,Math.Min(count,Environment.ProcessorCount));
@@ -346,6 +371,8 @@ internal static class V10Live
             });
         }
         var lanes=new Lane[count];
+        var coverageKb=coverage ? Enumerable.Range(0,workers)
+            .Select(_=>new V10SymbolicTeacher.AstKnowledge(graph,new V9AxisCatalog(graph))).ToArray() : null;
 
         void Reset(int i,int worker)
         {
@@ -353,16 +380,21 @@ internal static class V10Live
             // Explicit first-episode seed is frozen by the evaluator. Future
             // seeds are independently derived and never serialized to policy.
             int episode=l.Episode;
+            // Only the explicitly paired episode. Auto-reset filler is never scored.
+            l.Coverage=coverage && episode==0 ? new V12Coverage(coverageKb[worker]) : null;
             int seed=episode==0 ? l.Seed : (int)(unchecked((uint)l.Seed+(uint)episode*2654435761u+(uint)i*2246822519u)&0x7fffffff);
             if(episode>0 && l.LegacySeat==-1 && !fixedDecks)
                 l.Cell=(l.Cell+131)%(2*roster.Count*roster.Count);
             l.World=createWorld(worker,l.Cell,seed==0 ? 1 : seed,l.LegacySeat);
+            if(pricing!=null && episode==0)
+                l.World.SetOpeningTailForPricing(pricing[i][0],pricing[i][1],pricing[i][2]);
             l.Episode=checked(episode+1);
             l.TurnActions=0;l.EpisodeSubsteps=0;l.TurnSeat=-1;l.Turn=-1;
             l.ExtraPpTogglesThisTurn=0;l.CancelsThisTurn=0;
             l.Clock.Reset(l.World.State);
             l.Telemetry.Reset();
             l.OperatingAudit.Reset();
+            l.OtkAudit?.Reset(l.World,seed==0 ? 1 : seed,l.Cell);
             if(!Prepare(l,publicClans,probeAtlas)) throw new InvalidDataException($"V10 failed to prepare fresh lane {i}: {l.World.Reason}");
 
         }
@@ -385,7 +417,7 @@ internal static class V10Live
             }
             if((uint)cell>=(2*roster.Count*roster.Count) || seed<=0 || legacySeat is < -1 or > 1)
                 throw new InvalidDataException($"Invalid V10 evaluation assignment for lane {i}.");
-            lanes[i]=new Lane{Cell=cell,Seed=seed,LegacySeat=legacySeat};
+            lanes[i]=new Lane{Cell=cell,Seed=seed,LegacySeat=legacySeat,OtkAudit=otkAuditCtx!=null ? new V106OtkAudit.LaneTracker(otkAuditCtx) : null};
         }
         ForLanes((i,worker)=>{ Reset(i,worker); SerializeLane(lanes[i]); });
 
@@ -481,11 +513,13 @@ internal static class V10Live
                                operatingState.Players[auditActor].Hand.Contains(card))
                                 l.OperatingAudit.Observe(auditActor,card.EntityId,auditTurn,card.Def?.CardId ?? -1);
                     l.Telemetry.RecordPreAction(l.World,l.Clock,leaf.Value,l.Menu.CommittedFuse,l.Menu.CommittedChoice);
+                    l.OtkAudit?.OnPreAction(l.World,auditActor,auditTurn,leaf.Value,l.Menu.CommittedFuse,l.Menu.CommittedChoice);
                     if(!l.World.Apply(leaf.Value,replay:false,l.Menu.CommittedFuse,l.Menu.CommittedChoice))
                         throw new InvalidOperationException($"native reason={l.World.Reason}");
                     if(l.World.Runner.Vm.Status==KernelV3.Vm.VmStatus.Faulted || l.World.Runner.Vm.StateCorrupted || l.World.State.UnresolvedSpawnCount!=0)
                         throw new InvalidOperationException("native VM state invalid");
                     l.Telemetry.RecordPostAction(l.World.State,evStart,oppSeat,oppLifeBefore,fuseHost,fuseHostCid);
+                    l.OtkAudit?.OnPostAction(l.World,auditActor,auditTurn,oppSeat,oppLifeBefore);
                     var auditHand=operatingState.Players[auditActor].Hand;
                     int auditDamage=Math.Max(0,oppLifeBefore-(operatingState.Players[oppSeat].Leader?.Life ?? 0));
                     int auditHealing=Math.Max(0,(operatingState.Players[auditActor].Leader?.Life ?? 0)-auditLife);
@@ -588,7 +622,8 @@ internal static class V10Live
         var runner=l.Runner;
         int observer=runner.PendingChoice?.PlayerId ?? (runner.Phase==KernelV3.Battle.MatchPhase.Mulligan ? l.MulliganCount : runner.ActivePlayer);
         bool incrementalAr=observer!=lane.LegacySeat;
-        if(!l.PrepareDecision(emitLegacyOpponentRows:observer==lane.LegacySeat,incrementalAr:incrementalAr)) return false;
+        var forced=lane.Coverage?.TryFinish(l,observer);
+        if(forced==null && !l.PrepareDecision(emitLegacyOpponentRows:observer==lane.LegacySeat,incrementalAr:incrementalAr)) return false;
         if(observer!=l.CurrentActor) throw new InvalidDataException("V10 acting seat preparation mismatch.");
         int currentSeat=l.State.ActivePlayer;
         int currentTurn=l.State.PlayerTurnNumber(currentSeat);
@@ -597,7 +632,7 @@ internal static class V10Live
             lane.TurnActions=0; lane.TurnSeat=currentSeat; lane.Turn=currentTurn;
             lane.ExtraPpTogglesThisTurn=0; lane.CancelsThisTurn=0;
         }
-        lane.Menu=new V10ActionAdapter(l,
+        lane.Menu=forced ?? new V10ActionAdapter(l,
             enableCancel:observer!=lane.LegacySeat && lane.CancelsThisTurn<2,
             forbidExtraPp:lane.ExtraPpTogglesThisTurn>=2);
         lane.Telemetry.ObserveOptionWidth(lane.Menu.Options.Count);
@@ -608,8 +643,11 @@ internal static class V10Live
         lane.Probe=(probeAtlas!=null && l.CurrentPrompt==null && !l.CurrentIsMulligan)
             ? V106ConditionProbe.Evaluate(probeAtlas,l,lane.Packet.OwnHandRows)
             : null;
+        if(lane.Coverage!=null && lane.Probe!=null)
+            V12Coverage.MarkProducers(probeAtlas,l,lane.Probe);
         var clan=l.State.Players[1-l.CurrentActor].Leader?.Def?.Clan;
         WritePublicPrior(clan is { IsValid:true } c ? c.Name : null,l.CurrentObs.GlobalVec[30]>0,publicClans,lane.Prior);
+        lane.OtkAudit?.OnDecisionPrepared(l);
         return true;
     }
 
