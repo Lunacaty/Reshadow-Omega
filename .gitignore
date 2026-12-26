@@ -80,3 +80,10 @@ docs/RESHADOW_V9_AST_WINCON_PROTOTYPE_20261215.md
 .idea/
 .DS_Store
 Thumbs.db
+
+# Build outputs, Python caches & local split archives
+**/bin/
+**/obj/
+**/__pycache__/
+*.pyc
+release_split/
